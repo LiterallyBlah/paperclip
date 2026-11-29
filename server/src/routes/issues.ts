@@ -421,7 +421,8 @@ import {
 } from "../services/trust-preset-resolver.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
-import { deliverAgentUnblockNotification } from "../services/routable-blocked.js";
+import { deliverAgentUnblockNotification, listBlockedHandBackOwners } from "../services/routable-blocked.js";
+import { buildChildCompletedWake, readWaitingParentForChildCompletion } from "../services/child-completion-wakes.js";
 import {
   assertIssueReviewVerdictActorAllowed,
   isIssueReviewVerdictInteraction,
@@ -1492,6 +1493,8 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "issue_assigned",
   "issue_blockers_resolved",
   "issue_blocker_stalled",
+  "issue_blocker_handback",
+  "issue_child_completed",
   "issue_commented",
   "issue_comment_mentioned",
   "issue_dependencies_blocked",
@@ -16579,6 +16582,13 @@ export function issueRoutes(
         await deliverAgentUnblockNotification({
           issue: blockedIssue,
           wakeup: heartbeat.wakeup,
+          actorAgentId: actor.agentId ?? null,
+          // The update has committed; a failed owner lookup costs only this wake.
+          listHandBackOwners: () => listBlockedHandBackOwners(db, blockedIssue).catch((err) => {
+            logger.warn({ err, issueId: blockedIssue.id }, "blocked hand-back owner lookup failed");
+            return [];
+          }),
+          handBackWakeup: heartbeat.wakeup,
           markNotified: async (blockedOwnerNotifiedAt) => {
             ownerNotifiedAt = blockedOwnerNotifiedAt;
           },
@@ -17673,6 +17683,17 @@ export function issueRoutes(
           const parent = await svc.getWakeableParentAfterChildCompletion(
             issue.parentId,
           );
+          // BLA-6474: a waiting parent's owner hears about each child, not
+          // only the last one. Coalesced with any wake already planned for it.
+          const waitingParent = parent ? null : await readWaitingParentForChildCompletion(db, {
+            companyId: issue.companyId, parentId: issue.parentId, childId: issue.id, actorAgentId: actor.agentId,
+          }).catch((err) => {
+            logger.warn({ err, issueId: issue.id }, "waiting parent lookup failed after child completion");
+            return null;
+          });
+          if (waitingParent && !wakeups.has(`${waitingParent.assigneeAgentId}:${waitingParent.id}`)) {
+            addWakeup(waitingParent.assigneeAgentId, buildChildCompletedWake({ parentId: waitingParent.id, child: issue }));
+          }
           if (parent) {
             addWakeup(parent.assigneeAgentId, {
               source: "automation",
@@ -21737,6 +21758,17 @@ export function issueRoutes(
           const parent = await svc.getWakeableParentAfterChildCompletion(
             currentIssue.parentId,
           );
+          // BLA-6474: a waiting parent's owner hears about each child, not
+          // only the last one. Coalesced with any wake already planned for it.
+          const waitingParent = parent ? null : await readWaitingParentForChildCompletion(db, {
+            companyId: currentIssue.companyId, parentId: currentIssue.parentId, childId: currentIssue.id, actorAgentId: actor.agentId,
+          }).catch((err) => {
+            logger.warn({ err, issueId: currentIssue.id }, "waiting parent lookup failed after child completion");
+            return null;
+          });
+          if (waitingParent && !wakeups.has(`${waitingParent.assigneeAgentId}:${waitingParent.id}`)) {
+            addWakeup(waitingParent.assigneeAgentId, buildChildCompletedWake({ parentId: waitingParent.id, child: currentIssue }));
+          }
           if (parent) {
             addWakeup(parent.assigneeAgentId, {
               source: "automation",

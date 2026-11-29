@@ -299,6 +299,34 @@ describe("deferred receipt durable dispatch", () => {
     expect(checked.size).toBe(ids.length);
     await quiet();
   });
+  // BLA-6474 (BLA-6043): PR #84's grace release for content-less wakes ran only
+  // in passes this worker started, and it never selected those wakes.
+  it("revisits a content-less deferred wake once its grace has passed", async () => {
+    const f = await fixture();
+    const [old, fresh] = await db.insert(agentWakeupRequests).values([
+      new Date(Date.now() - 10 * 60_000), new Date(),
+    ].map(requestedAt => ({ companyId: f.companyId, agentId: f.agent.id, source: "on_demand", triggerDetail: "manual",
+      reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedAt,
+      payload: { issueId: f.issue.id, manualUserWake: true, _paperclipWakeContext: { issueId: f.issue.id, wakeReason: "Please look" } },
+    }))).returning();
+    const checked: Array<{ id: string; at: number }> = [];
+    await registerDeferredReceiptWork(db, coordinator, {
+      resume: async scope => { checked.push({ id: scope.requestId!, at: Date.now() }); },
+      settleTaskChat: async () => {}, createNativeBatch: () => async () => {}, schedulingSuppressed: async () => false,
+    }, () => !drain).ready;
+    const settle = async (ms: number) => {
+      await db.transaction(tx => notifyDeferredExecutionEligibility(tx, { companyId: f.companyId }));
+      await vi.advanceTimersByTimeAsync(ms); await Promise.allSettled([...passes]); await immediate();
+    };
+    await settle(31_000);
+    expect(new Set(checked.map(entry => entry.id))).toEqual(new Set([old.id]));
+    await settle(31_000);
+    expect(checked.map(entry => entry.id)).not.toContain(fresh.id);
+    for (let step = 0; step < 4 && !checked.some(entry => entry.id === fresh.id); step++) await settle(31_000);
+    const freshCheck = checked.find(entry => entry.id === fresh.id);
+    expect(freshCheck?.at).toBeGreaterThanOrEqual(fresh.requestedAt.getTime() + 2 * 60_000);
+    await quiet();
+  });
   it("dispatches task Retry past a repeatedly invalidated backlog into real process output", async () => {
     const f = await fixture();
     // Hold executor capacity while queue time advances; reconstruct the saved

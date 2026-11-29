@@ -124,6 +124,8 @@ export type PromoteDeferredWakeInput = {
 export interface WakeQueueTransaction {
   findInvokableAgent(input: { companyId: string; agentId: string }): Promise<InvokableAgentSnapshot | null>;
   findNextDeferredWake(input: { companyId: string; issueId: string; excludedWakeIds?: string[] }): Promise<DeferredWakeCandidate | null>;
+  /** True when the agent already has a queued, running or retrying run for the issue, other than `excludedRunId`. */
+  hasLiveAgentIssueRun(input: { companyId: string; issueId: string; agentId: string; excludedRunId: string }): Promise<boolean>;
   getQueuedCommentLiveness(input: {
     companyId: string;
     issueId: string;

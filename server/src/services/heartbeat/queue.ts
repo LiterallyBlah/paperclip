@@ -280,6 +280,8 @@ const RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP = new Set([
   "approval_approved",
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   "issue_children_completed",
+  "issue_child_completed",
+  "issue_blocker_handback",
   "issue_recovery_action_restored",
 ]);
 
@@ -1088,11 +1090,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           contextSnapshot: context,
         }))
       ) {
-        await cancelQueuedRunForBlockedDependencies(
+        const cancelled = await cancelQueuedRunForBlockedDependencies(
           run,
           issueId,
           readiness?.unresolvedBlockerIssueIds ?? [],
         );
+        // BLA-6474 (BLA-6043): this run may be the one a finishing holder
+        // promoted, with other agents' wakes still deferred behind it. Drain
+        // them now, like the stale and mention gates; each promoted wake meets
+        // this same dependency gate, so the drain cannot loop.
+        if (cancelled) {
+          await releaseIssueExecutionAndPromote(cancelled, {
+            suppressImmediateRecovery: true, deferredPostCommitEffects,
+          }).catch((err) => {
+            logger.warn({ err, runId: run.id, issueId }, "claimQueuedRun: deferred wakes behind a dependency-gated run wait for recovery");
+          });
+        }
         logger.info(
           { runId: run.id, issueId, unresolvedBlockerCount },
           "claimQueuedRun: cancelled blocked queued run",

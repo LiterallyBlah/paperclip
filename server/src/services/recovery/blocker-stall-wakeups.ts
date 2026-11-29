@@ -26,6 +26,8 @@ import { ISSUE_BLOCKER_STALLED_WAKE_REASON, type IssueBlockerStalledWakeContext,
 import { logActivity } from "../activity-log.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { authorizationService } from "../authorization.js";
+import { ISSUE_CHILD_COMPLETED_WAKE_REASON } from "../child-completion-wakes.js";
+import { ISSUE_BLOCKER_HANDBACK_WAKE_REASON, type BlockerHandbackWakeContext } from "../routable-blocked.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"];
 /** Waiters that may be woken: not finished, and not parked in the backlog by the board. */
@@ -312,6 +314,8 @@ export async function verifyBlockerStallWake(db: Db, input: {
   requestedByActorType: string | null | undefined;
 }): Promise<boolean> {
   const context = input.contextSnapshot;
+  if (context?.wakeReason === ISSUE_BLOCKER_HANDBACK_WAKE_REASON) return verifyBlockerHandbackWake(db, { ...input, context });
+  if (context?.wakeReason === ISSUE_CHILD_COMPLETED_WAKE_REASON) return verifyChildCompletedWake(db, { ...input, context });
   // A resource wait (AI connection busy, workspace busy) replaces the run with
   // a server-created retry that keeps the context but not the wake reason or
   // request. It carries the stall that admitted the original run.
@@ -329,4 +333,52 @@ export async function verifyBlockerStallWake(db: Db, input: {
     .where(and(eq(issueRelations.companyId, input.companyId), eq(issueRelations.type, "blocks"),
       eq(issueRelations.issueId, stalledIssueId), eq(issueRelations.relatedIssueId, input.issueId))).limit(1);
   return Boolean(edge);
+}
+
+/**
+ * BLA-6474: a blocked hand-back wake (`issue_blocker_handback`) may run past the
+ * waiter's unresolved blockers only while it is real: requested by the system,
+ * naming a task that is still blocked from that same transition, and that task
+ * is the waiter's child, blocker or dependent. A retry of such a run keeps no
+ * exception; anything else falls back to the ordinary dependency gate.
+ */
+async function verifyBlockerHandbackWake(db: Db, input: {
+  companyId: string;
+  issueId: string;
+  context: Record<string, unknown>;
+  requestedByActorType: string | null | undefined;
+}): Promise<boolean> {
+  if (input.requestedByActorType !== "system") return false;
+  const handback = input.context.blockerHandback as Partial<BlockerHandbackWakeContext> | undefined;
+  const blockedIssueId = typeof handback?.blockedIssueId === "string" ? handback.blockedIssueId : null;
+  const transitionAt = typeof handback?.blockedTransitionAt === "string" ? Date.parse(handback.blockedTransitionAt) : NaN;
+  if (!blockedIssueId || blockedIssueId === input.issueId || Number.isNaN(transitionAt)) return false;
+  const [blocked] = await db.select({ status: issues.status, parentId: issues.parentId, blockedTransitionAt: issues.blockedTransitionAt })
+    .from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, blockedIssueId)));
+  if (!blocked || blocked.status !== "blocked" || blocked.blockedTransitionAt?.getTime() !== transitionAt) return false;
+  if (blocked.parentId === input.issueId) return true;
+  const [edge] = await db.select({ id: issueRelations.id }).from(issueRelations)
+    .where(and(eq(issueRelations.companyId, input.companyId), eq(issueRelations.type, "blocks"),
+      or(and(eq(issueRelations.issueId, blockedIssueId), eq(issueRelations.relatedIssueId, input.issueId)),
+        and(eq(issueRelations.issueId, input.issueId), eq(issueRelations.relatedIssueId, blockedIssueId))))).limit(1);
+  return Boolean(edge);
+}
+
+/**
+ * BLA-6474: a child-completion wake (`issue_child_completed`) may run past the
+ * waiting parent's other open blockers only when the system requested it and
+ * the named child of that parent is in fact finished.
+ */
+async function verifyChildCompletedWake(db: Db, input: {
+  companyId: string;
+  issueId: string;
+  context: Record<string, unknown>;
+  requestedByActorType: string | null | undefined;
+}): Promise<boolean> {
+  if (input.requestedByActorType !== "system") return false;
+  const childId = typeof input.context.completedChildIssueId === "string" ? input.context.completedChildIssueId : null;
+  if (!childId || childId === input.issueId) return false;
+  const [child] = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId),
+    eq(issues.id, childId), eq(issues.parentId, input.issueId), inArray(issues.status, TERMINAL_ISSUE_STATUSES)));
+  return Boolean(child);
 }

@@ -4761,6 +4761,8 @@ function reviewPathLabel(
         : "Queued review wake";
     case "recovery":
       return "Open review recovery";
+    case "blocker":
+      return "Waiting on a live blocker";
   }
 }
 
@@ -4994,6 +4996,31 @@ async function listIssueReviewAttentionMap(
     }
   }
 
+  // BLA-6474 (BLA-5316): an open blocker that still has a live owner path (an
+  // invokable agent or a person owns it, it has a pending card, or a future
+  // monitor) keeps the review waiting; its consumed monitor is not a lost path.
+  const liveBlockerRows: Array<{ id: string; companyId: string; issueId: string; status: string; createdAt: Date }> = [];
+  for (const chunk of chunkList(reviewIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+    liveBlockerRows.push(...await dbOrTx
+      .select({ id: issues.id, companyId: issueRelations.companyId, issueId: issueRelations.relatedIssueId,
+        status: issues.status, createdAt: issueRelations.createdAt })
+      .from(issueRelations)
+      .innerJoin(issues, and(eq(issues.companyId, issueRelations.companyId), eq(issues.id, issueRelations.issueId)))
+      .where(and(
+        eq(issueRelations.companyId, companyId),
+        eq(issueRelations.type, "blocks"),
+        inArray(issueRelations.relatedIssueId, chunk),
+        notInArray(issues.status, ["done", "cancelled"]),
+        sql`${issues.hiddenAt} is null`,
+        sql`(${issues.assigneeUserId} is not null
+          or ${issues.monitorNextCheckAt} > now()
+          or exists (select 1 from ${agents} owner where owner.id = ${issues.assigneeAgentId}
+            and owner.company_id = ${issues.companyId} and owner.status not in ('paused', 'terminated', 'pending_approval'))
+          or exists (select 1 from ${issueThreadInteractions} card where card.company_id = ${issues.companyId}
+            and card.issue_id = ${issues.id} and card.status = 'pending'))`,
+      )));
+  }
+
   const livenessInput: IssueGraphLivenessInput = {
     issues: reviewIssues.map((issue) => ({
       id: issue.id,
@@ -5020,6 +5047,7 @@ async function listIssueReviewAttentionMap(
     agents: agentRows,
     activeRuns: activeRunRows,
     queuedWakeRequests: wakeRows,
+    liveBlockers: liveBlockerRows,
     pendingInteractions: interactionRows,
     pendingApprovals: approvalRows,
     externalResponseWaits: await listExternalReviewWaits(dbOrTx, companyId, reviewIds),

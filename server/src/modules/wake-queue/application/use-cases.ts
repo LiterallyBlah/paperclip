@@ -187,6 +187,15 @@ async function runReleaseDrain(
       preservedWakeIds.push(candidate.id);
       continue;
     }
+    // BLA-6474: one run per agent and task. A wake whose agent already has a
+    // live run here stays deferred behind that run, whose own release drains
+    // it, instead of starting a second run beside it.
+    if (await ports.transaction.hasLiveAgentIssueRun({
+      companyId: run.companyId, issueId: issue.id, agentId: candidate.agentId, excludedRunId: run.id,
+    })) {
+      preservedWakeIds.push(candidate.id);
+      continue;
+    }
 
     // A lead can post its closing comment before committing Done. Check
     // again when the source run releases its queue, using every original

@@ -6,6 +6,26 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { DeferredExecutionScope, DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
+import { STRANDED_CONTENTLESS_WAKE_GRACE_MS } from "./queue.js";
+
+// Deferred wakes that carry saved input, a wait or a retry: checked at once.
+const savedInputDeferredWakeSql = or(
+  eq(agentWakeupRequests.reason, "task_retry"),
+  sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
+  sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
+  sql`jsonb_typeof(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}') = 'array'
+    and ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb`,
+  sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
+  dependencyResolvedWakePayloadSql,
+  sql`exists (select 1 from heartbeat_runs r where r.company_id = ${agentWakeupRequests.companyId}
+    and r.runtime_mode = 'legacy' and r.status = 'cancelled'
+    and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
+)!;
+// BLA-6474 (BLA-6043): every other deferred wake (a manual or assignment wake
+// held behind another run) is revisited once the stranded-queue grace has
+// passed. Before, nothing selected it, so it waited for the next unrelated run
+// on the task to end.
+const graceOnlyDeferredWakeSql = sql<boolean>`not coalesce(${savedInputDeferredWakeSql}, false)`;
 
 type Entry = { id: string; companyId: string; dueAt: number; immediate: boolean };
 type NativeIntentOptions = DeferredExecutionScope & {
@@ -54,6 +74,8 @@ export function registerDeferredReceiptWork(
           claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
           delayed: sql<boolean>`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null
             or ${agentWakeupRequests.payload}->'executionWait' is not null`,
+          requestedAt: agentWakeupRequests.requestedAt,
+          graceOnly: graceOnlyDeferredWakeSql,
           interruptedLegacy: sql<boolean>`exists (select 1 from heartbeat_runs r
             where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
               and r.runtime_mode = 'legacy' and r.status = 'cancelled'
@@ -68,18 +90,7 @@ export function registerDeferredReceiptWork(
             inArray(agentWakeupRequests.status, ["queued", "claimed"]), isNull(agentWakeupRequests.runId),
           ) : and(eq(agentWakeupRequests.status, "deferred_issue_execution"),
             kind === "task_chat" ? and(eq(agentWakeupRequests.reason, "task_retry"),
-              sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}' is not null`) : or(
-              eq(agentWakeupRequests.reason, "task_retry"),
-              sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
-              sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
-              sql`jsonb_typeof(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}') = 'array'
-                and ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb`,
-              sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
-              dependencyResolvedWakePayloadSql,
-              sql`exists (select 1 from heartbeat_runs r where r.company_id = ${agentWakeupRequests.companyId}
-                and r.runtime_mode = 'legacy' and r.status = 'cancelled'
-                and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
-            )),
+              sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}' is not null`) : undefined),
         )).orderBy(asc(agentWakeupRequests.id)).limit(100);
         const complete = rows.length < 100;
         if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);
@@ -88,6 +99,8 @@ export function registerDeferredReceiptWork(
           const deadline = kind === "native" && row.status === "claimed" && row.claimedAt ? row.claimedAt.getTime() + 60_000
             : kind === "native" && row.error ? row.updatedAt.getTime() + 30_000
             : kind === "deferred" && row.delayed && !row.interruptedLegacy ? row.updatedAt.getTime() + 30_000
+            : kind === "deferred" && row.status === "deferred_issue_execution" && row.graceOnly
+              ? row.requestedAt.getTime() + STRANDED_CONTENTLESS_WAKE_GRACE_MS
             : null;
           const immediate = deadline === null || deadline <= now;
           return { id: row.id, companyId: row.companyId, dueAt: immediate ? now : deadline, immediate };
@@ -98,6 +111,7 @@ export function registerDeferredReceiptWork(
         if (kind !== "task_chat") {
           const [current] = await db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
             updatedAt: agentWakeupRequests.updatedAt, claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
+            requestedAt: agentWakeupRequests.requestedAt, graceOnly: graceOnlyDeferredWakeSql,
             interruptedLegacy: sql<boolean>`exists (select 1 from heartbeat_runs r
               where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
                 and r.runtime_mode = 'legacy' and r.status = 'cancelled'
@@ -110,7 +124,9 @@ export function registerDeferredReceiptWork(
             : kind === "native" && current.status === "queued" && current.error ? current.updatedAt.getTime() + 30_000
               : kind === "deferred" && current.status === "deferred_issue_execution" && !current.interruptedLegacy
                 && (current.payload?.queuedCommentInterrupt || current.payload?.executionWait)
-                ? current.updatedAt.getTime() + 30_000 : null;
+                ? current.updatedAt.getTime() + 30_000
+              : kind === "deferred" && current.status === "deferred_issue_execution" && current.graceOnly
+                ? current.requestedAt.getTime() + STRANDED_CONTENTLESS_WAKE_GRACE_MS : null;
           if (due !== null && due > Date.now()) return { ...entry, dueAt: due, immediate: false };
         }
         const errors: unknown[] = [];
