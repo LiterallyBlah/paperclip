@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agentWakeupRequests,
@@ -9,6 +10,7 @@ import {
   heartbeatRuns,
   issueApprovals,
   issueRecoveryActions,
+  issueRelations,
   issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
@@ -141,6 +143,28 @@ describeEmbeddedPostgres("issue review attention", () => {
       state: "covered",
       paths: [expect.objectContaining({ kind: "queued_wake", responder: "Review Agent" })],
     });
+  });
+
+  // BLA-6474 (BLA-5316): a review waiting on an open blocker whose own path is
+  // live (here a pending human card) is waiting, not a lost review path.
+  it("counts an open blocker with a live owner path as a review path", async () => {
+    const { companyId, agentId } = await seed();
+    const issueId = await insertReview({ companyId, agentId, identifier: "RVA-B1" });
+    const blockerId = randomUUID();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    await db.insert(issues).values({ id: blockerId, companyId, identifier: "RVA-B2", title: "Blocker",
+      status: "in_review", priority: "medium", assigneeAgentId: agentId });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+    const attention = async () => (await svc.list(companyId, { status: "in_review" }))
+      .find((issue) => issue.id === issueId)?.reviewAttention;
+    // A paused owner and no card: nothing will move the blocker.
+    expect(await attention()).toMatchObject({ state: "stalled" });
+    await db.insert(issueThreadInteractions).values({ companyId, issueId: blockerId, kind: "request_confirmation",
+      status: "pending", continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Approve?" } });
+    expect(await attention()).toMatchObject({ state: "covered",
+      paths: [expect.objectContaining({ kind: "blocker", ref: blockerId })] });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, blockerId));
+    expect(await attention()).toMatchObject({ state: "stalled" });
   });
 
   it("reports every healthy review path as covered", async () => {

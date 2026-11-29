@@ -180,6 +180,9 @@ const ISSUE_RESPONSIBLE_USER_WAKE_REASONS = new Set([
   "issue_blockers_resolved",
   "issue_children_completed",
   "issue_blocker_stalled",
+  // BLA-6474: system wakes for a blocked hand-back and a finished child.
+  "issue_blocker_handback",
+  "issue_child_completed",
   "issue_status_changed",
   "issue_tree_restored",
   "issue_recovery_action_restored",

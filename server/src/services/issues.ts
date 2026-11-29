@@ -4761,6 +4761,8 @@ function reviewPathLabel(
         : "Queued review wake";
     case "recovery":
       return "Open review recovery";
+    case "blocker":
+      return "Waiting on a live blocker";
   }
 }
 
@@ -4994,6 +4996,36 @@ async function listIssueReviewAttentionMap(
     }
   }
 
+  // BLA-6474 (BLA-5316): an open blocker that still has a live owner path (an
+  // invokable agent or a person owns it, it has a pending card, or a future
+  // monitor) keeps the review waiting; its consumed monitor is not a lost path.
+  // The agent owner is checked against the company agents already loaded.
+  const liveBlockerOwnerIds = new Set((agentRows as Array<{ id: string; status: string }>)
+    .filter((agent) => !["paused", "terminated", "pending_approval"].includes(agent.status)).map((agent) => agent.id));
+  const liveBlockerRows: Array<{ id: string; companyId: string; issueId: string; status: string; createdAt: Date }> = [];
+  for (const chunk of chunkList(reviewIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+    const rows: Array<{ id: string; companyId: string; issueId: string; status: string; createdAt: Date;
+      assigneeAgentId: string | null; otherPath: boolean }> = await dbOrTx
+      .select({ id: issues.id, companyId: issueRelations.companyId, issueId: issueRelations.relatedIssueId,
+        status: issues.status, createdAt: issueRelations.createdAt, assigneeAgentId: issues.assigneeAgentId,
+        otherPath: sql<boolean>`(${issues.assigneeUserId} is not null
+          or coalesce(${issues.monitorNextCheckAt} > now(), false)
+          or exists (select 1 from ${issueThreadInteractions} card where card.company_id = ${issues.companyId}
+            and card.issue_id = ${issues.id} and card.status = 'pending'))` })
+      .from(issueRelations)
+      .innerJoin(issues, and(eq(issues.companyId, issueRelations.companyId), eq(issues.id, issueRelations.issueId)))
+      .where(and(
+        eq(issueRelations.companyId, companyId),
+        eq(issueRelations.type, "blocks"),
+        inArray(issueRelations.relatedIssueId, chunk),
+        notInArray(issues.status, ["done", "cancelled"]),
+        sql`${issues.hiddenAt} is null`,
+      ));
+    for (const { assigneeAgentId, otherPath, ...row } of rows) {
+      if (otherPath || (assigneeAgentId && liveBlockerOwnerIds.has(assigneeAgentId))) liveBlockerRows.push(row);
+    }
+  }
+
   const livenessInput: IssueGraphLivenessInput = {
     issues: reviewIssues.map((issue) => ({
       id: issue.id,
@@ -5020,6 +5052,7 @@ async function listIssueReviewAttentionMap(
     agents: agentRows,
     activeRuns: activeRunRows,
     queuedWakeRequests: wakeRows,
+    liveBlockers: liveBlockerRows,
     pendingInteractions: interactionRows,
     pendingApprovals: approvalRows,
     externalResponseWaits: await listExternalReviewWaits(dbOrTx, companyId, reviewIds),

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { authUsers, agents, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -18,6 +18,7 @@ import { withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } f
 import { settleConversationTurn } from "../agent-conversations.js";
 import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { issueService } from "../issues.js";
 import { createHeartbeatRunControl } from "./run-control.js";
 import { callbacks as runControlCallbacks } from "./__tests__/run-control-fixtures.js";
 
@@ -1101,6 +1102,75 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       await createHeartbeatQueue(db, deps).resumeQueuedRuns();
       expect(await wakeRow(wake.id)).toMatchObject({ status: "cancelled", error: "Deferred execution wake no longer applies to a terminal task" });
       expect((await runsFor(agent.id)).filter(run => run.status === "queued")).toHaveLength(0);
+    });
+
+    // BLA-6474 (BLA-6043): a finishing holder promotes one deferred wake. When
+    // that run is cancelled at the dependency gate before it starts, the other
+    // agents' wakes deferred behind it must be promoted then, not when the next
+    // unrelated run on the task ends.
+    async function dependencyGatedPromotion() {
+      const { company, agent, issue, run } = await heldThenGone();
+      const [blocker] = await db.insert(issues).values({ companyId: company.id, title: "Open blocker", status: "in_progress" }).returning();
+      await db.insert(issueRelations).values({ companyId: company.id, issueId: blocker.id, relatedIssueId: issue.id, type: "blocks" });
+      const [owner] = await db.insert(agents).values({ companyId: company.id, name: "Task owner", role: "cto", status: "idle", adapterType: "process", adapterConfig: {} }).returning();
+      await db.update(issues).set({ status: "blocked", assigneeAgentId: owner.id }).where(eq(issues.id, issue.id));
+      await db.update(heartbeatRuns).set({ createdAt: LONG_AGO }).where(eq(heartbeatRuns.id, run.id));
+      const [promotedWake] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: agent.id,
+        source: "on_demand", triggerDetail: "manual", reason: "issue_execution_promoted", status: "queued",
+        requestedByActorType: "user", requestedByActorId: "board-user",
+        payload: { issueId: issue.id, manualUserWake: true } }).returning();
+      const [promoted] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "queued",
+        runtimeMode: "legacy", invocationSource: "on_demand", triggerDetail: "manual", wakeupRequestId: promotedWake.id,
+        contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: "Please look" } }).returning();
+      await db.update(issues).set({ executionRunId: promoted.id, executionAgentNameKey: agent.name, executionLockedAt: new Date() })
+        .where(eq(issues.id, issue.id));
+      const [held] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: owner.id,
+        source: "on_demand", triggerDetail: "manual", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+        requestedByActorType: "user", requestedByActorId: "board-user",
+        payload: { issueId: issue.id, manualUserWake: true,
+          _paperclipWakeContext: { issueId: issue.id, taskId: issue.id, wakeReason: "Please look" } },
+      }).returning();
+      return { company, agent, issue, owner, promoted, held };
+    }
+
+    function gateOnRealDependencies(deps: ReturnType<typeof callbacks>) {
+      deps.issuesSvc.listDependencyReadiness.mockImplementation((companyId, ids) => issueService(db).listDependencyReadiness(companyId, ids));
+      deps.getAgent.mockImplementation(async (id: string) =>
+        (await db.select().from(agents).where(eq(agents.id, id)))[0] ?? null as never);
+    }
+
+    it("promotes the next deferred wake when the promoted run is cancelled at the dependency gate", async () => {
+      const { agent, owner, promoted, held } = await dependencyGatedPromotion();
+      const deps = callbacks(db);
+      realRelease(deps);
+      gateOnRealDependencies(deps);
+      expect(await createHeartbeatQueue(db, deps).claimQueuedRun(promoted)).toBeNull();
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, promoted.id)))[0])
+        .toMatchObject({ status: "cancelled", errorCode: "issue_dependencies_blocked" });
+      expect((await wakeRow(held.id)).status).not.toBe("deferred_issue_execution");
+      expect((await runsFor(owner.id)).filter(run => run.status === "queued")).toHaveLength(1);
+      expect((await runsFor(agent.id)).filter(run => run.status === "queued")).toHaveLength(0);
+    });
+
+    it("does not double a wake already queued for the same agent and task", async () => {
+      const { company, issue, owner, promoted, held } = await dependencyGatedPromotion();
+      // The owner already has a run queued for this task: the held wake waits behind it.
+      const [queuedWake] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: owner.id,
+        source: "automation", reason: "issue_commented", status: "queued", payload: { issueId: issue.id } }).returning();
+      const [ownerRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: owner.id, status: "queued", runtimeMode: "legacy",
+        invocationSource: "automation", wakeupRequestId: queuedWake.id, contextSnapshot: { issueId: issue.id, taskId: issue.id } }).returning();
+      const deps = callbacks(db);
+      realRelease(deps);
+      gateOnRealDependencies(deps);
+      const queue = createHeartbeatQueue(db, deps);
+      const liveOwnerRuns = async () => (await runsFor(owner.id)).filter(run => ["queued", "running", "scheduled_retry"].includes(run.status));
+      await queue.claimQueuedRun(promoted);
+      expect((await liveOwnerRuns()).map(run => run.id)).toEqual([ownerRun.id]);
+      expect((await wakeRow(held.id)).status).toBe("deferred_issue_execution");
+      // The owner's run meets the same gate; the held wake follows it, never beside it.
+      await queue.claimQueuedRun(ownerRun);
+      expect(await liveOwnerRuns()).toHaveLength(1);
+      expect((await wakeRow(held.id)).status).not.toBe("deferred_issue_execution");
     });
 
     it("keeps a content-less wake for a paused agent", async () => {

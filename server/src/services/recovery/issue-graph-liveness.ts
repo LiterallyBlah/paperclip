@@ -75,7 +75,8 @@ export type IssueReviewPathFactKind =
   | "human_reviewer"
   | "active_run"
   | "queued_wake"
-  | "recovery";
+  | "recovery"
+  | "blocker";
 
 export interface IssueReviewPathFact {
   kind: IssueReviewPathFactKind;
@@ -131,6 +132,8 @@ export interface IssueGraphLivenessInput {
   pendingApprovals?: IssueLivenessWaitingPathInput[];
   externalResponseWaits?: IssueLivenessWaitingPathInput[];
   openRecoveryIssues?: IssueLivenessWaitingPathInput[];
+  /** Open blockers of a review issue that still have a live owner path (`issueId` is the waiting issue). */
+  liveBlockers?: IssueLivenessWaitingPathInput[];
   now?: Date | string;
 }
 
@@ -292,7 +295,7 @@ export function classifyIssueReviewPaths(
 
   const appendWaitingPaths = (
     entries: IssueLivenessWaitingPathInput[],
-    kind: "interaction" | "approval" | "recovery" | "external_response",
+    kind: "interaction" | "approval" | "recovery" | "external_response" | "blocker",
   ) => {
     for (const entry of entries) {
       if (entry.companyId !== issue.companyId || entry.issueId !== issue.id) continue;
@@ -309,6 +312,7 @@ export function classifyIssueReviewPaths(
   appendWaitingPaths(input.pendingApprovals ?? [], "approval");
   appendWaitingPaths(input.externalResponseWaits ?? [], "external_response");
   appendWaitingPaths(input.openRecoveryIssues ?? [], "recovery");
+  appendWaitingPaths(input.liveBlockers ?? [], "blocker");
 
   return paths;
 }
