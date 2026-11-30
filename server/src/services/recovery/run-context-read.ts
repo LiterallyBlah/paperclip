@@ -10,6 +10,8 @@ const recoveryContextKeys = [
   "reviewPathRecoveryAttempt", "reviewPathConsumedRef", "interactionId", "approvalId",
   "clearReason", "monitorAttemptCount", "wakeCommentIds", "wakeCommentId", "commentId",
   "externalChatContinuation", "paperclipWake", "paperclipWorkspace",
+  // Pooled-run detection for provider-quota recovery (BLA-6714).
+  "aiRouterSelection", "aiRouterTaskKey",
 ] as const;
 
 export const recoveryRunContextColumn = sql<Record<string, unknown> | null>`
@@ -18,6 +20,7 @@ export const recoveryRunContextColumn = sql<Record<string, unknown> | null>`
       when 'paperclipWake' then jsonb_build_object(
         'externalInteractionContinuation', field.value->'externalInteractionContinuation')
       when 'paperclipWorkspace' then jsonb_build_object('mode', field.value->'mode')
+      when 'aiRouterSelection' then jsonb_build_object('poolId', field.value->'poolId')
       else field.value end), '{}'::jsonb)
     from jsonb_each(case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
       then ${heartbeatRuns.contextSnapshot} else '{}'::jsonb end) as field(key, value)

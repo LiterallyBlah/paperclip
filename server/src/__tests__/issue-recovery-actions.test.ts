@@ -1226,6 +1226,47 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
   });
 
+  it("re-routes a pooled provider-quota failure soon instead of waiting for the member account reset", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const runId = randomUUID();
+    const accountReset = new Date(Date.now() + 4 * 24 * 60 * 60_000);
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: coderId,
+      invocationSource: "manual",
+      status: "failed",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        retryNotBefore: accountReset.toISOString(),
+      },
+      error: "You've hit your weekly limit · resets Dec 4, 6am (UTC)",
+      errorCode: "adapter_failed",
+      startedAt: new Date("2026-07-15T20:00:00.000Z"),
+      finishedAt: new Date("2026-07-15T20:01:00.000Z"),
+      contextSnapshot: {
+        issueId: sourceIssueId,
+        aiRouterSelection: { poolId: randomUUID(), memberId: "member-a" },
+      },
+    });
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+
+    const before = Date.now();
+    const result = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(result.providerQuotaMonitored).toBe(1);
+    const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+    expect(updatedIssue?.monitorNotes).toBe(
+      "Provider usage quota reached on one pool member; re-route the original assignee to another pool member shortly.",
+    );
+    const nextCheckAt = updatedIssue?.monitorNextCheckAt?.getTime() ?? 0;
+    expect(nextCheckAt).toBeGreaterThanOrEqual(before + 2 * 60_000);
+    expect(nextCheckAt).toBeLessThanOrEqual(Date.now() + 2 * 60_000);
+    expect(nextCheckAt).toBeLessThan(accountReset.getTime());
+    const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(updatedRun?.resultJson).toMatchObject({ retryNotBefore: accountReset.toISOString() });
+  });
+
   it("audits a provider-quota wait block as a standard issue.updated status change", async () => {
     const { companyId, coderId, sourceIssue } = await seedCompany();
     const pluginEvents: PluginEvent[] = [];
