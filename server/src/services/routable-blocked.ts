@@ -114,8 +114,10 @@ export async function deliverAgentUnblockNotification(input: {
    * BLA-6807: the given issues that have a live execution path (a queued or
    * running run, a pending wake, or a scheduled retry). Without an unblock
    * owner, only blockers outside this set are stalled and get a hand-back.
+   * `null` (or a rejection) means the read failed: no owner-less hand-back is
+   * sent and the task is not marked notified.
    */
-  listLiveIssueIds?: (issueIds: string[]) => Promise<Set<string>>;
+  listLiveIssueIds?: (issueIds: string[]) => Promise<Set<string> | null>;
 }) {
   const { issue } = input;
   if (!isProspectiveBlockedTransition(issue) || issue.blockedOwnerNotifiedAt) {
@@ -132,7 +134,9 @@ export async function deliverAgentUnblockNotification(input: {
       // queued, is not stalled, so its owner has nothing to do yet. With no
       // stalled blocker, nobody is woken and the task is not marked notified.
       const blockerIds = [...new Set(candidates.filter(c => c.relation === "blocker").map(c => c.issueId))];
-      const live = blockerIds.length ? await input.listLiveIssueIds(blockerIds) : new Set<string>();
+      let live: Set<string> | null = new Set<string>();
+      if (blockerIds.length) live = await input.listLiveIssueIds(blockerIds).catch(() => null);
+      if (!live) return false;
       candidates = candidates.filter(c => c.relation !== "blocker" || !live.has(c.issueId));
     }
     const targets = pickBlockedHandBackOwners({ actorAgentId: input.actorAgentId,

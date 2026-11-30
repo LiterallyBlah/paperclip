@@ -45,13 +45,14 @@ describe.skipIf(!support.supported)("blocked hand-backs wake the named next owne
     return { company, executor, dependentOwner, parentOwner, blockerOwner, dependent, blocked };
   }
 
-  async function deliver(issue: typeof issues.$inferSelect, actorAgentId: string | null) {
+  async function deliver(issue: typeof issues.$inferSelect, actorAgentId: string | null,
+    listLiveIssueIds = (issueIds: string[]) => listIssueIdsWithLiveExecutionPath(db, issue.companyId, issueIds) as Promise<Set<string> | null>) {
     const wakeup = vi.fn(async () => undefined);
     const handBackWakeup = vi.fn(async (_agentId: string, _options: unknown) => undefined);
     const markNotified = vi.fn(async () => undefined);
     const delivered = await deliverAgentUnblockNotification({ issue, wakeup, handBackWakeup, markNotified, actorAgentId,
       listHandBackOwners: () => listBlockedHandBackOwners(db, issue),
-      listLiveIssueIds: (issueIds) => listIssueIdsWithLiveExecutionPath(db, issue.companyId, issueIds) });
+      listLiveIssueIds });
     return { delivered, wakeup, handBackWakeup, markNotified };
   }
 
@@ -134,6 +135,43 @@ describe.skipIf(!support.supported)("blocked hand-backs wake the named next owne
     expect(handBackWakeup).not.toHaveBeenCalled();
     expect(markNotified).not.toHaveBeenCalled();
   });
+
+  for (const status of ["running", "scheduled_retry"] as const) {
+    it(`wakes nobody when the only blocker's ${status} run carries its issue only as nativeIssueId`, async () => {
+      const { company, executor, blockerOwner, addBlocker, ownerless } = await seedOwnerless();
+      const blocker = await addBlocker("Blocker");
+      await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: blockerOwner.id, invocationSource: "assignment",
+        triggerDetail: "system", status, nativeIssueId: blocker.id, contextSnapshot: {} });
+      const { delivered, handBackWakeup, markNotified } = await deliver(ownerless, executor.id);
+      expect(delivered).toBe(false);
+      expect(handBackWakeup).not.toHaveBeenCalled();
+      expect(markNotified).not.toHaveBeenCalled();
+    });
+  }
+
+  it("wakes nobody when the only blocker has a deferred wake, held or not", async () => {
+    const { company, executor, blockerOwner, addBlocker, ownerless } = await seedOwnerless();
+    const blocker = await addBlocker("Blocker");
+    await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: blockerOwner.id, source: "automation",
+      reason: "issue_assigned", status: "deferred_issue_execution", payload: { issueId: blocker.id } });
+    const { delivered, handBackWakeup, markNotified } = await deliver(ownerless, executor.id);
+    expect(delivered).toBe(false);
+    expect(handBackWakeup).not.toHaveBeenCalled();
+    expect(markNotified).not.toHaveBeenCalled();
+  });
+
+  for (const failure of ["null", "rejection"] as const) {
+    it(`skips the owner-less hand-back, unmarked, when the liveness read fails (${failure})`, async () => {
+      const { executor, addBlocker, ownerless } = await seedOwnerless();
+      await addBlocker("Stalled blocker");
+      const failing = failure === "null" ? async () => null : async () => { throw new Error("read failed"); };
+      const { delivered, wakeup, handBackWakeup, markNotified } = await deliver(ownerless, executor.id, failing);
+      expect(delivered).toBe(false);
+      expect(wakeup).not.toHaveBeenCalled();
+      expect(handBackWakeup).not.toHaveBeenCalled();
+      expect(markNotified).not.toHaveBeenCalled();
+    });
+  }
 
   it("wakes only the stalled blocker's owner when another blocker is running", async () => {
     const { company, executor, blockerOwner, parentOwner, addBlocker, ownerless } = await seedOwnerless();

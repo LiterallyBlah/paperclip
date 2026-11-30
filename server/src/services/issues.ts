@@ -5523,119 +5523,54 @@ const BLOCKED_INBOX_ACTIVE_WAKE_STATUSES =
 const BLOCKED_INBOX_PENDING_INTERACTION_STATUSES = ["pending"] as const;
 
 /**
- * BLA-6807: the live execution paths of `issueIds`, as the blocked-inbox
- * liveness graph reads them: a queued or running run, a pending wake that no
- * recovery hold keeps from running, or a scheduled retry.
+ * BLA-6807: which of `issueIds` have a live execution path, for the owner-less
+ * blocked hand-back: a queued or running run, a scheduled retry, or any pending
+ * wake. A deferred wake behind a recovery hold still counts here (unlike the
+ * blocked inbox), so a held blocker does not draw another hand-back.
  */
-async function readLiveExecutionPathRows(dbOrTx: any, companyId: string, issueIds: string[]) {
-  const [activeRunRows, candidateWakeRows, scheduledRetryRows] = await Promise.all([
-    issueIds.length === 0
-      ? Promise.resolve([])
-      : dbOrTx
-          .select({
-            companyId: heartbeatRuns.companyId,
-            issueId: sql<string | null>`coalesce(
-              ${heartbeatRuns.contextSnapshot} ->> 'issueId',
-              ${heartbeatRuns.contextSnapshot} ->> 'taskId'
-            )`,
-            agentId: heartbeatRuns.agentId,
-            status: heartbeatRuns.status,
-          })
-          .from(heartbeatRuns)
-          .where(
-            and(
-              eq(heartbeatRuns.companyId, companyId),
-              inArray(heartbeatRuns.status, [
-                ...BLOCKED_INBOX_ACTIVE_RUN_STATUSES,
-              ]),
-              inArray(
-                sql<string>`coalesce(
-              ${heartbeatRuns.contextSnapshot} ->> 'issueId',
-              ${heartbeatRuns.contextSnapshot} ->> 'taskId'
-            )`,
-                issueIds,
-              ),
-            ),
-          ),
-    issueIds.length === 0
-      ? Promise.resolve([])
-      : dbOrTx
-          .select({
-            id: agentWakeupRequests.id,
-            companyId: agentWakeupRequests.companyId,
-            issueId: sql<string | null>`coalesce(
-              ${agentWakeupRequests.payload} ->> 'issueId',
-              ${agentWakeupRequests.payload} ->> 'taskId',
-              ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
-              ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
-            )`,
-            agentId: agentWakeupRequests.agentId,
-            status: agentWakeupRequests.status,
-          })
-          .from(agentWakeupRequests)
-          .where(
-            and(
-              eq(agentWakeupRequests.companyId, companyId),
-              inArray(agentWakeupRequests.status, [
-                ...BLOCKED_INBOX_ACTIVE_WAKE_STATUSES,
-              ]),
-              inArray(
-                sql<string>`coalesce(
-              ${agentWakeupRequests.payload} ->> 'issueId',
-              ${agentWakeupRequests.payload} ->> 'taskId',
-              ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
-              ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
-            )`,
-                issueIds,
-              ),
-            ),
-          ),
-    issueIds.length === 0
-      ? Promise.resolve([])
-      : dbOrTx
-          .select({
-            companyId: heartbeatRuns.companyId,
-            issueId: sql<string | null>`coalesce(
-              ${heartbeatRuns.contextSnapshot} ->> 'issueId',
-              ${heartbeatRuns.contextSnapshot} ->> 'taskId'
-            )`,
-            agentId: heartbeatRuns.agentId,
-            status: heartbeatRuns.status,
-          })
-          .from(heartbeatRuns)
-          .where(
-            and(
-              eq(heartbeatRuns.companyId, companyId),
-              eq(heartbeatRuns.status, "scheduled_retry"),
-              inArray(
-                sql<string>`coalesce(
-              ${heartbeatRuns.contextSnapshot} ->> 'issueId',
-              ${heartbeatRuns.contextSnapshot} ->> 'taskId'
-            )`,
-                issueIds,
-              ),
-            ),
-          ),
-  ]);
-  // A deferred wake that a recovery hold keeps from running is not live work.
-  const wakeRows = await withoutDeferredWakesBehindHold(
-    dbOrTx,
-    companyId,
-    candidateWakeRows as Array<{ id: string; companyId: string; issueId: string | null; agentId: string | null; status: string }>,
-  );
-  return { activeRunRows, wakeRows, scheduledRetryRows };
-}
-
-/** BLA-6807: which of `issueIds` have a live execution path (see `readLiveExecutionPathRows`). */
 export async function listIssueIdsWithLiveExecutionPath(dbOrTx: any, companyId: string, issueIds: string[]) {
-  const paths = await readLiveExecutionPathRows(dbOrTx, companyId, issueIds);
   const live = new Set<string>();
-  for (const row of [...paths.activeRunRows, ...paths.wakeRows, ...paths.scheduledRetryRows] as Array<{ issueId: string | null }>) {
+  if (issueIds.length === 0) return live;
+  // Persisted run identity first, snapshot fallback for older rows (matches heartbeat_runs_company_origin_issue_idx).
+  const runIssueId = sql<string | null>`coalesce(
+    ${heartbeatRuns.nativeIssueId}::text,
+    nullif(${heartbeatRuns.contextSnapshot}->>'issueId', ''),
+    nullif(${heartbeatRuns.contextSnapshot}->>'taskId', ''),
+    nullif(${heartbeatRuns.contextSnapshot}->>'taskKey', '')
+  )`;
+  const wakeIssueId = sql<string | null>`coalesce(
+    ${agentWakeupRequests.payload} ->> 'issueId',
+    ${agentWakeupRequests.payload} ->> 'taskId',
+    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+  )`;
+  const [runRows, wakeRows] = await Promise.all([
+    dbOrTx
+      .select({ issueId: runIssueId })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          inArray(heartbeatRuns.status, [...BLOCKED_INBOX_ACTIVE_RUN_STATUSES, "scheduled_retry"]),
+          inArray(runIssueId, issueIds),
+        ),
+      ),
+    dbOrTx
+      .select({ issueId: wakeIssueId })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          inArray(agentWakeupRequests.status, [...BLOCKED_INBOX_ACTIVE_WAKE_STATUSES]),
+          inArray(wakeIssueId, issueIds),
+        ),
+      ),
+  ]);
+  for (const row of [...runRows, ...wakeRows] as Array<{ issueId: string | null }>) {
     if (row.issueId) live.add(row.issueId);
   }
   return live;
 }
-
 const BLOCKED_INBOX_PENDING_APPROVAL_STATUSES = [
   "pending",
   "revision_requested",
@@ -6083,12 +6018,100 @@ async function listIssueBlockedInboxAttentionMap(
   );
 
   const [
-    liveExecutionPaths,
+    activeRunRows,
+    candidateWakeRows,
+    scheduledRetryRows,
     interactionRows,
     approvalRows,
     handoffMap,
   ] = await Promise.all([
-    readLiveExecutionPathRows(dbOrTx, companyId, graphIssueIds),
+    graphIssueIds.length === 0
+      ? Promise.resolve([])
+      : dbOrTx
+          .select({
+            companyId: heartbeatRuns.companyId,
+            issueId: sql<string | null>`coalesce(
+              ${heartbeatRuns.contextSnapshot} ->> 'issueId',
+              ${heartbeatRuns.contextSnapshot} ->> 'taskId'
+            )`,
+            agentId: heartbeatRuns.agentId,
+            status: heartbeatRuns.status,
+          })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, companyId),
+              inArray(heartbeatRuns.status, [
+                ...BLOCKED_INBOX_ACTIVE_RUN_STATUSES,
+              ]),
+              inArray(
+                sql<string>`coalesce(
+              ${heartbeatRuns.contextSnapshot} ->> 'issueId',
+              ${heartbeatRuns.contextSnapshot} ->> 'taskId'
+            )`,
+                graphIssueIds,
+              ),
+            ),
+          ),
+    graphIssueIds.length === 0
+      ? Promise.resolve([])
+      : dbOrTx
+          .select({
+            id: agentWakeupRequests.id,
+            companyId: agentWakeupRequests.companyId,
+            issueId: sql<string | null>`coalesce(
+              ${agentWakeupRequests.payload} ->> 'issueId',
+              ${agentWakeupRequests.payload} ->> 'taskId',
+              ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+              ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+            )`,
+            agentId: agentWakeupRequests.agentId,
+            status: agentWakeupRequests.status,
+          })
+          .from(agentWakeupRequests)
+          .where(
+            and(
+              eq(agentWakeupRequests.companyId, companyId),
+              inArray(agentWakeupRequests.status, [
+                ...BLOCKED_INBOX_ACTIVE_WAKE_STATUSES,
+              ]),
+              inArray(
+                sql<string>`coalesce(
+              ${agentWakeupRequests.payload} ->> 'issueId',
+              ${agentWakeupRequests.payload} ->> 'taskId',
+              ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+              ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+            )`,
+                graphIssueIds,
+              ),
+            ),
+          ),
+    graphIssueIds.length === 0
+      ? Promise.resolve([])
+      : dbOrTx
+          .select({
+            companyId: heartbeatRuns.companyId,
+            issueId: sql<string | null>`coalesce(
+              ${heartbeatRuns.contextSnapshot} ->> 'issueId',
+              ${heartbeatRuns.contextSnapshot} ->> 'taskId'
+            )`,
+            agentId: heartbeatRuns.agentId,
+            status: heartbeatRuns.status,
+          })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, companyId),
+              eq(heartbeatRuns.status, "scheduled_retry"),
+              inArray(
+                sql<string>`coalesce(
+              ${heartbeatRuns.contextSnapshot} ->> 'issueId',
+              ${heartbeatRuns.contextSnapshot} ->> 'taskId'
+            )`,
+                graphIssueIds,
+              ),
+            ),
+          ),
     graphIssueIds.length === 0
       ? Promise.resolve([])
       : dbOrTx
@@ -6133,7 +6156,12 @@ async function listIssueBlockedInboxAttentionMap(
     }),
   ]);
 
-  const { activeRunRows, wakeRows, scheduledRetryRows } = liveExecutionPaths;
+  // A deferred wake that a recovery hold keeps from running is not live work.
+  const wakeRows = await withoutDeferredWakesBehindHold(
+    dbOrTx,
+    companyId,
+    candidateWakeRows as Array<{ id: string; companyId: string; issueId: string | null; agentId: string | null; status: string }>,
+  );
 
   const pendingInteractions = (
     interactionRows as BlockedInboxInteractionRow[]
