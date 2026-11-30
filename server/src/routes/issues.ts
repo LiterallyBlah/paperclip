@@ -363,6 +363,7 @@ import {
   ISSUE_WAKE_DIAGNOSTICS_LOOKBACK_DAYS,
   ISSUE_WAKE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS,
   ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS,
+  listIssueIdsWithLiveExecutionPath,
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
 } from "../services/issues.js";
@@ -16589,6 +16590,15 @@ export function issueRoutes(
             return [];
           }),
           handBackWakeup: heartbeat.wakeup,
+          // A failed liveness read returns null: the owner-less hand-back is skipped and not marked sent.
+          listLiveIssueIds: async (issueIds) => {
+            try {
+              return await listIssueIdsWithLiveExecutionPath(db, blockedIssue.companyId, issueIds);
+            } catch (err) {
+              logger.warn({ err, issueId: blockedIssue.id }, "blocked hand-back liveness read failed");
+              return null;
+            }
+          },
           markNotified: async (blockedOwnerNotifiedAt) => {
             ownerNotifiedAt = blockedOwnerNotifiedAt;
           },

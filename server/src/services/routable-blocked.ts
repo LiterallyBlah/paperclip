@@ -110,6 +110,14 @@ export async function deliverAgentUnblockNotification(input: {
   /** Candidate next owners for a self-owned or owner-less hand-back. */
   listHandBackOwners?: () => Promise<BlockedHandBackOwner[]>;
   handBackWakeup?: HandBackWakeup;
+  /**
+   * BLA-6807: the given issues that have a live execution path (a queued or
+   * running run, a pending wake, or a scheduled retry). Without an unblock
+   * owner, only blockers outside this set are stalled and get a hand-back.
+   * `null` (or a rejection) means the read failed: no owner-less hand-back is
+   * sent and the task is not marked notified.
+   */
+  listLiveIssueIds?: (issueIds: string[]) => Promise<Set<string> | null>;
 }) {
   const { issue } = input;
   if (!isProspectiveBlockedTransition(issue) || issue.blockedOwnerNotifiedAt) {
@@ -120,8 +128,19 @@ export async function deliverAgentUnblockNotification(input: {
   if (owner === "board" || (owner && !("agentId" in owner))) return false;
   if (!owner || (input.actorAgentId && owner.agentId === input.actorAgentId)) {
     if (!input.listHandBackOwners || !input.handBackWakeup) return false;
+    let candidates = await input.listHandBackOwners();
+    if (!owner && input.listLiveIssueIds) {
+      // BLA-6807: a blocker that is already running, or has a wake or retry
+      // queued, is not stalled, so its owner has nothing to do yet. With no
+      // stalled blocker, nobody is woken and the task is not marked notified.
+      const blockerIds = [...new Set(candidates.filter(c => c.relation === "blocker").map(c => c.issueId))];
+      let live: Set<string> | null = new Set<string>();
+      if (blockerIds.length) live = await input.listLiveIssueIds(blockerIds).catch(() => null);
+      if (!live) return false;
+      candidates = candidates.filter(c => c.relation !== "blocker" || !live.has(c.issueId));
+    }
     const targets = pickBlockedHandBackOwners({ actorAgentId: input.actorAgentId,
-      selfOwnedDescriptor: Boolean(owner), candidates: await input.listHandBackOwners() });
+      selfOwnedDescriptor: Boolean(owner), candidates });
     const blockedTransitionAt = issue.blockedTransitionAt.toISOString();
     for (const target of targets) {
       await input.handBackWakeup(target.agentId, {

@@ -5521,6 +5521,56 @@ const BLOCKED_INBOX_ACTIVE_RUN_STATUSES = ["queued", "running"] as const;
 const BLOCKED_INBOX_ACTIVE_WAKE_STATUSES =
   SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES;
 const BLOCKED_INBOX_PENDING_INTERACTION_STATUSES = ["pending"] as const;
+
+/**
+ * BLA-6807: which of `issueIds` have a live execution path, for the owner-less
+ * blocked hand-back: a queued or running run, a scheduled retry, or any pending
+ * wake. A deferred wake behind a recovery hold still counts here (unlike the
+ * blocked inbox), so a held blocker does not draw another hand-back.
+ */
+export async function listIssueIdsWithLiveExecutionPath(dbOrTx: any, companyId: string, issueIds: string[]) {
+  const live = new Set<string>();
+  if (issueIds.length === 0) return live;
+  // Persisted run identity first, snapshot fallback for older rows (matches heartbeat_runs_company_origin_issue_idx).
+  const runIssueId = sql<string | null>`coalesce(
+    ${heartbeatRuns.nativeIssueId}::text,
+    nullif(${heartbeatRuns.contextSnapshot}->>'issueId', ''),
+    nullif(${heartbeatRuns.contextSnapshot}->>'taskId', ''),
+    nullif(${heartbeatRuns.contextSnapshot}->>'taskKey', '')
+  )`;
+  const wakeIssueId = sql<string | null>`coalesce(
+    ${agentWakeupRequests.payload} ->> 'issueId',
+    ${agentWakeupRequests.payload} ->> 'taskId',
+    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+  )`;
+  const [runRows, wakeRows] = await Promise.all([
+    dbOrTx
+      .select({ issueId: runIssueId })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          inArray(heartbeatRuns.status, [...BLOCKED_INBOX_ACTIVE_RUN_STATUSES, "scheduled_retry"]),
+          inArray(runIssueId, issueIds),
+        ),
+      ),
+    dbOrTx
+      .select({ issueId: wakeIssueId })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          inArray(agentWakeupRequests.status, [...BLOCKED_INBOX_ACTIVE_WAKE_STATUSES]),
+          inArray(wakeIssueId, issueIds),
+        ),
+      ),
+  ]);
+  for (const row of [...runRows, ...wakeRows] as Array<{ issueId: string | null }>) {
+    if (row.issueId) live.add(row.issueId);
+  }
+  return live;
+}
 const BLOCKED_INBOX_PENDING_APPROVAL_STATUSES = [
   "pending",
   "revision_requested",

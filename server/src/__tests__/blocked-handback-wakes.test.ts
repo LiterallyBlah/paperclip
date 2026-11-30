@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, companies, createDb, issueRelations, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
   deliverAgentUnblockNotification,
@@ -12,6 +12,7 @@ import {
   ROUTABLE_BLOCKED_ROLLOUT_AT,
 } from "../services/routable-blocked.js";
 import { verifyBlockerStallWake } from "../services/recovery/blocker-stall-wakeups.js";
+import { listIssueIdsWithLiveExecutionPath } from "../services/issues.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 if (!support.supported) console.warn(`Skipping blocked hand-back wake tests: ${support.reason}`);
@@ -44,12 +45,14 @@ describe.skipIf(!support.supported)("blocked hand-backs wake the named next owne
     return { company, executor, dependentOwner, parentOwner, blockerOwner, dependent, blocked };
   }
 
-  async function deliver(issue: typeof issues.$inferSelect, actorAgentId: string | null) {
+  async function deliver(issue: typeof issues.$inferSelect, actorAgentId: string | null,
+    listLiveIssueIds = (issueIds: string[]) => listIssueIdsWithLiveExecutionPath(db, issue.companyId, issueIds) as Promise<Set<string> | null>) {
     const wakeup = vi.fn(async () => undefined);
     const handBackWakeup = vi.fn(async (_agentId: string, _options: unknown) => undefined);
     const markNotified = vi.fn(async () => undefined);
     const delivered = await deliverAgentUnblockNotification({ issue, wakeup, handBackWakeup, markNotified, actorAgentId,
-      listHandBackOwners: () => listBlockedHandBackOwners(db, issue) });
+      listHandBackOwners: () => listBlockedHandBackOwners(db, issue),
+      listLiveIssueIds });
     return { delivered, wakeup, handBackWakeup, markNotified };
   }
 
@@ -90,6 +93,107 @@ describe.skipIf(!support.supported)("blocked hand-backs wake the named next owne
     const { handBackWakeup } = await deliver(ownerless, executor.id);
     expect(handBackWakeup.mock.calls.map(call => [call[0], (call[1] as { payload: { issueId: string } }).payload.issueId]))
       .toEqual([[blockerOwner.id, blocker.id]]);
+  });
+
+  // BLA-6807: without an unblock owner, only a stalled blocker's owner is woken.
+  async function seedOwnerless() {
+    const seeded = await seed();
+    const { company, blockerOwner, blocked } = seeded;
+    const addBlocker = async (title: string, ownerId = blockerOwner.id) => {
+      const [blocker] = await db.insert(issues).values({ companyId: company.id, title, status: "in_progress",
+        assigneeAgentId: ownerId }).returning();
+      await db.insert(issueRelations).values({ companyId: company.id, issueId: blocker.id, relatedIssueId: blocked.id, type: "blocks" });
+      return blocker;
+    };
+    const [ownerless] = await db.update(issues).set({ unblockDescriptor: null }).where(eq(issues.id, blocked.id)).returning();
+    return { ...seeded, addBlocker, ownerless };
+  }
+  const liveRun = (companyId: string, agentId: string, issueId: string, status: "running" | "queued" | "scheduled_retry") =>
+    db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "assignment", triggerDetail: "system", status,
+      contextSnapshot: { issueId, wakeReason: "issue_assigned" } });
+
+  for (const status of ["running", "queued", "scheduled_retry"] as const) {
+    it(`wakes nobody, and leaves the task unnotified, when the only blocker has a ${status} run`, async () => {
+      const { company, executor, blockerOwner, addBlocker, ownerless } = await seedOwnerless();
+      const blocker = await addBlocker("Blocker");
+      await liveRun(company.id, blockerOwner.id, blocker.id, status);
+      const { delivered, wakeup, handBackWakeup, markNotified } = await deliver(ownerless, executor.id);
+      expect(delivered).toBe(false);
+      expect(wakeup).not.toHaveBeenCalled();
+      expect(handBackWakeup).not.toHaveBeenCalled();
+      expect(markNotified).not.toHaveBeenCalled();
+    });
+  }
+
+  it("wakes nobody when the only blocker has a queued wake", async () => {
+    const { company, executor, blockerOwner, addBlocker, ownerless } = await seedOwnerless();
+    const blocker = await addBlocker("Blocker");
+    await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: blockerOwner.id, source: "automation",
+      reason: "issue_assigned", status: "queued", payload: { issueId: blocker.id } });
+    const { delivered, handBackWakeup, markNotified } = await deliver(ownerless, executor.id);
+    expect(delivered).toBe(false);
+    expect(handBackWakeup).not.toHaveBeenCalled();
+    expect(markNotified).not.toHaveBeenCalled();
+  });
+
+  for (const status of ["running", "scheduled_retry"] as const) {
+    it(`wakes nobody when the only blocker's ${status} run carries its issue only as nativeIssueId`, async () => {
+      const { company, executor, blockerOwner, addBlocker, ownerless } = await seedOwnerless();
+      const blocker = await addBlocker("Blocker");
+      await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: blockerOwner.id, invocationSource: "assignment",
+        triggerDetail: "system", status, nativeIssueId: blocker.id, contextSnapshot: {} });
+      const { delivered, handBackWakeup, markNotified } = await deliver(ownerless, executor.id);
+      expect(delivered).toBe(false);
+      expect(handBackWakeup).not.toHaveBeenCalled();
+      expect(markNotified).not.toHaveBeenCalled();
+    });
+  }
+
+  it("wakes nobody when the only blocker has a deferred wake, held or not", async () => {
+    const { company, executor, blockerOwner, addBlocker, ownerless } = await seedOwnerless();
+    const blocker = await addBlocker("Blocker");
+    await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: blockerOwner.id, source: "automation",
+      reason: "issue_assigned", status: "deferred_issue_execution", payload: { issueId: blocker.id } });
+    const { delivered, handBackWakeup, markNotified } = await deliver(ownerless, executor.id);
+    expect(delivered).toBe(false);
+    expect(handBackWakeup).not.toHaveBeenCalled();
+    expect(markNotified).not.toHaveBeenCalled();
+  });
+
+  for (const failure of ["null", "rejection"] as const) {
+    it(`skips the owner-less hand-back, unmarked, when the liveness read fails (${failure})`, async () => {
+      const { executor, addBlocker, ownerless } = await seedOwnerless();
+      await addBlocker("Stalled blocker");
+      const failing = failure === "null" ? async () => null : async () => { throw new Error("read failed"); };
+      const { delivered, wakeup, handBackWakeup, markNotified } = await deliver(ownerless, executor.id, failing);
+      expect(delivered).toBe(false);
+      expect(wakeup).not.toHaveBeenCalled();
+      expect(handBackWakeup).not.toHaveBeenCalled();
+      expect(markNotified).not.toHaveBeenCalled();
+    });
+  }
+
+  it("wakes only the stalled blocker's owner when another blocker is running", async () => {
+    const { company, executor, blockerOwner, parentOwner, addBlocker, ownerless } = await seedOwnerless();
+    const running = await addBlocker("Running blocker", parentOwner.id);
+    await liveRun(company.id, parentOwner.id, running.id, "running");
+    const stalled = await addBlocker("Stalled blocker");
+    // A finished run is not a live path.
+    await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: blockerOwner.id, invocationSource: "assignment",
+      triggerDetail: "system", status: "succeeded", contextSnapshot: { issueId: stalled.id } });
+    const { delivered, handBackWakeup, markNotified } = await deliver(ownerless, executor.id);
+    expect(delivered).toBe(true);
+    expect(handBackWakeup.mock.calls.map(call => [call[0], (call[1] as { payload: { issueId: string } }).payload.issueId]))
+      .toEqual([[blockerOwner.id, stalled.id]]);
+    expect(markNotified).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the self-owned hand-back even when the next owner's task is running", async () => {
+    const { company, executor, dependentOwner, dependent, blocked } = await seed();
+    await liveRun(company.id, dependentOwner.id, dependent.id, "running");
+    const { delivered, handBackWakeup } = await deliver(blocked, executor.id);
+    expect(delivered).toBe(true);
+    expect(handBackWakeup.mock.calls.map(call => call[0])).toEqual([dependentOwner.id]);
   });
 
   it("keeps the named owner's wake when another agent owns the unblock", async () => {
