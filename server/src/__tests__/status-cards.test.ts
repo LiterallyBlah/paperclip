@@ -1065,6 +1065,116 @@ describeEmbeddedPostgres("status card routes", () => {
     expect(await db.select().from(issues)).toHaveLength(1);
   });
 
+  async function seedRefreshableCard(companyId: string, prompt: string) {
+    const service = statusCardService(db);
+    await issueService(db).create(companyId, { title: "Watched blocker", status: "blocked", priority: "medium" });
+    const card = await service.create(companyId, {
+      interestPrompt: prompt, titlePinned: false,
+      refreshPolicy: { ...defaultStatusCardRefreshPolicy, mode: "manual" },
+    }, { agentId: null, userId: "board-user" });
+    await db.update(statusCards).set({
+      state: "active", fingerprint: {},
+      queries: [{ scope: "issues", status: ["blocked"], sort: "updated", limit: 20, offset: 0 }] as typeof card.queries,
+    }).where(eq(statusCards.id, card.id));
+    return card;
+  }
+
+  it("cancels a claimed generation task when a refresh supersedes it", async () => {
+    const company = await seedCompany();
+    const summarizer = await seedSummarizer(company.id);
+    const service = statusCardService(db);
+    const card = await seedRefreshableCard(company.id, "Superseded refresh");
+    const first = await service.requestRefresh(card.id, { trigger: "manual" });
+    const oldIssueId = first.generatingIssue!.id;
+    const run = await seedRun(company.id, summarizer.id);
+    await db.update(issues).set({ status: "in_progress", checkoutRunId: run.id, executionRunId: run.id }).where(eq(issues.id, oldIssueId));
+    // The claimed task stalls: the card releases its claim, the task stays open.
+    await issueService(db).update(oldIssueId, { status: "blocked" });
+    expect(await service.getById(card.id)).toMatchObject({ generatingIssueId: null });
+
+    const next = await service.requestRefresh(card.id, { trigger: "manual" });
+    const newIssue = next.generatingIssue!;
+    expect(newIssue.id).not.toBe(oldIssueId);
+    expect(await service.getById(card.id)).toMatchObject({ generatingIssueId: newIssue.id });
+    expect(await issueService(db).getById(oldIssueId)).toMatchObject({ status: "cancelled" });
+    expect(await issueService(db).getById(newIssue.id)).toMatchObject({ status: "todo" });
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, oldIssueId));
+    expect(comments).toHaveLength(1);
+    expect(comments[0]).toMatchObject({ authorType: "system" });
+    expect(comments[0]!.body).toContain(newIssue.identifier ?? newIssue.id);
+    // The new task is untouched.
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, newIssue.id))).toHaveLength(0);
+  });
+
+  it("cancels a claimed compile task when a recompile with a new prompt supersedes it", async () => {
+    const company = await seedCompany();
+    await enableStatusCards();
+    await seedSummarizer(company.id);
+    const app = createApp(db, localBoardActor());
+    const created = await request(app)
+      .post(`/api/companies/${company.id}/status-cards`)
+      .send({ interestPrompt: "Blocked launch tasks" });
+    const cardId = created.body.id as string;
+    const oldIssueId = created.body.generatingIssueId as string;
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, oldIssueId));
+    await db.update(statusCards).set({ interestPrompt: "Blocked release tasks" }).where(eq(statusCards.id, cardId));
+
+    const rerun = await request(app).post(`/api/status-cards/${cardId}/recompile`);
+    expect(rerun.status).toBe(202);
+    expect(rerun.body.generatingIssue.id).not.toBe(oldIssueId);
+    expect(await issueService(db).getById(oldIssueId)).toMatchObject({ status: "cancelled" });
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, oldIssueId));
+    expect(comments.map((comment) => comment.body).join("\n")).toContain(rerun.body.generatingIssue.identifier);
+  });
+
+  it("cancels the generation task behind a stale summary write and keeps refusing the write", async () => {
+    const company = await seedCompany();
+    const summarizer = await seedSummarizer(company.id);
+    const service = statusCardService(db);
+    const card = await seedRefreshableCard(company.id, "Stale writer");
+    const first = await service.requestRefresh(card.id, { trigger: "manual" });
+    const staleIssueId = first.generatingIssue!.id;
+    const run = await seedRun(company.id, summarizer.id);
+    await db.update(issues).set({ status: "in_progress", checkoutRunId: run.id, executionRunId: run.id }).where(eq(issues.id, staleIssueId));
+    // The card has moved on from this task (released while the run was busy).
+    await db.update(statusCards).set({ generatingIssueId: null }).where(eq(statusCards.id, card.id));
+
+    const write = () => service.writeSummary(card.id, {
+      generationIssueId: staleIssueId, markdown: "Late summary",
+      changeSummary: "Late", model: "test",
+    }, { agentId: summarizer.id, runId: run.id });
+    await expect(write()).rejects.toMatchObject({
+      status: 409,
+      details: { code: "status_card_generation_superseded", generationTaskCancelled: true },
+    });
+    expect(await issueService(db).getById(staleIssueId)).toMatchObject({ status: "cancelled" });
+    expect(await service.getById(card.id)).toMatchObject({ generatingIssueId: null, documentId: null });
+    const rows = await db.select().from(statusCardUpdates).where(eq(statusCardUpdates.generationIssueId, staleIssueId));
+    expect(rows.every((row) => row.status === "failed" && row.finishedAt)).toBe(true);
+    expect(rows[0]!.error).toContain("Superseded");
+    // A retry is still refused, and nothing else is cancelled.
+    await expect(write()).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("does not cancel a stale generation task for a writer that is not its assignee", async () => {
+    const company = await seedCompany();
+    const summarizer = await seedSummarizer(company.id);
+    const other = await db.insert(agents).values({
+      companyId: company.id, name: "Coder", role: "engineer", status: "active", adapterType: "process", adapterConfig: {},
+    }).returning().then((rows) => rows[0]!);
+    const service = statusCardService(db);
+    const card = await seedRefreshableCard(company.id, "Foreign stale writer");
+    const first = await service.requestRefresh(card.id, { trigger: "manual" });
+    const staleIssueId = first.generatingIssue!.id;
+    const run = await seedRun(company.id, other.id);
+    await db.update(issues).set({ status: "in_progress", checkoutRunId: run.id }).where(eq(issues.id, staleIssueId));
+    await db.update(statusCards).set({ generatingIssueId: null }).where(eq(statusCards.id, card.id));
+    await expect(service.writeSummary(card.id, {
+      generationIssueId: staleIssueId, markdown: "Late summary", changeSummary: "Late", model: "test",
+    }, { agentId: other.id, runId: run.id })).rejects.toMatchObject({ status: 403 });
+    expect(await issueService(db).getById(staleIssueId)).toMatchObject({ status: "in_progress", assigneeAgentId: summarizer.id });
+  });
+
   it("rejects status-card writes from the wrong agent, issue, or run", async () => {
     const company = await seedCompany();
     await enableStatusCards();

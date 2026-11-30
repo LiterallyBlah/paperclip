@@ -712,6 +712,7 @@ export function statusCardService(
       .set({ generatingIssueId: generationIssue!.id, state: "compiling", failureReason: null, updatedAt: createdAt })
       .where(eq(statusCards.id, card.id))
       .returning());
+    await cancelSupersededGenerationTasks(nextCard!, generationIssue!);
     return {
       card: nextCard!,
       generatingIssue: generationIssue!,
@@ -751,7 +752,11 @@ export function statusCardService(
     }
   }
 
-  async function writeQuery(cardId: string, input: WriteStatusCardQuery, actor: StatusCardWriter) {
+  function writeQuery(cardId: string, input: WriteStatusCardQuery, actor: StatusCardWriter) {
+    return withStaleWriterClose(cardId, input.generationIssueId, actor, () => writeQueryUnchecked(cardId, input, actor));
+  }
+
+  async function writeQueryUnchecked(cardId: string, input: WriteStatusCardQuery, actor: StatusCardWriter) {
     const card = await getById(cardId);
     if (!card) throw notFound("Status card not found");
     if (card.archivedAt) throw unprocessable("Archived status cards cannot accept generation writes");
@@ -948,6 +953,118 @@ export function statusCardService(
     for (const publication of publications) publishActivity(publication);
     await executeIssuePostCommitActions(db, postCommitActions);
     return admitted;
+  }
+
+  /**
+   * Cancel one open generation task that can no longer land its result, with a
+   * short system comment naming what replaced it. Its open ledger rows are
+   * closed as superseded first, so the issue-service cancellation hook (which
+   * only fills unfinished rows) keeps that reason. Returns whether this call
+   * cancelled the task.
+   */
+  async function cancelGenerationTask(
+    card: StatusCardRow,
+    issueId: string,
+    replacement: { id: string; identifier: string | null } | null,
+  ) {
+    const reason = replacement
+      ? `Superseded by status-card generation task ${replacement.identifier ?? replacement.id}.`
+      : "Superseded: this is no longer the status card's current generation task.";
+    await db.update(statusCardUpdates)
+      .set({ status: "failed", error: reason, finishedAt: new Date() })
+      .where(and(eq(statusCardUpdates.cardId, card.id), eq(statusCardUpdates.generationIssueId, issueId),
+        isNull(statusCardUpdates.finishedAt)));
+    const postCommitActions: IssuePostCommitAction[] = [];
+    const publications: ActivityPublication[] = [];
+    const cancelled = await db.transaction(async tx => {
+      const [current] = await tx.select({ status: issues.status }).from(issues)
+        .where(and(eq(issues.id, issueId), eq(issues.companyId, card.companyId))).for("update");
+      if (!current || TERMINAL_ISSUE_STATUSES.has(current.status)) return false;
+      // The card must not have moved back onto this task in the meantime.
+      const [claim] = await tx.select({ id: statusCards.id }).from(statusCards)
+        .where(and(eq(statusCards.id, card.id), eq(statusCards.generatingIssueId, issueId))).limit(1);
+      if (claim) return false;
+      await issueService(tx as unknown as Db).update(issueId,
+        { status: "cancelled", companyGuard: card.companyId }, tx, publications, postCommitActions);
+      return true;
+    });
+    for (const publication of publications) publishActivity(publication);
+    await executeIssuePostCommitActions(db, postCommitActions);
+    if (cancelled) {
+      // Cancel first, then comment, so the comment never lands on an open task.
+      await issuesSvc().addComment(issueId, `${reason} Closed automatically; nothing is left to do here.`, {}, { authorType: "system" });
+    }
+    return cancelled;
+  }
+
+  /**
+   * BLA-6690: when a refresh or recompile moves the card onto a new generation
+   * task, every other open generation task for the card (claimed or not, and
+   * including blocked ones whose claim was already released) is superseded.
+   * Cancel them now instead of leaving them for the assignee, and recovery, to
+   * discover. Best effort: a failure here never fails the refresh itself.
+   */
+  async function cancelSupersededGenerationTasks(card: StatusCardRow, replacement: { id: string; identifier: string | null }) {
+    try {
+      const candidates = await db.select({ id: issues.id, description: issues.description }).from(issues)
+        .where(and(
+          eq(issues.companyId, card.companyId),
+          ne(issues.id, replacement.id),
+          isNotNull(issues.hiddenAt),
+          sql`${issues.status} not in ('done', 'cancelled')`,
+          sql`position(${card.id} in coalesce(${issues.description}, '')) > 0`,
+        ));
+      for (const candidate of candidates) {
+        const payload = parseGenerationPayload(candidate.description);
+        if (payload?.statusCardId !== card.id || payload?.companyId !== card.companyId) continue;
+        await cancelGenerationTask(card, candidate.id, replacement);
+      }
+    } catch (err) {
+      logger.warn({ err, cardId: card.id, companyId: card.companyId }, "status card superseded-task cleanup failed");
+    }
+  }
+
+  /**
+   * BLA-6690: a write refused because its generation task is no longer the
+   * card's current one closes that task, so its agent has nothing left to
+   * block on. Authorisation is unchanged: the write is still refused, and
+   * only the task's own assignee, writing for this card, triggers the close.
+   */
+  async function closeStaleGenerationWriter(cardId: string, generationIssueId: string, actor: StatusCardWriter) {
+    if (!actor.agentId) return false;
+    try {
+      const card = await getById(cardId);
+      if (!card || card.generatingIssueId === generationIssueId) return false;
+      const issue = await db.select().from(issues).where(eq(issues.id, generationIssueId)).then((rows) => rows[0] ?? null);
+      if (!issue || issue.companyId !== card.companyId || issue.assigneeAgentId !== actor.agentId) return false;
+      if (TERMINAL_ISSUE_STATUSES.has(issue.status)) return false;
+      const payload = parseGenerationPayload(issue.description);
+      if (payload?.statusCardId !== card.id || payload?.companyId !== card.companyId || payload?.generationIssueId !== issue.id) return false;
+      const replacement = card.generatingIssueId
+        ? await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
+          .where(and(eq(issues.id, card.generatingIssueId), eq(issues.companyId, card.companyId))).then((rows) => rows[0] ?? null)
+        : null;
+      return await cancelGenerationTask(card, issue.id, replacement);
+    } catch (err) {
+      logger.warn({ err, cardId, generationIssueId }, "status card stale-writer close failed");
+      return false;
+    }
+  }
+
+  /** Run a summarizer write; a stale-task refusal also cancels that task. */
+  async function withStaleWriterClose<T>(cardId: string, generationIssueId: string, actor: StatusCardWriter, write: () => Promise<T>) {
+    try {
+      return await write();
+    } catch (err) {
+      if (await closeStaleGenerationWriter(cardId, generationIssueId, actor)) {
+        throw conflict("Status-card generation was superseded by a newer task; this generation task has been cancelled", {
+          code: "status_card_generation_superseded",
+          generationIssueId,
+          generationTaskCancelled: true,
+        });
+      }
+      throw err;
+    }
   }
 
   async function refreshCurrentCard(cardId: string, input: {
@@ -1151,6 +1268,7 @@ export function statusCardService(
       const winnerIssue = await db.select().from(issues).where(eq(issues.id, winner.generatingIssueId)).then((rows) => rows[0] ?? null);
       return { card: winner, generatingIssue: winnerIssue, alreadyGenerating: true, enqueued: false, kind, changes };
     }
+    await cancelSupersededGenerationTasks(next, generationIssue!);
     if (!deduplicated || isReopenableGenerationStatus(created.status)) {
       await db.insert(statusCardUpdates).values({
         cardId: card.id,
@@ -1297,7 +1415,11 @@ export function statusCardService(
     return { evaluated, enqueued, deferredCompanyIds };
   }
 
-  async function writeSummary(cardId: string, input: WriteStatusCardSummary, actor: StatusCardWriter) {
+  function writeSummary(cardId: string, input: WriteStatusCardSummary, actor: StatusCardWriter) {
+    return withStaleWriterClose(cardId, input.generationIssueId, actor, () => writeSummaryUnchecked(cardId, input, actor));
+  }
+
+  async function writeSummaryUnchecked(cardId: string, input: WriteStatusCardSummary, actor: StatusCardWriter) {
     const card = await getById(cardId);
     if (!card) throw notFound("Status card not found");
     if (card.archivedAt) throw unprocessable("Archived status cards cannot accept summaries");

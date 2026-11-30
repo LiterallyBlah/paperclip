@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  activityLog,
   agents,
   agentWakeupRequests,
   companies,
   createDb,
   heartbeatRuns,
+  issueComments,
   issueRecoveryActions,
   issues,
 } from "@paperclipai/db";
@@ -76,6 +78,8 @@ describeEmbeddedPostgres("recovery coordinator owner routing", () => {
     await db.delete(issueRecoveryActions);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
+    await db.delete(issueComments);
+    await db.delete(activityLog);
     await db.delete(issues);
     await db.delete(agents);
     await db.delete(companies);
@@ -476,6 +480,79 @@ describeEmbeddedPostgres("recovery coordinator owner routing", () => {
 
     const rerun = await backfillRecoveryCoordinatorOwners(db, { companyId: fixture.companyId, dryRun: false });
     expect(rerun.companies[0]).toMatchObject({ candidateActionIds: [], movedActionIds: [] });
+  });
+
+  async function expireCoordinatorWakeThrottle(actionId: string) {
+    const row = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId)).then((rows) => rows[0]!);
+    const routing = row.evidence.recoveryOwnerRouting as Record<string, unknown>;
+    if (typeof routing.wakeQueuedAt !== "string") return;
+    await db.update(issueRecoveryActions).set({
+      evidence: {
+        ...row.evidence,
+        recoveryOwnerRouting: { ...routing, wakeQueuedAt: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString() },
+      },
+    }).where(eq(issueRecoveryActions.id, actionId));
+  }
+
+  it("stops re-waking the coordinator after three wakes with an unchanged source and escalates once", async () => {
+    const fixture = await seed();
+    const action = await boardUpsert(fixture);
+    const enqueueWakeup = vi.fn(async (..._args: unknown[]) => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+    const coordinatorWakes = () => enqueueWakeup.mock.calls.filter(([agentId]) => agentId === fixture.ceoId).length;
+
+    for (let pass = 1; pass <= 3; pass += 1) {
+      await recovery.reconcileStrandedAssignedIssues();
+      expect(coordinatorWakes()).toBe(pass);
+      await expireCoordinatorWakeThrottle(action.id);
+    }
+    const third = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id)).then((rows) => rows[0]!);
+    expect(third.evidence.recoveryOwnerRouting).toMatchObject({ coordinator: "assigned", wakeCount: 3, wakeSourceStatus: "blocked" });
+
+    // The fourth window: no wake, the action goes back to the board once.
+    await recovery.reconcileStrandedAssignedIssues();
+    expect(coordinatorWakes()).toBe(3);
+    const escalated = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id)).then((rows) => rows[0]!);
+    expect(escalated).toMatchObject({ ownerType: "board", ownerAgentId: null, status: action.status });
+    expect(escalated.evidence.recoveryOwnerRouting).toMatchObject({
+      coordinator: "unavailable",
+      reason: "coordinator_rewake_exhausted",
+      previousCoordinatorAgentId: fixture.ceoId,
+      wakeCount: 3,
+    });
+    const notices = () => db.select().from(issueComments).where(eq(issueComments.issueId, fixture.sourceIssueId));
+    expect(await notices()).toHaveLength(1);
+    const source = await db.select().from(issues).where(eq(issues.id, fixture.sourceIssueId)).then((rows) => rows[0]!);
+    expect(source.assigneeAgentId).toBe(fixture.workerId);
+
+    // Later sweeps stay quiet, even after the same incident re-routes the
+    // action to the coordinator again.
+    await recovery.reconcileStrandedAssignedIssues();
+    const rerouted = await boardUpsert(fixture);
+    expect(rerouted.id).toBe(action.id);
+    expect(rerouted).toMatchObject({ ownerType: "agent", ownerAgentId: fixture.ceoId });
+    await recovery.reconcileStrandedAssignedIssues();
+    expect(coordinatorWakes()).toBe(3);
+    expect(await notices()).toHaveLength(1);
+  });
+
+  it("resets the coordinator wake bound when the source status changes", async () => {
+    const fixture = await seed();
+    const action = await boardUpsert(fixture);
+    const enqueueWakeup = vi.fn(async (..._args: unknown[]) => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+    const coordinatorWakes = () => enqueueWakeup.mock.calls.filter(([agentId]) => agentId === fixture.ceoId).length;
+    for (let pass = 1; pass <= 3; pass += 1) {
+      await recovery.reconcileStrandedAssignedIssues();
+      await expireCoordinatorWakeThrottle(action.id);
+    }
+    expect(coordinatorWakes()).toBe(3);
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, fixture.sourceIssueId));
+    await recovery.reconcileStrandedAssignedIssues();
+    expect(coordinatorWakes()).toBe(4);
+    const after = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id)).then((rows) => rows[0]!);
+    expect(after).toMatchObject({ ownerType: "agent", ownerAgentId: fixture.ceoId });
+    expect(after.evidence.recoveryOwnerRouting).toMatchObject({ wakeCount: 1, wakeSourceStatus: "todo" });
   });
 
   it("keeps the coordinator wake throttle when the same action is refreshed", async () => {
