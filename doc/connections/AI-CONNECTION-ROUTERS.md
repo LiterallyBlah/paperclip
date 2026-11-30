@@ -92,7 +92,19 @@ Configuration and committed selection are recorded in activity records. Runs
 record the selected member/profile and override notes in the local run log and
 recovery context. These records stay in the instance database.
 
-Tests: `cd server && pnpm exec vitest run src/__tests__/ai-connection-router.test.ts`
+Self-hosted instances can use the open-source reference router in
+`packages/plugins/examples/plugin-ai-connection-router`. It implements round
+robin, the `usage_aware` threshold, account-wide and same-model hard limits, and
+company-wide provider-quota cool-downs per account. A member whose usage check
+is not `ok` ranks after members with known headroom and is skipped while its
+account is cooling. Its README lists the policy and what it leaves out.
+
+Run lifecycle plugin events (`agent.run.*`) carry `errorCode`, `errorFamily`,
+`retryNotBefore` (a provider-named reset, when known) and `aiRouterTaskKey`
+(the pool task key the run was routed under), so a router can learn quota
+failures that core classifies by error family.
+
+Tests: `cd server && pnpm exec vitest run src/__tests__/ai-connection-router.test.ts src/__tests__/ai-connection-router-reference-plugin.test.ts`
 plus the existing AI connection, retry accounting, run-dispatch and UI suites.
 
 ## UI review in Storybook

@@ -220,6 +220,7 @@ import {
   type RunOutputSilenceSummary,
   type WatchdogDecisionActor,
 } from "../../modules/active-run-watchdog/index.js";
+import { isAiRouterPooledRun } from "../ai-router-run.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DbOrTransaction = Db | DbTransaction;
@@ -628,6 +629,8 @@ const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS;
+/** Delay before a pooled task routes again after one member hit its quota. */
+export const POOLED_PROVIDER_QUOTA_RECOVERY_DELAY_MS = 2 * 60_000;
 
 const PROVIDER_QUOTA_ERROR_RE =
   /(?:you(?:'|’)ve hit your (?:\w+ )?limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
@@ -2740,6 +2743,11 @@ export function recoveryService(
   function readProviderQuotaRetryAt(latestRun: LatestIssueRun, now: Date) {
     const result = parseObject(latestRun?.resultJson);
     const context = parseObject(latestRun?.contextSnapshot);
+    // A pooled run's reset belongs to one member account. Route again soon so
+    // the router moves the task to a member with capacity (BLA-6714).
+    if (isAiRouterPooledRun({ contextSnapshot: context })) {
+      return new Date(now.getTime() + POOLED_PROVIDER_QUOTA_RECOVERY_DELAY_MS);
+    }
     const raw =
       result.providerQuotaRetryNotBefore ??
       result.retryNotBefore ??
@@ -4854,6 +4862,17 @@ export function recoveryService(
       input.issue.status === "in_review"
         ? "the active review participant"
         : "the original assignee";
+    // A pooled run's reset belongs to one member account. The run keeps that
+    // reset; the issue wakes soon so the router moves the task to a member
+    // with capacity (BLA-6714).
+    const pooled =
+      isAiRouterPooledRun({ contextSnapshot: input.latestRun.contextSnapshot }) ||
+      isAiRouterPooledRun({
+        agentRuntimeConfig: (await getAgent(targetAgentId))?.runtimeConfig,
+      });
+    const nextCheckAt = pooled
+      ? new Date(Date.now() + POOLED_PROVIDER_QUOTA_RECOVERY_DELAY_MS)
+      : input.classification.retryAt;
     const policy = {
       ...(previousPolicy ?? {
         mode: "normal" as const,
@@ -4861,8 +4880,10 @@ export function recoveryService(
         stages: [],
       }),
       monitor: {
-        nextCheckAt: input.classification.retryAt.toISOString(),
-        notes: input.classification.parsedResetTime
+        nextCheckAt: nextCheckAt.toISOString(),
+        notes: pooled
+          ? `Provider usage quota reached on one pool member; re-route ${retryTargetDescription} to another pool member shortly.`
+          : input.classification.parsedResetTime
           ? `Provider usage quota reached; retry ${retryTargetDescription} at the provider reset time.`
           : `Provider usage quota reached; retry ${retryTargetDescription} after the default recovery backoff.`,
         scheduledBy: "assignee" as const,
@@ -4903,7 +4924,9 @@ export function recoveryService(
         source: "recovery.provider_quota",
         latestRunId: input.latestRun.id,
         errorCode: "provider_quota",
-        nextCheckAt: input.classification.retryAt.toISOString(),
+        nextCheckAt: nextCheckAt.toISOString(),
+        providerResetAt: input.classification.retryAt.toISOString(),
+        pooled,
         parsedResetTime: input.classification.parsedResetTime,
         targetAgentId,
       },
