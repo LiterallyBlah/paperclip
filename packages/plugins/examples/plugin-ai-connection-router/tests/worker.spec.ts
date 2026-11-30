@@ -17,7 +17,7 @@ const request = (taskKey: string, extra: Partial<AiConnectionRouterRequest> = {}
   pool: { id: "pool", companyId, pluginKey: manifest.id, revision: 1, name: "Pool", enabled: true, mode: "round_robin", thresholdPercent: 90, members },
   candidates: members.map(member => ({ member, runtimeConfig: {}, notes: [] })), ...extra,
 });
-const cooldownKey = { scopeKind: "agent" as const, scopeId: "agent-1", namespace: "cooldowns", stateKey: "conn-member-a:grant-member-a" };
+const cooldownKey = { scopeKind: "company" as const, scopeId: companyId, namespace: "cooldowns", stateKey: "conn-member-a:grant-member-a" };
 
 async function setup() {
   const harness = createTestHarness({ manifest });
@@ -46,15 +46,56 @@ describe("reference router worker", () => {
     expect(harness.getState(cooldownKey)).toBeUndefined();
   });
 
-  it("keeps a learned cool-down to the reporting agent: another agent's pin and new tasks on the shared account are not excluded", async () => {
+  it("(c) cools the account company-wide: another agent, its pin and another pool skip it until a success clears it", async () => {
+    const { harness, route, run } = await setup();
+    await route(request("issue-1"));
+    await run("agent.run.failed", "run-1");
+    expect(harness.getState(cooldownKey)).toMatchObject({ strikes: 1, until: hour(1) });
+    expect(harness.getState({ ...cooldownKey, scopeKind: "agent", scopeId: "agent-1" })).toBeUndefined();
+    // Agent 2, same pool: new task and pinned task.
+    expect(await route(request("issue-10", { agentId: "agent-2" }))).toMatchObject({ kind: "selected", memberId: "member-b" });
+    expect(await route(request("issue-9", { agentId: "agent-2", pinnedMemberId: "member-a" }))).toMatchObject({ kind: "exhausted", retryAt: hour(1) });
+    // Agent 3, a different pool that shares the account.
+    const otherPool = { ...request("x").pool, id: "pool-2", name: "Other pool" };
+    expect(await route(request("issue-11", { agentId: "agent-3", pool: otherPool }))).toMatchObject({ kind: "selected", memberId: "member-b" });
+    // A later success on the account, by any agent, clears it.
+    await route(request("issue-12", { agentId: "agent-3", now: hour(2) }));
+    await harness.emit("agent.run.finished", { runId: "run-3", agentId: "agent-3", issueId: "issue-12", finishedAt: hour(2.5) }, { companyId, occurredAt: hour(2.5), entityId: "run-3" });
+    expect(harness.getState(cooldownKey)).toBeUndefined();
+  });
+
+  it("does not share a cool-down across companies", async () => {
     const { harness, route, run } = await setup();
     await route(request("issue-1"));
     await run("agent.run.failed", "run-1");
     expect(harness.getState(cooldownKey)).toMatchObject({ strikes: 1 });
-    expect(harness.getState({ ...cooldownKey, scopeKind: "company", scopeId: companyId })).toBeUndefined();
-    expect(await route(request("issue-9", { agentId: "agent-2", pinnedMemberId: "member-a" }))).toEqual({ kind: "selected", memberId: "member-a" });
-    expect(await route(request("issue-10", { agentId: "agent-2" }))).toEqual({ kind: "selected", memberId: "member-a" });
-    expect(await route(request("issue-1", { pinnedMemberId: "member-a" }))).toMatchObject({ kind: "exhausted", retryAt: hour(1) });
+    const elsewhere = { ...request("x").pool, companyId: "company-2" };
+    expect(await route(request("issue-2", { companyId: "company-2", pool: elsewhere }))).toEqual({ kind: "selected", memberId: "member-a" });
+  });
+
+  it("(f) learns the quota behind a scheduled retry: error family, provider wording and its named reset", async () => {
+    // The run that hit the limit fails with a more specific error code; the host schedules a `scheduled_retry`
+    // successor and reports the quota as the error family with the provider's message.
+    const { harness, route, run } = await setup();
+    const monday = "2026-11-30T09:00:00.000Z";
+    await route(request("issue-1", { now: monday }));
+    await run("agent.run.failed", "run-1", { errorCode: "adapter_failed", errorFamily: "provider_quota", error: "You've hit your weekly limit · resets Dec 4, 6am (UTC)" }, "2026-11-30T09:05:00.000Z");
+    expect(harness.getState(cooldownKey)).toMatchObject({ strikes: 1, until: "2026-12-04T06:00:00.000Z", lastRunId: "run-1" });
+    expect(await route(request("issue-1", { now: "2026-11-30T09:10:00.000Z", pinnedMemberId: "member-a" }))).toMatchObject({ kind: "exhausted", retryAt: "2026-12-04T06:00:00.000Z" });
+
+    // The provider's message alone (no code or family) is enough, and the host's structured reset wins.
+    const second = await setup();
+    await second.route(request("issue-1"));
+    await second.run("agent.run.failed", "run-1", { errorCode: "adapter_failed", errorFamily: null, error: "Claude usage limit reached", retryNotBefore: hour(3) });
+    expect(second.harness.getState(cooldownKey)).toMatchObject({ strikes: 1, until: hour(3) });
+  });
+
+  it("matches a retry's failure through the router task key the host reports", async () => {
+    // A run with no issue is routed under its own run ID; its retry keeps that key but has a new run ID.
+    const { harness, route } = await setup();
+    await route(request("run-0"));
+    await harness.emit("agent.run.failed", { runId: "run-1", agentId: "agent-1", issueId: null, aiRouterTaskKey: "run-0", errorCode: "provider_quota", finishedAt: NOW }, { companyId, occurredAt: NOW, entityId: "run-1" });
+    expect(harness.getState(cooldownKey)).toMatchObject({ strikes: 1, lastRunId: "run-1" });
   });
 
   it("adds one strike per failed run; a redelivered event never consumes a later run's selection", async () => {

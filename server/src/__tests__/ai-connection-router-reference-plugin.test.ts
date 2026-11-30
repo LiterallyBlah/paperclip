@@ -88,32 +88,36 @@ describe("reference AI connection router plugin", () => {
     for (const result of [routed(), routed("m-1")]) expect(result.kind).toBe(skipped ? "exhausted" : "selected");
   });
 
-  it("fails new tasks over after a learned provider_quota cool-down and keeps the pinned task waiting on its account", async () => {
+  it("learns a quota from the run's error family company-wide, fails new tasks over for every agent and moves the pinned task", async () => {
     const pool = await service().save(manifest.id, { companyId, config: { name: "Reference pool", enabled: true, mode: "round_robin", thresholdPercent: 90, members } }, "alice");
-    const [agent] = await db.insert(agents).values({ companyId, name: "Reference router agent", adapterType: "claude_local", adapterConfig: { cwd: isolatedHome.home, engine: "cli" }, runtimeConfig: { aiConnection: { mode: "router", connectionId: pool.id }, heartbeat: { enabled: false } } }).returning();
+    const [agent, other] = await db.insert(agents).values(["Reference router agent", "Second router agent"].map(name => ({ companyId, name, adapterType: "claude_local", adapterConfig: { cwd: isolatedHome.home, engine: "cli" }, runtimeConfig: { aiConnection: { mode: "router", connectionId: pool.id }, heartbeat: { enabled: false } } }))).returning();
     const [issue] = await db.insert(issues).values({ companyId, title: "Quota fixture", status: "todo", assigneeAgentId: agent!.id, responsibleUserId: "alice", createdByUserId: "alice" }).returning();
-    const execute = vi.fn(async () => ({ exitCode: 1, signal: null, timedOut: false, errorCode: "provider_quota", errorFamily: "provider_quota", errorMessage: "Fixture: usage limit reached" }));
+    // The quota is reported only as the error family: the run's error code names another cause.
+    const execute = vi.fn(async () => ({ exitCode: 1, signal: null, timedOut: false, errorCode: "adapter_failed", errorFamily: "provider_quota", errorMessage: "Fixture: the adapter failed" }));
     registerServerAdapter({ ...getServerAdapter("claude_local"), execute } as never);
     const heartbeat = heartbeatService(db, { pluginWorkerManager: worker, runtimeEnv: {} });
     try {
       const run = await heartbeat.wakeup(agent!.id, { source: "assignment", reason: "issue_assigned", triggerDetail: "system", payload: { issueId: issue!.id }, contextSnapshot: { issueId: issue!.id, wakeReason: "issue_assigned", responsibleUserId: "alice" } });
-      await expect.poll(async () => (await heartbeat.getRun(run!.id))?.errorCode, { timeout: 20_000 }).toBe("provider_quota");
+      await expect.poll(async () => (await heartbeat.getRun(run!.id))?.status, { timeout: 20_000 }).toBe("failed");
       expect(execute).toHaveBeenCalledTimes(1);
       const [pin] = await db.select().from(aiConnectionTaskPins).where(and(eq(aiConnectionTaskPins.poolId, pool.id), eq(aiConnectionTaskPins.taskKey, issue!.id)));
       expect(pin?.selection.memberId).toBe(members[0]!.id);
-      const cooldownKey = { scopeKind: "agent" as const, scopeId: agent!.id, namespace: "cooldowns", stateKey: `${members[0]!.binding.connectionId}:${members[0]!.binding.grantId}` };
+      const cooldownKey = { scopeKind: "company" as const, scopeId: companyId, namespace: "cooldowns", stateKey: `${members[0]!.binding.connectionId}:${members[0]!.binding.grantId}` };
       await expect.poll(() => harness.getState(cooldownKey), { timeout: 5_000 }).toMatchObject({ strikes: 1, lastRunId: run!.id });
 
-      // Round robin alone would alternate; the cool-down sends both new tasks to the second account.
-      const resolve = (taskKey: string) => service().resolve({ companyId, poolId: pool.id, agentId: agent!.id, userId: "alice", adapterType: "claude_local", taskKey });
-      expect((await resolve("new-task-1")).memberId).toBe(members[1]!.id);
-      expect((await resolve("new-task-2")).memberId).toBe(members[1]!.id);
+      // Round robin alone would alternate; the cool-down sends new tasks of both agents to the second account.
+      const resolve = (agentId: string, taskKey: string, onRepinned?: (change: { fromMemberId: string; toMemberId: string }) => void) =>
+        service().resolve({ companyId, poolId: pool.id, agentId, userId: "alice", adapterType: "claude_local", taskKey, onRepinned });
+      expect((await resolve(agent!.id, "new-task-1")).memberId).toBe(members[1]!.id);
+      expect((await resolve(other!.id, "new-task-2")).memberId).toBe(members[1]!.id);
 
-      // The pinned task is not moved: the host waits on its original account.
-      await expect(resolve(issue!.id)).rejects.toBeInstanceOf(AiConnectionPoolExhausted);
-      expect(routeCalls.at(-1)).toMatchObject({ taskKey: issue!.id, pinnedMemberId: members[0]!.id });
+      // The pinned task yields: the host moves it to the eligible member instead of waiting on the cooling account.
+      const onRepinned = vi.fn();
+      expect((await resolve(agent!.id, issue!.id, onRepinned)).memberId).toBe(members[1]!.id);
+      expect(routeCalls.at(-2)).toMatchObject({ taskKey: issue!.id, pinnedMemberId: members[0]!.id });
+      expect(onRepinned).toHaveBeenCalledWith({ fromMemberId: members[0]!.id, toMemberId: members[1]!.id });
       const [after] = await db.select().from(aiConnectionTaskPins).where(and(eq(aiConnectionTaskPins.poolId, pool.id), eq(aiConnectionTaskPins.taskKey, issue!.id)));
-      expect(after?.selection).toEqual(pin?.selection);
+      expect(after?.selection.memberId).toBe(members[1]!.id);
     } finally {
       await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(eq(heartbeatRuns.agentId, agent!.id), eq(heartbeatRuns.status, "scheduled_retry")));
       unregisterServerAdapter("claude_local"); await heartbeat.drainActiveRunExecutions();

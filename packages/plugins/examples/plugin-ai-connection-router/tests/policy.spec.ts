@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AiConnectionRouterRequest } from "@paperclipai/plugin-sdk";
-import { BASE_COOLDOWN_MS, DEFAULT_RETRY_MS, MAX_COOLDOWN_MS, accountKey, limitApplies, namedReset, nextCooldown, routeAiConnection, type Cooldown } from "../src/policy.js";
+import { BASE_COOLDOWN_MS, DEFAULT_RETRY_MS, MAX_COOLDOWN_MS, accountKey, isQuotaFailure, limitApplies, namedReset, nextCooldown, providerResetFromText, routeAiConnection, type Cooldown } from "../src/policy.js";
 
 type Candidate = AiConnectionRouterRequest["candidates"][number];
 type Limit = NonNullable<Candidate["usage"]>["limits"][number];
@@ -59,6 +59,66 @@ describe("routeAiConnection", () => {
     expect(routeAiConnection(request(unknownFirst, { memberOrder: ids.slice(0, 2) }), new Map())).toEqual({ kind: "selected", memberId: "member-b" });
     const failedProbe = { ...candidate("member-a", []), usage: { ...candidate("member-a", [])!.usage!, status: "error" as const } };
     expect(routeAiConnection(request([failedProbe, candidate("member-b", [limit(95)])], { memberOrder: ids.slice(0, 2) }), new Map())).toMatchObject({ kind: "selected", memberId: "member-a" });
+  });
+
+  // BLA-6714: Paperclip's usage read for a Claude account can come back `rate_limited`, so the router sees no usage at all.
+  describe("blind usage checks", () => {
+    // The host's failed-check shapes: rate limited, backed off, other errors, unavailable; a timed-out probe leaves no usage.
+    const shapes = {
+      rate_limited: { status: "error", errorCode: "rate_limited" },
+      backed_off: { status: "error", errorCode: "rate_limited", retryAt: "2026-01-01T00:10:00.000Z" },
+      error: { status: "error", errorCode: "provider_unavailable" },
+      unavailable: { status: "unavailable", errorCode: "connection_unavailable" },
+      timed_out: null,
+    } as const;
+    const blind = (id: string, shape: keyof typeof shapes = "rate_limited") => {
+      const base = candidate(id, []);
+      const failure = shapes[shape];
+      return (failure ? { ...base, usage: { ...base.usage!, ...failure } } : candidate(id)) as Candidate;
+    };
+    const pair = ["acf2aa34", "cdba2d1e"];
+
+    it("(a) skips a blind member with a quota cool-down and selects the other blind member", () => {
+      const cooldowns = new Map([[accountKey(blind("acf2aa34").member.binding), { until: "2026-12-04T06:00:00.000Z", strikes: 1 }]]);
+      for (const lastMemberId of [null, "acf2aa34", "cdba2d1e"]) {
+        const result = routeAiConnection(request([blind("acf2aa34"), blind("cdba2d1e")], { memberOrder: pair, lastMemberId }), cooldowns);
+        expect(result).toMatchObject({ kind: "selected", memberId: "cdba2d1e", skipped: { acf2aa34: expect.stringContaining("2026-12-04T06:00:00.000Z") } });
+      }
+    });
+
+    it.each(["rate_limited", "backed_off", "error", "unavailable", "timed_out"] as const)("(b) prefers a member with known headroom over a %s check, whatever the rotation", (status) => {
+      for (const lastMemberId of [null, "cdba2d1e"]) {
+        expect(routeAiConnection(request([blind("acf2aa34", status), candidate("cdba2d1e", [limit(40)])], { memberOrder: pair, lastMemberId }), new Map()))
+          .toEqual({ kind: "selected", memberId: "cdba2d1e" });
+      }
+      // Also in round robin, where a readable check has no threshold to apply.
+      expect(routeAiConnection(request([blind("acf2aa34", status), candidate("cdba2d1e", [limit(40)])], { memberOrder: pair }, "round_robin"), new Map()))
+        .toEqual({ kind: "selected", memberId: "cdba2d1e" });
+    });
+
+    it("prefers a readable check without percentages over a blind one", () => {
+      expect(routeAiConnection(request([blind("acf2aa34"), candidate("cdba2d1e", [])], { memberOrder: pair }), new Map())).toEqual({ kind: "selected", memberId: "cdba2d1e" });
+    });
+
+    it("keeps a pool of only blind members working, in rotation", () => {
+      expect(routeAiConnection(request([blind("acf2aa34"), blind("cdba2d1e")], { memberOrder: pair }), new Map())).toEqual({ kind: "selected", memberId: "acf2aa34" });
+      expect(routeAiConnection(request([blind("acf2aa34"), blind("cdba2d1e")], { memberOrder: pair, lastMemberId: "acf2aa34" }), new Map())).toEqual({ kind: "selected", memberId: "cdba2d1e" });
+    });
+
+    it("returns exhausted at the earliest cool-down end when every blind member is cooling", () => {
+      const cooldowns = new Map([cooling("member-a", 120), cooling("member-b", 45)]);
+      const result = routeAiConnection(request([blind("member-a"), blind("member-b")], { memberOrder: ids.slice(0, 2) }), cooldowns);
+      expect(result).toMatchObject({ kind: "exhausted", retryAt: at(45) });
+    });
+
+    it("(e) releases a cooling blind pin (exhausted) so the host can move the task; the same member unpinned routes elsewhere", () => {
+      const cooldowns = new Map([[accountKey(blind("acf2aa34").member.binding), { until: "2026-12-04T06:00:00.000Z", strikes: 1 }]]);
+      const now = "2026-11-30T09:00:00.000Z";
+      expect(routeAiConnection(request([blind("acf2aa34")], { memberOrder: pair, pinnedMemberId: "acf2aa34", now }), cooldowns))
+        .toMatchObject({ kind: "exhausted", retryAt: "2026-12-04T06:00:00.000Z" });
+      // The host's failover routes the other members with no pin (server test: ai-connection-router-reference-plugin).
+      expect(routeAiConnection(request([blind("cdba2d1e")], { memberOrder: pair, now }), cooldowns)).toMatchObject({ kind: "selected", memberId: "cdba2d1e" });
+    });
   });
 
   it("applies hard limits in round_robin mode but not the threshold", () => {
@@ -179,6 +239,35 @@ describe("cool-downs", () => {
     expect(namedReset({ error: `Usage limit reached; resets at ${at(30)}` }, now)).toBe(Date.parse(at(30)));
     expect(namedReset({ error: `resets at ${at(-30)}` }, now)).toBeNull();
     expect(namedReset({ error: "You've hit your limit" }, now)).toBeNull();
+  });
+  it("(d) reads Claude's own reset wording", () => {
+    const monday = Date.parse("2026-11-30T09:00:00.000Z");
+    expect(new Date(namedReset({ error: "You've hit your weekly limit · resets Dec 4, 6am (UTC)" }, monday)!).toISOString()).toBe("2026-12-04T06:00:00.000Z");
+    expect(new Date(providerResetFromText("resets Dec 4, 6:30pm (UTC)", monday)!).toISOString()).toBe("2026-12-04T18:30:00.000Z");
+    expect(new Date(providerResetFromText("Limit reached · resets Dec 4 at 6am (Europe/London)", monday)!).toISOString()).toBe("2026-12-04T06:00:00.000Z");
+    expect(new Date(providerResetFromText("resets Dec 4, 6am (America/New_York)", monday)!).toISOString()).toBe("2026-12-04T11:00:00.000Z");
+    // A time without a date is the next such time; 12am and 12pm are midnight and noon.
+    expect(new Date(providerResetFromText("You've hit your session limit · resets 3pm (UTC)", monday)!).toISOString()).toBe("2026-11-30T15:00:00.000Z");
+    expect(new Date(providerResetFromText("resets 8am (UTC)", monday)!).toISOString()).toBe("2026-12-01T08:00:00.000Z");
+    expect(new Date(providerResetFromText("resets 12am", monday)!).toISOString()).toBe("2026-12-01T00:00:00.000Z");
+    expect(new Date(providerResetFromText("resets 12pm", monday)!).toISOString()).toBe("2026-11-30T12:00:00.000Z");
+    // Across the year end.
+    expect(new Date(providerResetFromText("resets Jan 2, 6am (UTC)", Date.parse("2026-12-30T00:00:00.000Z"))!).toISOString()).toBe("2027-01-02T06:00:00.000Z");
+    // A stale date would resolve to next year: rejected, so the backoff applies instead.
+    expect(providerResetFromText("resets Nov 29, 6am (UTC)", monday)).toBeNull();
+    expect(providerResetFromText("resets Dec 4, 6am (Not/AZone)", monday)).toBeNull();
+    expect(providerResetFromText("resets Dec 4, 13pm (UTC)", monday)).toBeNull();
+    expect(providerResetFromText("You've hit your limit", monday)).toBeNull();
+    // A structured reset still wins over the wording.
+    expect(namedReset({ retryNotBefore: "2026-12-01T00:00:00.000Z", error: "resets Dec 4, 6am (UTC)" }, monday)).toBe(Date.parse("2026-12-01T00:00:00.000Z"));
+  });
+  it("recognises a quota failure by error code, error family or the provider's limit message", () => {
+    expect(isQuotaFailure({ errorCode: "provider_quota" })).toBe(true);
+    expect(isQuotaFailure({ errorCode: "adapter_failed", errorFamily: "provider_quota" })).toBe(true);
+    expect(isQuotaFailure({ errorCode: "adapter_failed", error: "You've hit your weekly limit · resets Dec 4, 6am (UTC)" })).toBe(true);
+    expect(isQuotaFailure({ errorCode: "adapter_failed", error: "Claude usage limit reached" })).toBe(true);
+    expect(isQuotaFailure({ errorCode: "adapter_failed", error: "Process exited with code 1" })).toBe(false);
+    expect(isQuotaFailure({ errorCode: "claude_transient_upstream", errorFamily: "transient_upstream", error: "rate_limited: 429" })).toBe(false);
   });
   it("matches model-scoped limits by model name", () => {
     expect(limitApplies(null, "any")).toBe(true);

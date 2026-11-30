@@ -1165,7 +1165,7 @@ export function heartbeatService(
             contextSnapshot: { source: effect.contextSource },
           }),
         });
-        publishRunLifecyclePluginEventData(effect);
+        publishRunLifecyclePluginEventData({ ...effect, resultJson: effect.result });
         if (
           isHeartbeatRunTerminalStatus(effect.status) &&
           effect.previousStatus !== effect.status

@@ -1479,6 +1479,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       issueId: readNonEmptyString(parseObject(run.contextSnapshot).issueId),
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
+      resultJson: run.resultJson,
+      aiRouterTaskKey: readNonEmptyString(parseObject(run.contextSnapshot).aiRouterTaskKey),
     });
   }
 
@@ -1494,7 +1496,14 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     issueId: string | null;
     startedAt: Date | null;
     finishedAt: Date | null;
+    resultJson?: unknown;
+    aiRouterTaskKey?: string | null;
   }) {
+    // Adapters classify a provider quota failure by error family; the run's
+    // error code can name a different, more specific cause. Routers need both.
+    const result = parseObject(run.resultJson);
+    const errorFamily = readNonEmptyString(result.errorFamily);
+    const retryNotBefore = readNonEmptyString(result.providerQuotaRetryNotBefore) ?? readNonEmptyString(result.retryNotBefore);
     const eventType =
       run.status === "running"
         ? "agent.run.started"
@@ -1523,6 +1532,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         triggerDetail: run.triggerDetail,
         error: run.error ?? null,
         errorCode: run.errorCode ?? null,
+        errorFamily: errorFamily ?? null,
+        ...(retryNotBefore ? { retryNotBefore } : {}),
+        // The pool task key this run was routed under (a retry keeps its source run's key).
+        ...(run.aiRouterTaskKey ? { aiRouterTaskKey: run.aiRouterTaskKey } : {}),
         issueId: run.issueId,
         startedAt: run.startedAt ? new Date(run.startedAt).toISOString() : null,
         finishedAt: run.finishedAt

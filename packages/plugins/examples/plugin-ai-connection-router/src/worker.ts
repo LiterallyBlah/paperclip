@@ -1,5 +1,5 @@
 import { definePlugin, runWorker, type AiConnectionRouterRequest, type PluginContext, type PluginEvent, type ScopeKey } from "@paperclipai/plugin-sdk";
-import { accountKey, namedReset, nextCooldown, routeAiConnection, type Cooldown } from "./policy.js";
+import { accountKey, isQuotaFailure, namedReset, nextCooldown, routeAiConnection, type Cooldown } from "./policy.js";
 
 /** Plugin state never holds credentials: only opaque connection/grant IDs and timestamps. */
 interface Selection { companyId: string; connectionId: string; grantId: string; memberId: string; at: string }
@@ -8,11 +8,11 @@ const HEARTBEAT_TASK_KEY = "__heartbeat__";
 let context: PluginContext | null = null;
 
 /**
- * A learned cool-down belongs to the agent whose run reported the quota failure. The failure code is derived
- * from run output, so it is not trusted to exclude a shared account for other agents: only the host's
- * authenticated usage read (candidate usage) does that.
+ * A learned cool-down belongs to the account, company-wide: a provider quota is per account, so a quota failure
+ * seen by one agent protects every agent and pool in the company. It ends at the named reset (else a backoff),
+ * and any later successful run on the account clears it.
  */
-const cooldownKey = (agentId: string, account: string): ScopeKey => ({ scopeKind: "agent", scopeId: agentId, namespace: "cooldowns", stateKey: account });
+const cooldownKey = (companyId: string, account: string): ScopeKey => ({ scopeKind: "company", scopeId: companyId, namespace: "cooldowns", stateKey: account });
 const selectionKey = (agentId: string, taskKey: string): ScopeKey => ({ scopeKind: "agent", scopeId: agentId, namespace: "selections", stateKey: taskKey });
 const text = (value: unknown) => (typeof value === "string" && value.length > 0 ? value : null);
 const isCooldown = (value: unknown): value is Cooldown => !!value && typeof value === "object" && typeof (value as Cooldown).until === "string" && typeof (value as Cooldown).strikes === "number";
@@ -25,7 +25,7 @@ async function readCooldowns(ctx: PluginContext | null, request: AiConnectionRou
   try {
     for (const candidate of request.candidates) {
       const account = accountKey(candidate.member.binding);
-      const value = await ctx.state.get(cooldownKey(request.agentId, account));
+      const value = await ctx.state.get(cooldownKey(request.companyId, account));
       if (isCooldown(value)) cooldowns.set(account, value);
     }
     return cooldowns;
@@ -36,15 +36,18 @@ async function readCooldowns(ctx: PluginContext | null, request: AiConnectionRou
 }
 
 /**
- * Finds the selection this run used. Task keys follow the host: issue, else timer heartbeat, else run ID.
+ * Finds the selection this run used: the router task key the host reports, else (older hosts) the issue, timer
+ * heartbeat or run ID.
  * The host routes before a run ends, so a selection made after this run finished belongs to a later run:
  * a redelivered or late event must not consume or learn from it.
  */
 async function takeSelection(ctx: PluginContext, event: PluginEvent, agentId: string, runId: string) {
   const payload = event.payload as Record<string, unknown>;
   const issueId = text(payload.issueId);
+  const routedKey = text(payload.aiRouterTaskKey);
   const endedAt = Date.parse(text(payload.finishedAt) ?? event.occurredAt);
-  for (const taskKey of issueId ? [issueId, runId] : [runId, HEARTBEAT_TASK_KEY]) {
+  const keys = [...(routedKey ? [routedKey] : []), ...(issueId ? [issueId, runId] : [runId, HEARTBEAT_TASK_KEY])];
+  for (const taskKey of new Set(keys)) {
     const value = await ctx.state.get(selectionKey(agentId, taskKey));
     if (!isSelection(value) || value.companyId !== event.companyId) continue;
     if (Number.isFinite(endedAt) && Date.parse(value.at) > endedAt) return null;
@@ -61,9 +64,9 @@ async function onTerminalRun(event: PluginEvent, succeeded: boolean) {
   if (!ctx || !agentId || !runId) return;
   const found = await takeSelection(ctx, event, agentId, runId);
   if (!found) return;
-  const key = cooldownKey(agentId, accountKey(found.selection));
+  const key = cooldownKey(found.selection.companyId, accountKey(found.selection));
   if (succeeded) await ctx.state.delete(key);
-  else if (payload.errorCode === "provider_quota") {
+  else if (isQuotaFailure(payload)) {
     const previous = await ctx.state.get(key);
     const now = Date.parse(event.occurredAt) || Date.now();
     await ctx.state.set(key, nextCooldown(isCooldown(previous) ? previous : null, runId, now, namedReset(payload, now)));
