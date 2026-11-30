@@ -26,6 +26,12 @@ export const RECOVERY_OWNER_ROUTING_EVIDENCE_KEY = "recoveryOwnerRouting";
 export const RECOVERY_COORDINATOR_WAKE_REASON = "recovery_action_owner_assigned";
 /** Minimum gap before a finished coordinator wake is repeated for the same action. */
 export const RECOVERY_COORDINATOR_REWAKE_MS = 60 * 60 * 1000;
+/**
+ * BLA-6690: coordinator wakes queued for one action while its source issue's
+ * status stays the same. After this many the action goes back to the board
+ * once instead of being re-woken every hour without end.
+ */
+export const RECOVERY_COORDINATOR_MAX_UNCHANGED_WAKES = 3;
 
 /** Recovery action kinds whose board-owned actions route to the coordinator. */
 export const COORDINATOR_ROUTED_RECOVERY_KINDS: ReadonlySet<IssueRecoveryActionKind> = new Set<IssueRecoveryActionKind>([
@@ -157,6 +163,12 @@ export type RecoveryOwnerRoutingEvidence =
     backfilledAt?: string;
     wakeQueuedAt?: string;
     wakeRunId?: string | null;
+    /** Coordinator wakes queued since the source status last changed. */
+    wakeCount?: number;
+    /** Source issue status when the last coordinator wake was queued. */
+    wakeSourceStatus?: string;
+    /** The board already took this action back once for unchanged wakes. */
+    wakesExhaustedAt?: string;
   }
   | {
     coordinator: "unavailable";
@@ -164,7 +176,12 @@ export type RecoveryOwnerRoutingEvidence =
     routedAt: string;
     /** Set when an already routed action went back to the board. */
     previousCoordinatorAgentId?: string;
+    /** Set when the board took the action back after unchanged coordinator wakes. */
+    wakeCount?: number;
+    wakeSourceStatus?: string;
   };
+
+export const RECOVERY_COORDINATOR_WAKES_EXHAUSTED_REASON = "coordinator_rewake_exhausted";
 
 /**
  * Keep the coordinator wake history when the same action is re-routed to the
@@ -177,6 +194,21 @@ export function carryRecoveryCoordinatorDelivery(
 ): RecoveryOwnerRoutingEvidence {
   if (routing.coordinator !== "assigned") return routing;
   const previous = readRecoveryOwnerRouting(previousEvidence);
+  // The board took this action back after unchanged coordinator wakes. A later
+  // refresh that routes it to the same coordinator keeps that wake history, so
+  // the wake bound is not reset and no hourly re-wake loop restarts.
+  if (
+    previous?.coordinator === "unavailable" &&
+    previous.reason === RECOVERY_COORDINATOR_WAKES_EXHAUSTED_REASON &&
+    previous.previousCoordinatorAgentId === routing.agentId
+  ) {
+    return {
+      ...routing,
+      ...(previous.wakeCount !== undefined ? { wakeCount: previous.wakeCount } : {}),
+      ...(previous.wakeSourceStatus !== undefined ? { wakeSourceStatus: previous.wakeSourceStatus } : {}),
+      wakesExhaustedAt: previous.routedAt,
+    };
+  }
   if (previous?.coordinator !== "assigned" || previous.agentId !== routing.agentId) return routing;
   return {
     ...routing,
@@ -184,6 +216,9 @@ export function carryRecoveryCoordinatorDelivery(
     ...(previous.backfilledAt ? { backfilledAt: previous.backfilledAt } : {}),
     ...(previous.wakeQueuedAt ? { wakeQueuedAt: previous.wakeQueuedAt } : {}),
     ...(previous.wakeRunId !== undefined ? { wakeRunId: previous.wakeRunId } : {}),
+    ...(previous.wakeCount !== undefined ? { wakeCount: previous.wakeCount } : {}),
+    ...(previous.wakeSourceStatus !== undefined ? { wakeSourceStatus: previous.wakeSourceStatus } : {}),
+    ...(previous.wakesExhaustedAt !== undefined ? { wakesExhaustedAt: previous.wakesExhaustedAt } : {}),
   };
 }
 

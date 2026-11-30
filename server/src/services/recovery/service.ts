@@ -199,6 +199,8 @@ import {
   isOrphanedCoordinatorRoutedRecoveryAction,
   isOperatorHeldRecoveryAction,
   readRecoveryOwnerRouting,
+  RECOVERY_COORDINATOR_MAX_UNCHANGED_WAKES,
+  RECOVERY_COORDINATOR_WAKES_EXHAUSTED_REASON,
   RECOVERY_COORDINATOR_REWAKE_MS,
   RECOVERY_COORDINATOR_WAKE_REASON,
   RECOVERY_OWNER_ROUTING_EVIDENCE_KEY,
@@ -3589,10 +3591,14 @@ export function recoveryService(
    * existing `source_scoped_recovery_action` path, which admits only the
    * action's own owner agent and never takes the source execution lock. At
    * most one wake is outstanding per action; a finished wake is repeated no
-   * more often than {@link RECOVERY_COORDINATOR_REWAKE_MS}.
+   * more often than {@link RECOVERY_COORDINATOR_REWAKE_MS}. After
+   * {@link RECOVERY_COORDINATOR_MAX_UNCHANGED_WAKES} wakes with no change in
+   * the source issue's status, the action goes back to the board once
+   * instead of being re-woken every hour without end (BLA-6690).
    */
   async function ensureRecoveryCoordinatorWake(
     action: typeof issueRecoveryActions.$inferSelect,
+    sourceStatus: string | null = null,
     now = new Date(),
   ) {
     if (!isCoordinatorRoutedRecoveryAction(action) || !action.ownerAgentId) return null;
@@ -3608,6 +3614,21 @@ export function recoveryService(
     }
     const lastQueuedAt = typeof routing.wakeQueuedAt === "string" ? Date.parse(routing.wakeQueuedAt) : NaN;
     if (Number.isFinite(lastQueuedAt) && now.getTime() - lastQueuedAt < RECOVERY_COORDINATOR_REWAKE_MS) {
+      return null;
+    }
+    // Legacy evidence without a count has had at least one wake if it has a
+    // queue time; with no recorded status, the source is taken as unchanged.
+    const recordedWakes = typeof routing.wakeCount === "number" && Number.isFinite(routing.wakeCount)
+      ? Math.max(0, Math.floor(routing.wakeCount))
+      : routing.wakeQueuedAt ? 1 : 0;
+    const sourceChanged = Boolean(sourceStatus && routing.wakeSourceStatus && routing.wakeSourceStatus !== sourceStatus);
+    const unchangedWakes = sourceChanged ? 0 : recordedWakes;
+    if (unchangedWakes >= RECOVERY_COORDINATOR_MAX_UNCHANGED_WAKES) {
+      // Escalate once. A re-route after that escalation carries its marker:
+      // stay quiet until the source status changes.
+      if (!routing.wakesExhaustedAt) {
+        await escalateExhaustedRecoveryCoordinatorWakes(action, routing, unchangedWakes, sourceStatus, now);
+      }
       return null;
     }
     const coordinatorAgent = await getAgent(action.ownerAgentId);
@@ -3639,8 +3660,12 @@ export function recoveryService(
           ...(action.evidence ?? {}),
           [RECOVERY_OWNER_ROUTING_EVIDENCE_KEY]: {
             ...routing,
+            // A source status change ends the earlier exhausted episode.
+            ...(sourceChanged ? { wakesExhaustedAt: undefined } : {}),
             wakeQueuedAt: now.toISOString(),
             wakeRunId: queued?.id ?? null,
+            wakeCount: unchangedWakes + 1,
+            ...(sourceStatus ? { wakeSourceStatus: sourceStatus } : {}),
           },
         },
         updatedAt: now,
@@ -3652,6 +3677,94 @@ export function recoveryService(
         inArray(issueRecoveryActions.status, ["active", "escalated"]),
       ));
     return queued;
+  }
+
+  /**
+   * The coordinator was woken {@link RECOVERY_COORDINATOR_MAX_UNCHANGED_WAKES}
+   * times and the source issue's status did not change. Return the action to
+   * the board through the same owner change used when a coordinator becomes
+   * unavailable, post one system notice on the source, and stop waking. The
+   * guarded update makes this happen once: afterwards the action is no longer
+   * coordinator-routed, so no further coordinator wake is considered.
+   */
+  async function escalateExhaustedRecoveryCoordinatorWakes(
+    action: typeof issueRecoveryActions.$inferSelect,
+    routing: Extract<RecoveryOwnerRoutingEvidence, { coordinator: "assigned" }>,
+    wakeCount: number,
+    sourceStatus: string | null,
+    now: Date,
+  ) {
+    const recordedStatus = sourceStatus ?? routing.wakeSourceStatus;
+    const nextRouting: RecoveryOwnerRoutingEvidence = {
+      coordinator: "unavailable",
+      reason: RECOVERY_COORDINATOR_WAKES_EXHAUSTED_REASON,
+      routedAt: now.toISOString(),
+      previousCoordinatorAgentId: routing.agentId,
+      wakeCount,
+      ...(recordedStatus ? { wakeSourceStatus: recordedStatus } : {}),
+    };
+    const [updated] = await db
+      .update(issueRecoveryActions)
+      .set({
+        ownerType: "board",
+        ownerAgentId: null,
+        ownerUserId: null,
+        evidence: {
+          ...(action.evidence ?? {}),
+          [RECOVERY_OWNER_ROUTING_EVIDENCE_KEY]: nextRouting,
+          coordinatorWakesExhausted: {
+            wakeCount,
+            sourceStatus: sourceStatus ?? routing.wakeSourceStatus ?? null,
+            lastWakeQueuedAt: routing.wakeQueuedAt ?? null,
+            escalatedAt: now.toISOString(),
+          },
+        },
+        updatedAt: now,
+      })
+      .where(and(
+        eq(issueRecoveryActions.id, action.id),
+        eq(issueRecoveryActions.companyId, action.companyId),
+        eq(issueRecoveryActions.ownerType, "agent"),
+        eq(issueRecoveryActions.ownerAgentId, routing.agentId),
+        inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      ))
+      .returning();
+    if (!updated) return null;
+    await issuesSvc.addComment(
+      action.sourceIssueId,
+      [
+        `Paperclip woke the recovery coordinator ${wakeCount} times for this recovery action and the task's status did not change.`,
+        "",
+        "- Recovery owner: board",
+        "- Further coordinator wakes: stopped",
+        "",
+        "Next action: resolve, cancel or reassign this task.",
+      ].join("\n"),
+      {},
+      {
+        authorType: "system",
+        presentation: compactRecoveryPresentation("Agent needs attention"),
+      },
+    );
+    await logActivity(db, {
+      companyId: action.companyId,
+      actorType: "system",
+      actorId: "recovery",
+      agentId: null,
+      runId: null,
+      action: "issue.recovery_coordinator_wakes_exhausted",
+      entityType: "issue",
+      entityId: action.sourceIssueId,
+      details: {
+        recoveryActionId: action.id,
+        wakeCount,
+        maxWakes: RECOVERY_COORDINATOR_MAX_UNCHANGED_WAKES,
+        sourceStatus: sourceStatus ?? routing.wakeSourceStatus ?? null,
+        previousCoordinatorAgentId: routing.agentId,
+        recoveryOwnerType: "board",
+      },
+    });
+    return updated;
   }
 
   /**
@@ -3753,7 +3866,7 @@ export function recoveryService(
       // The coordinator wake does not take the source execution lock, so it
       // is safe even while a native finalization owner is still unverified.
       if (coordinatorRouted && issue.status !== "done" && issue.status !== "cancelled") {
-        await ensureRecoveryCoordinatorWake(action);
+        await ensureRecoveryCoordinatorWake(action, issue.status);
       }
       // Only the board's stop confirmation, or the resource's own release, settles this request:
       // the reserved resource stays reserved however the task ends.
