@@ -6,6 +6,7 @@ import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded
 import { pluginManifestV1Schema, type AiConnectionPoolMember, type AiConnectionRouterRequest } from "@paperclipai/shared";
 import { createTestHarness } from "@paperclipai/plugin-sdk/testing";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { aiConnectionRouterService, AiConnectionPoolExhausted } from "../services/ai-connection-router.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -123,4 +124,53 @@ describe("reference AI connection router plugin", () => {
       unregisterServerAdapter("claude_local"); await heartbeat.drainActiveRunExecutions();
     }
   }, 60_000);
+  it("retries a pooled task that hit one account's quota on the base schedule, on the other member", async () => {
+    // Start from no learned cool-downs, so only this run's quota moves the task.
+    for (const member of members) await harness.ctx.state.delete({ scopeKind: "company", scopeId: companyId, namespace: "cooldowns", stateKey: `${member.binding.connectionId}:${member.binding.grantId}` });
+    const pool = await service().save(manifest.id, { companyId, config: { name: "Retry pool", enabled: true, mode: "round_robin", thresholdPercent: 90, members } }, "alice");
+    const [agent] = await db.insert(agents).values({ companyId, name: "Pooled retry agent", adapterType: "claude_local", adapterConfig: { cwd: isolatedHome.home, engine: "cli" }, runtimeConfig: { aiConnection: { mode: "router", connectionId: pool.id }, heartbeat: { enabled: false } } }).returning();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Pooled quota retry", status: "todo", assigneeAgentId: agent!.id, responsibleUserId: "alice", createdByUserId: "alice" }).returning();
+    // The account's reset is days away, as with "resets Dec 4, 6am (UTC)".
+    const accountReset = new Date(Date.now() + 4 * 24 * 60 * 60_000);
+    const execute = vi.fn()
+      .mockResolvedValueOnce({ exitCode: 1, signal: null, timedOut: false, errorCode: "provider_quota", errorFamily: "provider_quota", retryNotBefore: accountReset.toISOString(), errorMessage: "You've hit your weekly limit" })
+      .mockResolvedValue({ exitCode: 0, signal: null, timedOut: false });
+    registerServerAdapter({ ...getServerAdapter("claude_local"), execute } as never);
+    const heartbeat = heartbeatService(db, { pluginWorkerManager: worker, runtimeEnv: {} });
+    const memberOf = (run: { contextSnapshot: unknown } | undefined) => parseMemberId(run?.contextSnapshot);
+    try {
+      const run = await heartbeat.wakeup(agent!.id, { source: "assignment", reason: "issue_assigned", triggerDetail: "system", payload: { issueId: issue!.id }, contextSnapshot: { issueId: issue!.id, wakeReason: "issue_assigned", responsibleUserId: "alice" } });
+      await expect.poll(async () => (await heartbeat.getRun(run!.id))?.status, { timeout: 20_000 }).toBe("failed");
+      const failed = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id)))[0]!;
+      const capped = memberOf(failed);
+      expect(capped).toBeTruthy();
+      const retriesOf = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.retryOfRunId, run!.id), eq(heartbeatRuns.status, "scheduled_retry")));
+      await expect.poll(async () => (await retriesOf()).length, { timeout: 10_000 }).toBe(1);
+      const [retry] = await retriesOf();
+      // Base schedule, not the capped account's reset days away.
+      expect(retry!.scheduledRetryAt!.getTime()).toBeLessThan(Date.now() + 60 * 60_000);
+      expect(retry!.contextSnapshot).not.toHaveProperty("providerQuotaRetryNotBefore");
+      // Let the failed run release the issue before its retry is due.
+      await drainHeartbeatRunsToQuiescence(db, heartbeat);
+      const due = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry!.id)))[0]!;
+      expect((await heartbeat.promoteDueScheduledRetries(due.scheduledRetryAt!)).runIds).toContain(retry!.id);
+      await heartbeat.resumeQueuedRunsForAgent(companyId, agent!.id);
+      await drainHeartbeatRunsToQuiescence(db, heartbeat);
+      const ran = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry!.id)))[0]!;
+      expect(ran.status).toBe("succeeded");
+      expect(execute.mock.calls.length).toBeGreaterThanOrEqual(2);
+      const moved = memberOf(ran);
+      expect(moved).toBeTruthy();
+      expect(moved).not.toBe(capped);
+      expect(ran.contextSnapshot).toMatchObject({ aiRouterRepinned: { fromMemberId: capped, toMemberId: moved } });
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(eq(heartbeatRuns.agentId, agent!.id), eq(heartbeatRuns.status, "scheduled_retry")));
+      unregisterServerAdapter("claude_local"); await heartbeat.drainActiveRunExecutions();
+    }
+  }, 60_000);
 });
+
+function parseMemberId(contextSnapshot: unknown) {
+  const selection = (contextSnapshot as { aiRouterSelection?: { memberId?: string } } | null)?.aiRouterSelection;
+  return selection?.memberId ?? null;
+}

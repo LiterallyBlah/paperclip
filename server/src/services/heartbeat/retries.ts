@@ -89,6 +89,7 @@ import { currentRunFailureText } from "../native-runtime/native-exact-resume-fai
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
+import { isAiRouterPooledRun } from "../ai-router-run.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
@@ -552,7 +553,14 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       transientRecovery?.errorFamily === "transient_upstream"
         ? resolveCodexTransientFallbackMode(nextAttempt)
         : null;
-    const transientRetryNotBefore = transientRecovery?.retryNotBefore ?? null;
+    // A pooled run's quota reset belongs to the member account, not the task.
+    // Keep the base schedule so the retry routes again and the router moves
+    // the task to a member with capacity. If every member is capped, the
+    // router's pool wait defers to the earliest reset (BLA-6714).
+    const pooledProviderQuota =
+      transientRecovery?.errorFamily === "provider_quota" &&
+      isAiRouterPooledRun({ contextSnapshot: run.contextSnapshot, agentRuntimeConfig: agent.runtimeConfig });
+    const transientRetryNotBefore = pooledProviderQuota ? null : transientRecovery?.retryNotBefore ?? null;
     const contextSnapshot = parseObject(run.contextSnapshot);
     // A retry inherits the durable authorization scope of its source run. Do
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
