@@ -421,6 +421,100 @@ describe("durable, authorized connection routing", () => {
       await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.agentId, agent!.id));
     } finally { fetch.mockRestore(); proposal.mockReset(); proposal.mockImplementation(defaultProposal); unregisterServerAdapter("claude_local"); await heartbeat.drainActiveRunExecutions(); }
   }, 30_000);
+  it("fails a capped pinned member over to an eligible member and re-pins without waiting for the reset", async () => {
+    const pool = await makePool({ mode: "usage_aware" });
+    const first = await resolve(pool.id, "capped-pin");
+    expect(first.memberId).toBe(members[0]!.id);
+    const reset = new Date(Date.now() + 4 * 86_400_000).toISOString();
+    proposal.mockImplementation(async (id, method, request) => request.pinnedMemberId
+      ? { kind: "exhausted", retryAt: reset, skipped: { [request.pinnedMemberId]: "Weekly limit" } }
+      : defaultProposal(id, method, request));
+    const onRepinned = vi.fn();
+    try {
+      const moved = await resolve(pool.id, "capped-pin", { onRepinned, requireExisting: true, existingGrantId: members[0]!.binding.grantId });
+      expect(moved.memberId).toBe(members[1]!.id);
+      expect(moved.binding).toEqual(members[1]!.binding);
+      expect(onRepinned).toHaveBeenCalledExactlyOnceWith({ fromMemberId: members[0]!.id, toMemberId: members[1]!.id });
+      const failover = proposal.mock.calls.at(-1)![2];
+      expect(failover.pinnedMemberId).toBeUndefined();
+      expect(failover.candidates.map(candidate => candidate.member.id)).toEqual([members[1]!.id]);
+      const pins = await db.select().from(aiConnectionTaskPins).where(and(eq(aiConnectionTaskPins.poolId, pool.id), eq(aiConnectionTaskPins.taskKey, "capped-pin")));
+      expect(pins).toHaveLength(1); expect(pins[0]!.selection).toEqual(moved); expect(pins[0]!.member.id).toBe(members[1]!.id);
+      const [cursor] = await db.select().from(aiConnectionRouterCursors).where(eq(aiConnectionRouterCursors.poolId, pool.id));
+      expect(cursor).toMatchObject({ lastMemberId: members[1]!.id, version: 2 });
+    } finally { proposal.mockReset(); proposal.mockImplementation(defaultProposal); }
+    // Back on the new member, later turns stay pinned to it with no further failover.
+    const again = vi.fn();
+    expect(await resolve(pool.id, "capped-pin", { onRepinned: again })).toEqual(await resolve(pool.id, "capped-pin"));
+    expect((await resolve(pool.id, "capped-pin")).memberId).toBe(members[1]!.id);
+    expect(again).not.toHaveBeenCalled();
+  });
+  it("still waits for the earliest reset when every other member is capped too", async () => {
+    const pool = await makePool({ mode: "usage_aware" });
+    expect((await resolve(pool.id, "all-capped")).memberId).toBe(members[0]!.id);
+    const pinnedReset = new Date(Date.now() + 4 * 86_400_000).toISOString();
+    const otherReset = new Date(Date.now() + 3_600_000).toISOString();
+    proposal.mockImplementation(async (_id, _method, request) => ({ kind: "exhausted", retryAt: request.pinnedMemberId ? pinnedReset : otherReset, skipped: {} }));
+    const onRepinned = vi.fn();
+    try {
+      await expect(resolve(pool.id, "all-capped", { onRepinned })).rejects.toMatchObject({ code: "ai_connection_pool_exhausted", retryAt: otherReset });
+      expect(onRepinned).not.toHaveBeenCalled();
+      const [pin] = await db.select().from(aiConnectionTaskPins).where(and(eq(aiConnectionTaskPins.poolId, pool.id), eq(aiConnectionTaskPins.taskKey, "all-capped")));
+      expect(pin?.member.id).toBe(members[0]!.id);
+    } finally { proposal.mockReset(); proposal.mockImplementation(defaultProposal); }
+  });
+  it("starts a fresh session on the new account when a capped pinned task fails over", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true, enableWorktreeRunExecution: true });
+    const second = await aiConnectionService(db).save(companyId, "alice", { provider: "anthropic", method: "subscription", ownership: "personal", name: "Claude spare", loginSessionId: "fixture-spare", agentIds: [], allAgents: true }, "fixture-claude-spare");
+    const spare = { id: randomUUID(), binding: { mode: "delegated", provider: "anthropic", method: "subscription", ...second }, profile: members[1]!.profile } as AiConnectionPoolMember;
+    const pool = await makePool({ members: [members[1]!, spare] });
+    const workspace = path.join(home, `failover-${randomUUID()}`); await mkdir(workspace);
+    const [agent] = await db.insert(agents).values({ companyId, name: "Failover fixture", status: "idle", adapterType: "claude_local",
+      adapterConfig: { cwd: workspace, engine: "cli" },
+      runtimeConfig: { aiConnection: { mode: "router", connectionId: pool.id }, heartbeat: { enabled: false, wakeOnDemand: true } } }).returning();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Failover fixture", status: "todo", assigneeAgentId: agent!.id, responsibleUserId: "alice", createdByUserId: "alice" }).returning();
+    const execute = vi.fn(async (input: { runtime: { sessionId: string | null } }) => {
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, issue!.id));
+      const sessionId = input.runtime.sessionId ?? randomUUID();
+      return { exitCode: 0, signal: null, timedOut: false, sessionId, sessionParams: { sessionId, cwd: workspace }, resultJson: {} };
+    });
+    registerServerAdapter({ ...getServerAdapter("claude_local"), execute });
+    const heartbeat = heartbeatService(db, { pluginWorkerManager: worker, runtimeEnv: {} });
+    const wake = async () => {
+      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issue!.id));
+      const run = await heartbeat.wakeup(agent!.id, { source: "on_demand", reason: "manual", triggerDetail: "manual", payload: { issueId: issue!.id }, contextSnapshot: { issueId: issue!.id, responsibleUserId: "alice", wakeReason: "manual" } });
+      await heartbeat.drainActiveRunExecutions();
+      const finished = await heartbeat.getRun(run!.id);
+      expect(finished?.status, finished?.error ?? undefined).toBe("succeeded");
+      const call = execute.mock.calls.at(-1)![0];
+      return { finished, runtime: call.runtime };
+    };
+    try {
+      const pinned = await wake();
+      expect((pinned.finished?.contextSnapshot?.aiRouterSelection as { memberId?: string })?.memberId).toBe(members[1]!.id);
+      const firstSession = (pinned.finished?.sessionIdAfter ?? null) as string | null;
+      const resumed = await wake();
+      expect(resumed.runtime.sessionId).toBe(firstSession ?? resumed.runtime.sessionId);
+      expect(resumed.runtime.sessionId).not.toBeNull();
+      proposal.mockImplementation(async (id, method, request) => request.pinnedMemberId === members[1]!.id
+        ? { kind: "exhausted", retryAt: new Date(Date.now() + 4 * 86_400_000).toISOString(), skipped: { [members[1]!.id]: "Weekly limit" } }
+        : defaultProposal(id, method, request));
+      const moved = await wake();
+      expect(moved.finished?.errorCode ?? null).toBeNull();
+      expect((moved.finished?.contextSnapshot?.aiRouterSelection as { memberId?: string })?.memberId).toBe(spare.id);
+      expect(moved.finished?.contextSnapshot?.aiRouterRepinned).toEqual({ fromMemberId: members[1]!.id, toMemberId: spare.id });
+      expect(moved.runtime.sessionId).toBeNull();
+      expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agent!.id), eq(heartbeatRuns.scheduledRetryReason, "ai_connection_pool_wait")))).toHaveLength(0);
+      const [pin] = await db.select().from(aiConnectionTaskPins).where(and(eq(aiConnectionTaskPins.poolId, pool.id), eq(aiConnectionTaskPins.agentId, agent!.id)));
+      expect(pin?.member.id).toBe(spare.id);
+      // Same-account resume is unchanged: the next turn resumes the new account's session.
+      const next = await wake();
+      expect((next.finished?.contextSnapshot?.aiRouterSelection as { memberId?: string })?.memberId).toBe(spare.id);
+      expect(next.finished?.contextSnapshot?.aiRouterRepinned).toBeUndefined();
+      expect(next.runtime.sessionId).not.toBeNull();
+      expect(next.runtime.sessionId).not.toBe(resumed.runtime.sessionId);
+    } finally { proposal.mockReset(); proposal.mockImplementation(defaultProposal); unregisterServerAdapter("claude_local"); await heartbeat.drainActiveRunExecutions(); }
+  }, 90_000);
   it("keeps unexpected pool policy failures reportable before provider work", async () => {
     await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true, enableWorktreeRunExecution: true });
     const pool = await makePool({ members: [members[1]!] });

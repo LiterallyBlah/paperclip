@@ -60,7 +60,12 @@ The private Cloud plugin owns round-robin and quota policy. Its manifest declare
 Core adds that connector to the regular catalog and hosts its setup and account
 management using authenticated, company-scoped pool APIs. No separate plugin
 page or sidebar entry is needed. New allocations over
-the chosen threshold wait; known exhaustion defers pinned turns. The deferred
+the chosen threshold wait. When the router reports a pinned member exhausted or
+cooling down, core routes the task again over the pool's other eligible members;
+if one is selected, the pin moves to it in the same cursor transaction
+(`ai_connection.pool_repinned`) and the run starts a fresh session, because a
+session belongs to its account. Only when no other member is eligible is the
+pinned turn deferred, until the earliest reported reset. The deferred
 run schedules `ai_connection_pool_wait` without spending the failure retry
 budget, and the UI labels that retry as **Pool exhausted**.
 

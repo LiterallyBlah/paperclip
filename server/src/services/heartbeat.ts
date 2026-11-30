@@ -2615,6 +2615,7 @@ export function heartbeatService(
           }
           context.aiRouterTaskKey = routerTaskKey;
           const savedIdentity = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity;
+          let repinned: { fromMemberId: string; toMemberId: string } | undefined;
           const selection = await aiConnectionRouterService(db, options.pluginWorkerManager).resolve({
             companyId: agent.companyId, poolId: requestedAiBinding.connectionId, agentId: agent.id,
             userId: responsibleUserId, adapterType: agent.adapterType, taskKey: String(context.aiRouterTaskKey),
@@ -2622,14 +2623,22 @@ export function heartbeatService(
             existingGrantId: typeof savedIdentity === "string" ? savedIdentity.split(":")[0] : undefined,
             requireExisting: Boolean(taskSession?.sessionDisplayId) && !shouldResetTaskSessionForWake(context),
             persisted: routerHasPersistedInput ? context.aiRouterSelection as AiConnectionRouterSelection | undefined : undefined,
+            onRepinned: (change) => { repinned = change; },
           });
+          if (repinned) {
+            // The pinned account hit its usage cap; the task moved to another member.
+            // A saved session belongs to the old account, so this run starts fresh.
+            context.forceFreshSession = true;
+            context.aiRouterRepinned = repinned;
+          }
           aiBinding = selection.binding;
           // Provider-specific fields from the configured harness must not leak into the selected member.
           config = applyAiConnectionRouterTaskSettings(config, selection);
           if (issueAssigneeOverrides) issueAssigneeOverrides = { ...issueAssigneeOverrides, adapterConfig: applyAiConnectionRouterTaskSettings(issueAssigneeOverrides.adapterConfig ?? {}, selection) };
           agent = { ...agent, adapterConfig: config };
           context.aiRouterSelection = selection;
-          await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiRouterTaskKey: context.aiRouterTaskKey, aiRouterSelection: selection })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+          await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiRouterTaskKey: context.aiRouterTaskKey, aiRouterSelection: selection, ...(repinned ? { aiRouterRepinned: repinned } : {}) })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+          if (repinned) await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message: "Pinned pool account is over its usage limit; moved this task to another pool account with a fresh session", payload: { poolId: selection.poolId, ...repinned } });
           await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "Using task-pinned pool account", payload: { poolId: selection.poolId, memberId: selection.memberId, provider: aiBinding.provider, model: config.model, notes: selection.notes } });
         } catch (error) {
           if (error instanceof AiConnectionPoolExhausted && !routerHasPersistedInput) {

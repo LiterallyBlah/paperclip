@@ -189,7 +189,7 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
     } finally { if (timer) clearTimeout(timer); }
   }
 
-  async function resolve(input: { companyId: string; poolId: string; agentId: string; userId: string | null; adapterType: string; taskKey: string; overrides?: Record<string, unknown>; existingGrantId?: string; requireExisting?: boolean; persisted?: AiConnectionRouterSelection }) {
+  async function resolve(input: { companyId: string; poolId: string; agentId: string; userId: string | null; adapterType: string; taskKey: string; overrides?: Record<string, unknown>; existingGrantId?: string; requireExisting?: boolean; persisted?: AiConnectionRouterSelection; onRepinned?: (change: { fromMemberId: string; toMemberId: string }) => void }) {
     const pinWhere = and(eq(aiConnectionTaskPins.companyId, input.companyId), eq(aiConnectionTaskPins.poolId, input.poolId), eq(aiConnectionTaskPins.agentId, input.agentId), eq(aiConnectionTaskPins.taskKey, input.taskKey));
     const validateSelection = async (selection: AiConnectionRouterSelection, client = db) => aiConnectionService(client).select({ companyId: input.companyId, agentId: input.agentId, userId: input.userId, adapterType: input.adapterType, binding: selection.binding, model: selection.runtimeConfig.model, runnerProvider: selection.runtimeConfig.provider, acpxAgent: selection.runtimeConfig.acpxAgent });
     if (input.persisted) {
@@ -216,19 +216,34 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       if (!cursor) throw unprocessable("The connection pool cursor is unavailable");
       const pool: AiConnectionPool = { ...row.config, id: row.id, companyId: row.companyId, pluginKey: row.pluginKey, revision: row.revision };
       const deadline = Date.now() + 15_000;
-      const candidates: AiConnectionRouterRequest["candidates"] = [];
-      let modelUnavailable: AiConnectionModelUnavailable | undefined;
-      for (const member of pin ? [pin.member] : pool.members) {
-        try {
-          const effective = poolMemberRuntimeConfig(member, input.adapterType, input.overrides);
-          const selection: AiConnectionRouterSelection = { poolId: row.id, memberId: member.id, binding: member.binding, runtimeConfig: effective.config, notes: effective.notes };
-          await validateSelection(selection);
-          candidates.push({ member, runtimeConfig: effective.config, notes: effective.notes });
-        } catch (error) {
-          if (pin) throw error;
-          if (error instanceof AiConnectionModelUnavailable) modelUnavailable ??= error;
+      type Candidate = AiConnectionRouterRequest["candidates"][number];
+      const collect = async (list: AiConnectionPoolMember[], strict: boolean) => {
+        const found: Candidate[] = [];
+        let modelUnavailable: AiConnectionModelUnavailable | undefined;
+        for (const member of list) {
+          try {
+            const effective = poolMemberRuntimeConfig(member, input.adapterType, input.overrides);
+            const selection: AiConnectionRouterSelection = { poolId: row.id, memberId: member.id, binding: member.binding, runtimeConfig: effective.config, notes: effective.notes };
+            await validateSelection(selection);
+            found.push({ member, runtimeConfig: effective.config, notes: effective.notes });
+          } catch (error) {
+            if (strict) throw error;
+            if (error instanceof AiConnectionModelUnavailable) modelUnavailable ??= error;
+          }
         }
-      }
+        return { found, modelUnavailable };
+      };
+      const probeAll = async (list: Candidate[]) => {
+        if (pool.mode !== "usage_aware" || !input.userId) return;
+        // At most four provider calls at once; the shared deadline bounds the whole pool.
+        for (let i = 0; i < list.length && Date.now() < deadline; i += 4) await Promise.all(list.slice(i, i + 4).map(async (candidate) => { candidate.usage = await probe(candidate.member, input.companyId, input.userId!, deadline); }));
+      };
+      const route = (list: Candidate[], pinnedMemberId?: string) => workerManager.call(plugin.id, "routeAiConnection", { companyId: input.companyId, pool: { ...pool, members: list.map((candidate) => candidate.member) }, memberOrder: pool.members.map((member) => member.id), agentId: input.agentId, taskKey: input.taskKey, lastMemberId: cursor.lastMemberId, cursorVersion: cursor.version, ...(pinnedMemberId ? { pinnedMemberId } : {}), candidates: list, now: new Date().toISOString() }, 5000);
+      const exhausted = (retryAt: string) => {
+        const retry = Date.parse(retryAt);
+        return new AiConnectionPoolExhausted(new Date(Number.isFinite(retry) ? Math.max(Date.now() + 1000, retry) : Date.now() + 60_000).toISOString(), pool.id);
+      };
+      const { found: candidates, modelUnavailable } = await collect(pin ? [pin.member] : pool.members, Boolean(pin));
       // No member can serve the explicit model override: fail loudly instead of
       // reporting a generic incompatibility or running on a default model.
       if (!candidates.length && modelUnavailable) throw modelUnavailable;
@@ -237,25 +252,39 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
         if (!existing) throw unprocessable("Reset this task session before adopting the connection pool");
         candidates.splice(0, candidates.length, existing);
       }
-      if (pool.mode === "usage_aware" && input.userId) {
-        // At most four provider calls at once; the shared deadline bounds the whole pool.
-        for (let i = 0; i < candidates.length && Date.now() < deadline; i += 4) await Promise.all(candidates.slice(i, i + 4).map(async (candidate) => { candidate.usage = await probe(candidate.member, input.companyId, input.userId!, deadline); }));
-      }
-      const authorizedPool = { ...pool, members: candidates.map((candidate) => candidate.member) };
-      const result = await workerManager.call(plugin.id, "routeAiConnection", { companyId: input.companyId, pool: authorizedPool, memberOrder: pool.members.map((member) => member.id), agentId: input.agentId, taskKey: input.taskKey, lastMemberId: cursor.lastMemberId, cursorVersion: cursor.version, ...(pin ? { pinnedMemberId: pin.member.id } : {}), candidates, now: new Date().toISOString() }, 5000);
+      await probeAll(candidates);
+      const result = await route(candidates, pin?.member.id);
+      let candidate: Candidate | undefined;
       if (result.kind === "exhausted") {
-        const retry = Date.parse(result.retryAt);
-        throw new AiConnectionPoolExhausted(new Date(Number.isFinite(retry) ? Math.max(Date.now() + 1000, retry) : Date.now() + 60_000).toISOString(), pool.id);
+        const pinnedExhausted = exhausted(result.retryAt);
+        if (!pin) throw pinnedExhausted;
+        // The pinned account is over its cap or cooling down. A session belongs to its
+        // account, so moving to another eligible member means a fresh session there
+        // instead of waiting for the pinned account to reset.
+        const { found: others } = await collect(pool.members.filter((member) => member.id !== pin.member.id), false);
+        if (!others.length) throw pinnedExhausted;
+        await probeAll(others);
+        const failover = await route(others);
+        if (failover.kind === "exhausted") {
+          const other = exhausted(failover.retryAt);
+          throw Date.parse(other.retryAt) < Date.parse(pinnedExhausted.retryAt) ? other : pinnedExhausted;
+        }
+        if (failover.kind !== "selected") throw pinnedExhausted;
+        candidate = others.find((v) => v.member.id === failover.memberId);
+        if (!candidate) throw unprocessable("The router returned an unauthorized member");
+      } else {
+        if (result.kind !== "selected") throw unprocessable("No pool account is permitted and compatible for this task");
+        candidate = candidates.find((v) => v.member.id === result.memberId);
+        if (!candidate || (pin && candidate.member.id !== pin.member.id)) throw unprocessable("The router returned an unauthorized member");
       }
-      if (result.kind !== "selected") throw unprocessable("No pool account is permitted and compatible for this task");
-      const candidate = candidates.find((v) => v.member.id === result.memberId);
-      if (!candidate || (pin && candidate.member.id !== pin.member.id)) throw unprocessable("The router returned an unauthorized member");
-      const selected: AiConnectionRouterSelection = { poolId: row.id, memberId: candidate.member.id, binding: candidate.member.binding, runtimeConfig: candidate.runtimeConfig, notes: candidate.notes };
-      if (pin) return selected;
+      const chosen = candidate;
+      const selected: AiConnectionRouterSelection = { poolId: row.id, memberId: chosen.member.id, binding: chosen.member.binding, runtimeConfig: chosen.runtimeConfig, notes: chosen.notes };
+      if (pin && chosen.member.id === pin.member.id) return selected;
       const committed = await db.transaction(async (tx) => {
         const [locked] = await tx.select().from(aiConnectionRouterCursors).where(and(eq(aiConnectionRouterCursors.poolId, row.id), eq(aiConnectionRouterCursors.companyId, input.companyId))).for("update");
-        const [existing] = await tx.select().from(aiConnectionTaskPins).where(pinWhere);
-        if (existing) return { retry: true };
+        const [existing] = await tx.select().from(aiConnectionTaskPins).where(pinWhere).for("update");
+        // A new allocation needs no pin; a failover needs the exact pin it replaces.
+        if (pin ? existing?.member.id !== pin.member.id : existing) return { retry: true };
         const [current] = await tx.select().from(aiConnectionPools).where(and(eq(aiConnectionPools.id, row.id), eq(aiConnectionPools.companyId, input.companyId))).for("share");
         if (!locked || locked.version !== cursor.version || !current || current.revision !== row.revision) return { retry: true };
         const [currentPlugin] = await tx.select().from(plugins).where(eq(plugins.id, plugin.id)).for("share");
@@ -263,11 +292,13 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
         await tx.select({ id: instanceSettings.id }).from(instanceSettings).where(eq(instanceSettings.singletonKey, "default")).for("share");
         if (!(await instanceSettingsService(tx as unknown as Db).getExperimental()).enableAiConnectionRouters) throw unprocessable("AI connection routers were disabled during allocation");
         await validateSelection(selected, tx as unknown as Db);
-        await tx.insert(aiConnectionTaskPins).values({ companyId: input.companyId, poolId: row.id, agentId: input.agentId, taskKey: input.taskKey, selection: selected, member: candidate.member });
-        await tx.update(aiConnectionRouterCursors).set({ lastMemberId: candidate.member.id, version: sql`${aiConnectionRouterCursors.version} + 1` }).where(eq(aiConnectionRouterCursors.poolId, row.id));
-        await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "system", agentId: input.agentId, action: "ai_connection.pool_selected", entityType: "tool_connection", entityId: row.id, details: { memberId: candidate.member.id, connectionId: candidate.member.binding.connectionId, taskKey: input.taskKey } });
+        if (pin) await tx.update(aiConnectionTaskPins).set({ selection: selected, member: chosen.member }).where(pinWhere);
+        else await tx.insert(aiConnectionTaskPins).values({ companyId: input.companyId, poolId: row.id, agentId: input.agentId, taskKey: input.taskKey, selection: selected, member: chosen.member });
+        await tx.update(aiConnectionRouterCursors).set({ lastMemberId: chosen.member.id, version: sql`${aiConnectionRouterCursors.version} + 1` }).where(eq(aiConnectionRouterCursors.poolId, row.id));
+        await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "system", agentId: input.agentId, action: pin ? "ai_connection.pool_repinned" : "ai_connection.pool_selected", entityType: "tool_connection", entityId: row.id, details: { memberId: chosen.member.id, connectionId: chosen.member.binding.connectionId, taskKey: input.taskKey, ...(pin ? { previousMemberId: pin.member.id, reason: "pinned_member_exhausted" } : {}) } });
         return { retry: false };
       });
+      if (!committed.retry && pin) input.onRepinned?.({ fromMemberId: pin.member.id, toMemberId: chosen.member.id });
       if (!committed.retry) return selected;
     }
     throw conflict("Concurrent pool selections changed the cursor; retry this task");
