@@ -117,8 +117,12 @@ describe("deferred receipt durable dispatch", () => {
         await vi.advanceTimersByTimeAsync(1000);
         await Promise.allSettled([...passes]); await immediate();
       }
+      // A pass settled above can dispatch a queued run after the first drain;
+      // await it here so its reads land before the quiet window is measured.
+      await heartbeat.drainActiveRunExecutions();
       expect(coordinator.nextWakeAt()).toBeNull(); expect(idleWorkSnapshot().active).toBe(0);
     }, { timeout: 40_000 });
+    await Promise.allSettled([...passes]); await heartbeat.drainActiveRunExecutions(); await immediate();
     const reads = vi.spyOn(db, "select"), executes = vi.spyOn(db, "execute");
     const selected = reads.mock.calls.length, executed = executes.mock.calls.length;
     const count = statements.length;
