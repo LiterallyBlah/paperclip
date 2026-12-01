@@ -78,7 +78,9 @@ function storedToken(): ToolMcpGatewayToken {
     clientLabel: "research-client",
     ownerNote: "",
     allowedActions: ["tools/list", "tools/call"],
-    expiresAt: "2026-12-01T00:00:00.000Z",
+    // Keep the fixture token live regardless of the wall clock; a fixed past
+    // date made this test fail from 2026-12-01 onward.
+    expiresAt: "2099-01-01T00:00:00.000Z",
     expiryOverrideReason: null,
     expiryOverrideByUserId: null,
     expiryOverrideByAgentId: null,
