@@ -65,7 +65,7 @@ export function AttentionInteractionResolver({
 }: AttentionInteractionResolverProps) {
   const queryClient = useQueryClient();
 
-  const { data: interactions, isLoading, error, dataUpdatedAt } = useQuery({
+  const { data: interactions, isLoading, error } = useQuery({
     queryKey: queryKeys.issues.interactions(issueId),
     queryFn: () => issuesApi.listInteractions(issueId),
     enabled: !!issueId,
@@ -74,8 +74,8 @@ export function AttentionInteractionResolver({
 
   // 401/403/404 means access was taken away: the cached copy (its private
   // content and controls) must go, and stay gone through any later failure
-  // until an authorised read succeeds. A transient failure alone keeps it.
-  const accessUnavailable = isCachedCopyDenied(queryKeys.issues.interactions(issueId), { error, dataUpdatedAt });
+  // until a full authorised read succeeds. A transient failure alone keeps it.
+  const accessUnavailable = isCachedCopyDenied(queryClient, queryKeys.issues.interactions(issueId), error);
   const interaction = useMemo<IssueThreadInteraction | null>(() => {
     if (accessUnavailable) return null;
     const match = (interactions ?? []).find((entry) => entry.id === interactionId);

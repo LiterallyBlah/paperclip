@@ -30,7 +30,7 @@ import { NativeSelect } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
 import { readIssueReviewPolicyMetadata } from "@/lib/review-policy";
-import { isAccessUnavailableError } from "@/lib/access-unavailable";
+import { isAccessUnavailableError, trackAccessDenials } from "@/lib/access-unavailable";
 import { clearInteractionDrafts, decisionDraftKey, interactionDraftIds } from "@/lib/interaction-drafts";
 import { CoordinatorDecisionReceipt as Receipt } from "./CoordinatorDecisionReceipt";
 import { CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
@@ -43,6 +43,15 @@ function draftKeyFor(item: AttentionItem): string | null {
   if (item.sourceKind === "decision") return decisionDraftKey(item.subject.id);
   return null;
 }
+
+/**
+ * Drafted cards whose closure check failed (or is running), keyed by draft
+ * key. Module-level like the drafts themselves, so leaving the Inbox and
+ * coming back still checks them again on the next feed refresh, until the
+ * check resolves, the card is back in the feed, or its draft is gone.
+ */
+const unresolvedClosures = new Map<string, AttentionItem>();
+const closureChecks = new Set<string>();
 
 /**
  * A card left the feed while it held a draft. Ask the server whether it is
@@ -193,25 +202,22 @@ export function CoordinatorNeedsYou() {
   // another session can leave the feed before it ever renders as closed, so
   // confirm each drafted card that disappears and drop its draft if closed.
   const previousPending = useRef(new Map<string, AttentionItem>());
-  // Drafted cards whose closure check failed (or is running): checked again
-  // on every feed refresh until it resolves or the card is back in the feed.
-  const unresolvedClosures = useRef(new Map<string, AttentionItem>());
-  const closureChecks = useRef(new Set<string>());
   useEffect(() => {
     if (!feed.data) return; // a reset with no data yet proves nothing
     const current = new Map<string, AttentionItem>();
     for (const item of pendingItems) { const key = draftKeyFor(item); if (key) current.set(key, item); }
     const drafted = new Set(interactionDraftIds());
-    const candidates = new Map([...unresolvedClosures.current, ...previousPending.current]);
+    trackAccessDenials(queryClient);
+    const candidates = new Map([...unresolvedClosures, ...previousPending.current]);
     for (const [key, item] of candidates) {
-      if (current.has(key) || !drafted.has(key)) { unresolvedClosures.current.delete(key); continue; }
-      if (closureChecks.current.has(key)) continue;
-      closureChecks.current.add(key);
-      unresolvedClosures.current.set(key, item);
+      if (current.has(key) || !drafted.has(key)) { unresolvedClosures.delete(key); continue; }
+      if (closureChecks.has(key)) continue;
+      closureChecks.add(key);
+      unresolvedClosures.set(key, item);
       void confirmClosed(queryClient, item).then((state) => {
-        closureChecks.current.delete(key);
+        closureChecks.delete(key);
         if (state === "unknown") return; // stays unresolved for the next refresh
-        unresolvedClosures.current.delete(key);
+        unresolvedClosures.delete(key);
         if (state === "closed") clearInteractionDrafts(key);
       });
     }

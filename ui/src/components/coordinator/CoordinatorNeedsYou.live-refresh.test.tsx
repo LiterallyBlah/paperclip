@@ -13,6 +13,7 @@ import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { clearAllInteractionDrafts, hasInteractionDraft } from "@/lib/interaction-drafts";
+import { queryKeys } from "@/lib/queryKeys";
 import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -238,6 +239,26 @@ describe("Inbox live refresh keeps cards in place", () => {
     expect(cardFor("a")?.textContent).toContain("What should we call the new surface?");
   });
 
+  it("keeps a denied card hidden when a partial receipt lands before a failed refresh", async () => {
+    await renderInbox();
+    await startTyping("a", "Private answer");
+    fixture.interactionsStatus = 404;
+    await act(async () => { await client.invalidateQueries({ queryKey: ["issues"] }); });
+    await settle();
+    expect(cardFor("a")?.textContent).toContain("no longer available");
+    // A receipt for one interaction rewrites the whole cached list (siblings included).
+    await act(async () => {
+      client.setQueryData<IssueThreadInteraction[]>(queryKeys.issues.interactions("task-a"), (current) => [...(current ?? [])]);
+    });
+    fixture.interactionsStatus = null;
+    fixture.interactionsFail = true;
+    await act(async () => { await client.invalidateQueries({ queryKey: ["issues"] }); });
+    await settle();
+    expect(cardFor("a")?.textContent).toContain("no longer available");
+    expect(cardFor("a")?.textContent).not.toContain("What should we call the new surface?");
+    expect(cardFor("a")?.querySelector("textarea")).toBeNull();
+  });
+
   it("keeps the focused card rendered when a new arrival pushes it past the display limit", async () => {
     const ids = Array.from({ length: 40 }, (_, index) => `n${index}`);
     seed(ids);
@@ -286,6 +307,27 @@ describe("Inbox live refresh keeps cards in place", () => {
     expect(hasInteractionDraft("c")).toBe(true); // the check failed: nothing proven yet
     fixture.interactionsFail = false;
     // A later feed refresh with the card still absent from the feed.
+    await fireLiveEvents([{ action: "issue.updated", entityType: "issue", entityId: "task-other", actorType: "agent", actorId: "agent-1" }]);
+    await settle();
+    expect(cardFor("c")).toBeNull();
+    expect(hasInteractionDraft("c")).toBe(false);
+  });
+
+  it("checks a remotely closed card again after the Inbox is left and opened again", async () => {
+    await renderInbox();
+    await startTyping("c", "Answer someone else beat me to");
+    fixture.pending = fixture.pending.filter((item) => item.subject.id !== "c");
+    fixture.interactions.set("task-c", [{ ...questionFor("c"), status: "answered" } as IssueThreadInteraction]);
+    fixture.interactionsFail = true;
+    await fireLiveEvents([{ action: "issue.thread_interaction_resolved", entityType: "issue", entityId: "task-c", actorType: "user", actorId: "other" }]);
+    await settle();
+    expect(hasInteractionDraft("c")).toBe(true);
+    // Leave the Inbox and come back while the card is still absent from the feed.
+    observer.disconnect();
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    fixture.interactionsFail = false;
+    await renderInbox();
     await fireLiveEvents([{ action: "issue.updated", entityType: "issue", entityId: "task-other", actorType: "agent", actorId: "agent-1" }]);
     await settle();
     expect(cardFor("c")).toBeNull();

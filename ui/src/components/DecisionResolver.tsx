@@ -63,7 +63,7 @@ export function DecisionResolver({ companyId, decisionId, originIssue, agentMap,
   // 401/403/404 hides the cached decision until an authorised read succeeds,
   // even if a later transient failure replaces that error. A transient
   // failure alone keeps the mounted card (and the answer typed into it).
-  const accessUnavailable = !recordedDecision && isCachedCopyDenied(queryKeys.decisions.detail(decisionId), detail);
+  const accessUnavailable = !recordedDecision && isCachedCopyDenied(queryClient, queryKeys.decisions.detail(decisionId), detail.error);
   const decision = accessUnavailable ? undefined : recordedDecision ?? detail.data;
   const closed = accessUnavailable || (!!decision && decision.status !== "open");
   useEffect(() => {

@@ -5,10 +5,15 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DecisionOutcome } from "../api/decisions";
 
+const queryClientStub = vi.hoisted(() => {
+  const cache = { subscribe: () => () => undefined };
+  return { invalidateQueries: () => undefined, setQueryData: () => undefined, getQueryCache: () => cache };
+});
 const state = vi.hoisted(() => ({ issueStatus: "todo", queriedIssueIds: [] as string[] }));
 
 vi.mock("@tanstack/react-query", () => ({
-  useQueryClient: () => ({ invalidateQueries: vi.fn(), setQueryData: vi.fn() }),
+  useQueryClient: () => queryClientStub,
+  hashKey: (key: readonly unknown[]) => JSON.stringify(key),
   useMutation: () => ({ isPending: false, error: null, mutate: vi.fn() }),
   useQuery: ({ queryKey }: { queryKey: readonly string[] }) => queryKey[1] === "detail"
     ? {
