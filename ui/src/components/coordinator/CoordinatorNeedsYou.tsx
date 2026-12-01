@@ -1,13 +1,15 @@
 import { useQueryView } from "@/components/QueryView";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } from "react";
 import { createPortal } from "react-dom";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, History, Loader2 } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
 import type { Agent, AttentionItem, DecisionHistoryItem } from "@paperclipai/shared";
 import { attentionApi } from "@/api/attention";
 import { agentsApi } from "@/api/agents";
 import { projectsApi } from "@/api/projects";
+import { issuesApi } from "@/api/issues";
+import { decisionsApi } from "@/api/decisions";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { usePanel } from "@/context/PanelContext";
@@ -28,10 +30,44 @@ import { NativeSelect } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
 import { readIssueReviewPolicyMetadata } from "@/lib/review-policy";
+import { isAccessUnavailableError } from "@/lib/access-unavailable";
+import { clearInteractionDrafts, decisionDraftKey, interactionDraftIds } from "@/lib/interaction-drafts";
 import { CoordinatorDecisionReceipt as Receipt } from "./CoordinatorDecisionReceipt";
 import { CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 
 type Group = "none" | "task" | "agent" | "project";
+
+/** The draft-store key an Inbox card writes its half-typed answer under. */
+function draftKeyFor(item: AttentionItem): string | null {
+  if (item.sourceKind === "issue_thread_interaction") return item.subject.id;
+  if (item.sourceKind === "decision") return decisionDraftKey(item.subject.id);
+  return null;
+}
+
+/**
+ * A card left the feed while it held a draft. Ask the server whether it is
+ * really closed (resolved, gone, or no longer visible to us) before dropping
+ * the draft; a transient failure keeps it.
+ */
+async function confirmClosed(queryClient: QueryClient, item: AttentionItem): Promise<boolean> {
+  try {
+    if (item.sourceKind === "decision") {
+      const decision = await queryClient.fetchQuery({
+        queryKey: queryKeys.decisions.detail(item.subject.id), queryFn: () => decisionsApi.get(item.subject.id), staleTime: 0,
+      });
+      return decision.status !== "open";
+    }
+    const issueId = item.relatedIssue?.id ?? String(item.subject.metadata?.issueId ?? "");
+    if (!issueId) return false;
+    const interactions = await queryClient.fetchQuery({
+      queryKey: queryKeys.issues.interactions(issueId), queryFn: () => issuesApi.listInteractions(issueId), staleTime: 0,
+    });
+    const match = interactions.find((entry) => entry.id === item.subject.id);
+    return !match || match.status !== "pending";
+  } catch (error) {
+    return isAccessUnavailableError(error);
+  }
+}
 
 function HistoryPanel({ companyId, agents, onClose, mobile = false }: { companyId: string; agents: Agent[]; onClose: () => void; mobile?: boolean }) {
   const navigate = useNavigate();
@@ -99,6 +135,10 @@ export function CoordinatorNeedsYou() {
   const [savedIds, setSavedIds] = useState<Set<string>>(() => new Set());
   useEffect(() => { setSettling([]); setSavedIds(new Set()); }, [selectedCompanyId, userId]);
   const [renderLimit, setRenderLimit] = useState(40);
+  // The card holding focus stays rendered even if newer arrivals push it past
+  // the display limit; otherwise the next keystroke would go nowhere.
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const queryClient = useQueryClient();
   const feed = useQuery({ queryKey: coordinatorAttentionQueryKey(selectedCompanyId!),
     queryFn: () => attentionApi.list(selectedCompanyId!, { all: true }), enabled: !!selectedCompanyId, refetchOnWindowFocus: true });
   const feedView = useQueryView(feed);
@@ -142,15 +182,36 @@ export function CoordinatorNeedsYou() {
     if (projectFilter && item.project?.id !== projectFilter) return false;
     return [item.subject.title, item.relatedIssue?.title, item.relatedIssue?.identifier, item.originAgentName, item.project?.name, attentionDetailLine(item)].join(" ").toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   }).sort((a, b) => (sort === "oldest" ? 1 : -1) * (Date.parse(a.activityAt) - Date.parse(b.activityAt))), [pendingItems, agentFilter, projectFilter, query, sort, agentMap]);
+  const visible = useMemo(() => {
+    const head = filtered.slice(0, renderLimit);
+    if (!focusedId || head.some((item) => `${item.sourceKind}:${item.subject.id}` === focusedId)) return head;
+    const focused = filtered.find((item) => `${item.sourceKind}:${item.subject.id}` === focusedId);
+    return focused ? [...head, focused] : head;
+  }, [filtered, renderLimit, focusedId]);
+  // Drafts are normally cleared by the card on resolve. A card closed in
+  // another session can leave the feed before it ever renders as closed, so
+  // confirm each drafted card that disappears and drop its draft if closed.
+  const previousPending = useRef(new Map<string, AttentionItem>());
+  useEffect(() => {
+    if (!feed.data) return; // a reset with no data yet proves nothing
+    const current = new Map<string, AttentionItem>();
+    for (const item of pendingItems) { const key = draftKeyFor(item); if (key) current.set(key, item); }
+    const drafted = new Set(interactionDraftIds());
+    for (const [key, item] of previousPending.current) {
+      if (current.has(key) || !drafted.has(key)) continue;
+      void confirmClosed(queryClient, item).then((closed) => { if (closed) clearInteractionDrafts(key); });
+    }
+    previousPending.current = current;
+  }, [feed.data, pendingItems, queryClient]);
   const groups = useMemo(() => {
     const result = new Map<string, AttentionItem[]>();
-    for (const item of filtered.slice(0, renderLimit)) {
+    for (const item of visible) {
       const label = groupBy === "task" ? item.relatedIssue?.identifier ?? item.relatedIssue?.title ?? "Other decisions"
         : groupBy === "agent" ? item.originAgentName ?? "Other agents" : groupBy === "project" ? item.project?.name ?? "No project" : "";
       result.set(label, [...(result.get(label) ?? []), item]);
     }
     return [...result];
-  }, [filtered, groupBy, renderLimit]);
+  }, [visible, groupBy]);
   useEffect(() => {
     if (!deepLinkDecisionId || !selectedCompanyId || !pendingItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) return;
     // A saved decision link takes precedence over local toolbar filters and the
@@ -229,7 +290,12 @@ export function CoordinatorNeedsYou() {
       return <motion.div id={item.sourceKind === "decision" ? `coordinator-decision-${item.subject.id}` : undefined} tabIndex={item.sourceKind === "decision" ? -1 : undefined} layout={reducedMotion ? false : "position"} layoutId={reducedMotion ? undefined : id} transition={{ duration }} key={id}>
       <CoordinatorTaskMotion eventId={`decision:${selectedCompanyId}:${userId}:${id}`} phase={phase} createdAt={item.activityAt} className="coordinator-decision-motion"
         onSettled={() => setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id))}>
-      {receipt ? <Receipt item={receipt} onOpen={navigate} /> : <article className="coordinator-decision-card space-y-4 rounded-xl border border-border bg-card p-6">
+      {receipt ? <Receipt item={receipt} onOpen={navigate} /> : <article className="coordinator-decision-card space-y-4 rounded-xl border border-border bg-card p-6"
+        onFocus={() => setFocusedId(id)}
+        onBlur={(event: FocusEvent<HTMLElement>) => {
+          if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+          setFocusedId((current) => (current === id ? null : current));
+        }}>
         {interaction ? <AttentionInteractionResolver footerSlot={taskLink} presentation="coordinator-decision" companyId={selectedCompanyId} issueId={issueId} interactionId={item.subject.id} agentMap={agentMap} currentUserId={userId} onResolved={resolved => {
           if (!resolved || resolved.status === "pending") { void feed.refetch(); void recent.refetch(); return; }
           onResolved(item);

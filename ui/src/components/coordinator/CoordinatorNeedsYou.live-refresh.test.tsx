@@ -12,7 +12,7 @@ import type { IssueThreadInteraction } from "@/lib/issue-thread-interactions";
 import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { clearAllInteractionDrafts } from "@/lib/interaction-drafts";
+import { clearAllInteractionDrafts, hasInteractionDraft } from "@/lib/interaction-drafts";
 import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -21,6 +21,7 @@ const fixture = vi.hoisted(() => ({
   pending: [] as AttentionItem[],
   interactions: new Map<string, IssueThreadInteraction[]>(),
   interactionsFail: false,
+  interactionsStatus: null as number | null,
   latencyMs: 25,
   panel: { openPanel: () => undefined, closePanel: () => undefined, setPanelVisible: () => undefined },
   breadcrumbs: { setBreadcrumbs: () => undefined },
@@ -44,6 +45,7 @@ vi.mock("@/api/issues", () => ({ issuesApi: {
   listInteractions: async (issueId: string) => {
     await new Promise((resolve) => setTimeout(resolve, fixture.latencyMs));
     if (fixture.interactionsFail) throw new Error("Interactions unavailable");
+    if (fixture.interactionsStatus) throw Object.assign(new Error("Not found"), { status: fixture.interactionsStatus });
     return fixture.interactions.get(issueId) ?? [];
   },
 } }));
@@ -97,6 +99,7 @@ let observer: MutationObserver;
 beforeEach(() => {
   fixture.interactions.clear();
   fixture.interactionsFail = false;
+  fixture.interactionsStatus = null;
   clearAllInteractionDrafts();
   seed(["a", "b", "c"]);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -199,6 +202,64 @@ describe("Inbox live refresh keeps cards in place", () => {
     expect(container.textContent).not.toContain("no longer available");
     expect(textarea.isConnected).toBe(true);
     expect(textarea.value).toBe("Do not drop me");
+  });
+
+  it("removes a cached card and its draft when a refresh says access is gone (404)", async () => {
+    await renderInbox();
+    const textarea = await startTyping("a", "Private answer");
+    fixture.interactionsStatus = 404;
+    await act(async () => { await client.invalidateQueries({ queryKey: ["issues"] }); });
+    await settle();
+    expect(textarea.isConnected).toBe(false);
+    expect(cardFor("a")?.textContent).toContain("no longer available");
+    expect(cardFor("a")?.textContent).not.toContain("What should we call the new surface?");
+    expect(hasInteractionDraft("a")).toBe(false);
+  });
+
+  it("keeps the focused card rendered when a new arrival pushes it past the display limit", async () => {
+    const ids = Array.from({ length: 40 }, (_, index) => `n${index}`);
+    seed(ids);
+    await renderInbox();
+    expect(container.querySelectorAll("article.coordinator-decision-card")).toHaveLength(40);
+    const textarea = await startTyping("n39", "Typing in the last card");
+    fixture.pending = [attentionItem("fresh"), ...fixture.pending];
+    fixture.interactions.set("task-fresh", [questionFor("fresh")]);
+    await fireLiveEvents([{ action: "issue.thread_interaction_created", entityType: "issue", entityId: "task-fresh", actorType: "agent", actorId: "agent-1" }]);
+    expect(cardFor("fresh")).toBeTruthy();
+    expect(textarea.isConnected).toBe(true);
+    expect(textarea.value).toBe("Typing in the last card");
+    expect(document.activeElement).toBe(textarea);
+    // Once focus leaves it, the card goes back behind "Show more decisions".
+    await act(async () => { textarea.blur(); });
+    await flush();
+    expect(cardFor("n39")).toBeNull();
+    expect(container.textContent).toContain("Show more decisions");
+  });
+
+  it("drops the draft of a card closed in another session even though it never renders closed", async () => {
+    await renderInbox();
+    await startTyping("c", "Answer someone else beat me to");
+    const textarea = await startTyping("b", "My other answer");
+    expect(hasInteractionDraft("c")).toBe(true);
+    fixture.pending = fixture.pending.filter((item) => item.subject.id !== "c");
+    fixture.interactions.set("task-c", [{ ...questionFor("c"), status: "answered" } as IssueThreadInteraction]);
+    await fireLiveEvents([{ action: "issue.thread_interaction_resolved", entityType: "issue", entityId: "task-c", actorType: "user", actorId: "other" }]);
+    await settle();
+    expect(cardFor("c")).toBeNull();
+    expect(hasInteractionDraft("c")).toBe(false);
+    expect(hasInteractionDraft("b")).toBe(true);
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.value).toBe("My other answer");
+  });
+
+  it("keeps the draft of a card that left the feed but is still pending", async () => {
+    await renderInbox();
+    await startTyping("c", "Keep me");
+    fixture.pending = fixture.pending.filter((item) => item.subject.id !== "c");
+    await fireLiveEvents([{ action: "issue.updated", entityType: "issue", entityId: "task-c", actorType: "agent", actorId: "agent-1" }]);
+    await settle();
+    expect(cardFor("c")).toBeNull();
+    expect(hasInteractionDraft("c")).toBe(true);
   });
 
   it("restores the half-typed answer when an access revocation must still reload the list", async () => {

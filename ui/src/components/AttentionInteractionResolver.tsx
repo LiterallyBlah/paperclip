@@ -1,10 +1,11 @@
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
 import { clearInteractionDrafts } from "../lib/interaction-drafts";
+import { isAccessUnavailableError } from "../lib/access-unavailable";
 import {
   interactionReadinessRefetchInterval,
   isIssueThreadInteraction,
@@ -64,17 +65,25 @@ export function AttentionInteractionResolver({
 }: AttentionInteractionResolverProps) {
   const queryClient = useQueryClient();
 
-  const { data: interactions, isLoading } = useQuery({
+  const { data: interactions, isLoading, error } = useQuery({
     queryKey: queryKeys.issues.interactions(issueId),
     queryFn: () => issuesApi.listInteractions(issueId),
     enabled: !!issueId,
     refetchInterval: (query) => interactionReadinessRefetchInterval(query.state.data),
   });
 
+  // 401/403/404 means access was taken away: the cached copy (its private
+  // content and controls) must go. Any other failed refresh keeps the card.
+  const accessUnavailable = isAccessUnavailableError(error);
   const interaction = useMemo<IssueThreadInteraction | null>(() => {
+    if (accessUnavailable) return null;
     const match = (interactions ?? []).find((entry) => entry.id === interactionId);
     return match && isIssueThreadInteraction(match) ? match : null;
-  }, [interactions, interactionId]);
+  }, [interactions, interactionId, accessUnavailable]);
+  const closed = accessUnavailable || (interaction !== null && interaction.status !== "pending");
+  useEffect(() => {
+    if (closed) clearInteractionDrafts(interactionId);
+  }, [closed, interactionId]);
 
   const invalidate = (resolvedInteraction?: IssueThreadInteraction) => {
     // The accept route returns the fully stitched interaction (including
@@ -149,8 +158,8 @@ export function AttentionInteractionResolver({
     );
   }
 
-  // A failed background refresh keeps the card it already has: the open answer
-  // form must not be swapped out while someone is typing into it.
+  // A transient failed background refresh keeps the card it already has: the
+  // open answer form must not be swapped out while someone is typing into it.
   if (!interaction) {
     return (
       <div className="space-y-3 py-3">

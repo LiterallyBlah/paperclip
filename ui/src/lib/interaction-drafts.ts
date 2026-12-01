@@ -34,6 +34,16 @@ export function clearInteractionDrafts(interactionId: string) {
   drafts.delete(interactionId);
 }
 
+/** Decisions-v1 cards share the store; prefix their ids so they never collide. */
+export function decisionDraftKey(decisionId: string) {
+  return `decision:${decisionId}`;
+}
+
+/** Ids (interaction ids and decision draft keys) that currently hold a draft. */
+export function interactionDraftIds(): string[] {
+  return [...drafts.keys()];
+}
+
 export function clearAllInteractionDrafts() {
   drafts.clear();
 }

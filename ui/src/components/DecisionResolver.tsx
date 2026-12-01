@@ -1,10 +1,12 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { decisionEffectTargetIssueIds, type Agent, type AttentionSubject } from "@paperclipai/shared";
 import { decisionsApi, type DecisionOutcome } from "../api/decisions";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
+import { isAccessUnavailableError } from "../lib/access-unavailable";
+import { clearInteractionDrafts, decisionDraftKey } from "../lib/interaction-drafts";
 import { useCompany } from "../context/CompanyContext";
 import { DecisionCard, type DecisionIssueRef } from "./DecisionCard";
 
@@ -58,7 +60,14 @@ export function DecisionResolver({ companyId, decisionId, originIssue, agentMap,
     initialData: initialDecision,
     staleTime: 30_000,
   });
-  const decision = recordedDecision ?? detail.data;
+  // 401/403/404 hides the cached decision; any other failed background
+  // refresh keeps the mounted card (and the answer being typed into it).
+  const accessUnavailable = !recordedDecision && isAccessUnavailableError(detail.error);
+  const decision = accessUnavailable ? undefined : recordedDecision ?? detail.data;
+  const closed = accessUnavailable || (!!decision && decision.status !== "open");
+  useEffect(() => {
+    if (closed) clearInteractionDrafts(decisionDraftKey(decisionId));
+  }, [closed, decisionId]);
 
   // Shared across every open decision row → a single fetch carries `targetChanged`.
   const openList = useQuery({
@@ -173,7 +182,7 @@ export function DecisionResolver({ companyId, decisionId, originIssue, agentMap,
     );
   }
 
-  if ((!recordedDecision && detail.error) || !decision) {
+  if (!decision) {
     return (
       <p className="py-3 text-xs text-muted-foreground">
         This decision is no longer available — it may have been resolved elsewhere.
