@@ -1999,3 +1999,74 @@ describe("IssueThreadInteractionCard summary Markdown", () => {
     expect(host.querySelector('[data-testid="interaction-summary"]')).toBeNull();
   });
 });
+
+describe("IssueThreadInteractionCard drafts across refreshes", () => {
+  function mount(interaction: ComponentProps<typeof IssueThreadInteractionCard>["interaction"], props: Partial<ComponentProps<typeof IssueThreadInteractionCard>> = {}) {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    act(() => {
+      root?.render(
+        <QueryClientProvider client={queryClient}><TooltipProvider><ThemeProvider>
+          <IssueThreadInteractionCard interaction={interaction} {...props} />
+        </ThemeProvider></TooltipProvider></QueryClientProvider>,
+      );
+    });
+  }
+  function freshRoot() {
+    if (root) act(() => root?.unmount());
+    container?.remove();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  }
+  async function typeFreeText(host: HTMLElement, text: string) {
+    const option = Array.from(host.querySelectorAll('[role="radio"]')).find((button) => button.textContent?.includes("I'll describe it")) as HTMLButtonElement;
+    await act(async () => { option.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    const textarea = host.querySelector("textarea") as HTMLTextAreaElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, text);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  it("restores a half-typed answer when the card is unmounted and mounted again", async () => {
+    freshRoot();
+    mount(pendingAskUserQuestionsWithFreeTextOption);
+    await typeFreeText(container!, "Call it Threads");
+    freshRoot();
+    mount(structuredClone(pendingAskUserQuestionsWithFreeTextOption));
+    expect((container!.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toBe("Call it Threads");
+  });
+
+  it("keeps the answer when a background refetch hands over an equal but new interaction object", async () => {
+    freshRoot();
+    mount(pendingAskUserQuestionsWithFreeTextOption);
+    await typeFreeText(container!, "Keep typing");
+    const textarea = container!.querySelector("textarea");
+    mount(structuredClone(pendingAskUserQuestionsWithFreeTextOption));
+    expect(container!.querySelector("textarea")).toBe(textarea);
+    expect((textarea as HTMLTextAreaElement).value).toBe("Keep typing");
+  });
+
+  it("keeps checkbox choices when a background refetch hands over new option arrays", async () => {
+    freshRoot();
+    mount(pendingRequestCheckboxConfirmationInteraction);
+    const checked = () => Array.from(container!.querySelectorAll('[role="checkbox"]')).map((box) => box.getAttribute("aria-checked"));
+    const before = checked();
+    const first = container!.querySelector('[role="checkbox"]') as HTMLButtonElement;
+    await act(async () => first.click());
+    const changed = checked();
+    expect(changed).not.toEqual(before);
+    mount(structuredClone(pendingRequestCheckboxConfirmationInteraction));
+    expect(checked()).toEqual(changed);
+  });
+
+  it("drops the draft once the interaction is resolved", async () => {
+    freshRoot();
+    mount(pendingAskUserQuestionsWithFreeTextOption);
+    await typeFreeText(container!, "Sent already");
+    mount({ ...pendingAskUserQuestionsWithFreeTextOption, status: "cancelled" } as typeof pendingAskUserQuestionsWithFreeTextOption);
+    freshRoot();
+    mount(pendingAskUserQuestionsWithFreeTextOption);
+    expect(container!.querySelector("textarea")).toBeNull();
+  });
+});

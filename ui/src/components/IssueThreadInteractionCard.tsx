@@ -45,6 +45,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collap
 import { PriorityIcon } from "./PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { Textarea } from "./ui/textarea";
+import { clearInteractionDrafts, useEffectOnChange, useInteractionDraft } from "../lib/interaction-drafts";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { Badge } from "@/components/ui/badge";
 import { ProposalJustification } from "../pages/secrets/proposal-review";
@@ -750,19 +751,22 @@ function SuggestTasksCard({
     reason?: string,
   ) => Promise<void> | void;
 }) {
-  const [rejecting, setRejecting] = useState(false);
+  const draftId = interaction.status === "pending" ? interaction.id : null;
+  const [rejecting, setRejecting] = useInteractionDraft(draftId, "rejecting", false);
   const [working, setWorking] = useState<"accept" | "reject" | null>(null);
-  const [rejectReason, setRejectReason] = useState(
+  const [rejectReason, setRejectReason] = useInteractionDraft(
+    draftId,
+    "rejectReason",
     interaction.result?.rejectionReason ?? "",
   );
 
-  useEffect(() => {
+  useEffectOnChange(`${interaction.result?.rejectionReason ?? ""}\u0000${interaction.status}`, () => {
     setRejectReason(interaction.result?.rejectionReason ?? "");
     if (interaction.status !== "pending") {
       setRejecting(false);
       setWorking(null);
     }
-  }, [interaction.result?.rejectionReason, interaction.status]);
+  });
 
   const roots = useMemo(
     () =>
@@ -780,7 +784,9 @@ function SuggestTasksCard({
     [interaction.result?.skippedClientKeys],
   );
   const totalTasks = interaction.payload.tasks.length;
-  const [selectedClientKeys, setSelectedClientKeys] = useState<Set<string>>(
+  const [selectedClientKeys, setSelectedClientKeys] = useInteractionDraft<Set<string>>(
+    draftId,
+    "selectedClientKeys",
     () => new Set(interaction.payload.tasks.map((task) => task.clientKey)),
   );
   const taskSelectionSeed = useMemo(
@@ -788,9 +794,9 @@ function SuggestTasksCard({
     [interaction.payload.tasks],
   );
 
-  useEffect(() => {
+  useEffectOnChange(`${interaction.id}\u0000${interaction.status}\u0000${taskSelectionSeed}`, () => {
     setSelectedClientKeys(new Set(interaction.payload.tasks.map((task) => task.clientKey)));
-  }, [interaction.id, interaction.status, taskSelectionSeed]);
+  });
 
   const taskByClientKey = useMemo(
     () => new Map(interaction.payload.tasks.map((task) => [task.clientKey, task] as const)),
@@ -1091,7 +1097,10 @@ function AskUserQuestionsCard({
   ) => Promise<void> | void;
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
-  const [draftAnswers, setDraftAnswers] = useState<Record<string, string[]>>(() =>
+  // Drafts outlive a remount of this card (keyed by interaction id) so a list
+  // refresh never loses a half-typed answer.
+  const draftId = interaction.status === "pending" ? interaction.id : null;
+  const [draftAnswers, setDraftAnswers] = useInteractionDraft<Record<string, string[]>>(draftId, "answers", () =>
     Object.fromEntries(
       (interaction.result?.answers ?? []).map((answer) => [
         answer.questionId,
@@ -1099,14 +1108,14 @@ function AskUserQuestionsCard({
       ]),
     ),
   );
-  const [draftOtherAnswers, setDraftOtherAnswers] = useState<Record<string, string>>(() =>
+  const [draftOtherAnswers, setDraftOtherAnswers] = useInteractionDraft<Record<string, string>>(draftId, "otherAnswers", () =>
     Object.fromEntries(
       (interaction.result?.answers ?? [])
         .filter((answer) => answer.otherText)
         .map((answer) => [answer.questionId, answer.otherText ?? ""]),
     ),
   );
-  const [otherActiveQuestions, setOtherActiveQuestions] = useState<Record<string, boolean>>(() =>
+  const [otherActiveQuestions, setOtherActiveQuestions] = useInteractionDraft<Record<string, boolean>>(draftId, "otherActive", () =>
     Object.fromEntries(
       (interaction.result?.answers ?? [])
         .filter((answer) => answer.otherText)
@@ -1118,7 +1127,9 @@ function AskUserQuestionsCard({
   const [actionError, setActionError] = useState<string | null>(null);
   const resolutionErrorMessage = useResolutionErrorMessage();
 
-  useEffect(() => {
+  // Reset only when the recorded answers really change (compared by content,
+  // not by the identity of a refetched array), never on mount.
+  useEffectOnChange(JSON.stringify(interaction.result?.answers ?? null), () => {
     setDraftAnswers(
       Object.fromEntries(
         (interaction.result?.answers ?? []).map((answer) => [
@@ -1141,7 +1152,7 @@ function AskUserQuestionsCard({
           .map((answer) => [answer.questionId, true]),
       ),
     );
-  }, [interaction.result?.answers]);
+  });
 
   const questions = interaction.payload.questions;
   const requiredQuestions = questions.filter((question) => question.required);
@@ -2347,16 +2358,19 @@ function ConfirmationActionRow({
    * hierarchy instead of relying on opportunistic flex wrapping. */
   stackActionsOnMobile?: boolean;
 }) {
-  const [revising, setRevising] = useState(false);
+  // resetKey is `${interaction.id}:${interaction.status}`; a pending card keeps
+  // its revise panel and reason across remounts, keyed by that pair.
+  const draftId = resetKey.endsWith(":pending") ? resetKey.slice(0, -":pending".length) : null;
+  const [revising, setRevising] = useInteractionDraft(draftId, "reviseOpen", false);
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
-  const [reason, setReason] = useState("");
+  const [reason, setReason] = useInteractionDraft(draftId, "reviseReason", "");
   const [attempted, setAttempted] = useState(false);
 
-  useEffect(() => {
+  useEffectOnChange(resetKey, () => {
     setRevising(false);
     setReason("");
     setAttempted(false);
-  }, [resetKey]);
+  });
 
   const trimmed = reason.trim();
   const reasonMissing = rejectRequiresReason && trimmed.length === 0 && !extraReasonSatisfied;
@@ -3137,7 +3151,8 @@ function RequestCheckboxConfirmationCard({
     [interaction.payload.defaultSelectedOptionIds, validOptionIds],
   );
 
-  const [selectedOptionIds, setSelectedOptionIds] = useState<Set<string>>(() => new Set(defaultSelected));
+  const checkboxDraftId = interaction.status === "pending" ? interaction.id : null;
+  const [selectedOptionIds, setSelectedOptionIds] = useInteractionDraft<Set<string>>(checkboxDraftId, "selectedOptionIds", () => new Set(defaultSelected));
   const [working, setWorking] = useState<"accept" | "reject" | null>(null);
   const [acceptAttempted, setAcceptAttempted] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -3145,14 +3160,19 @@ function RequestCheckboxConfirmationCard({
 
   const optionSeed = useMemo(() => optionIds.join("\n"), [optionIds]);
 
-  useEffect(() => {
-    setSelectedOptionIds(new Set(defaultSelected));
-    setAcceptAttempted(false);
-    setActionError(null);
-    if (interaction.status !== "pending") {
-      setWorking(null);
-    }
-  }, [interaction.id, interaction.status, interaction.result?.reason, defaultSelected, optionSeed]);
+  // Compared by content: a background refetch hands us new arrays with the
+  // same values, and that must not reset what the user has ticked.
+  useEffectOnChange(
+    [interaction.id, interaction.status, interaction.result?.reason ?? "", [...defaultSelected].join("\n"), optionSeed].join("\u0000"),
+    () => {
+      setSelectedOptionIds(new Set(defaultSelected));
+      setAcceptAttempted(false);
+      setActionError(null);
+      if (interaction.status !== "pending") {
+        setWorking(null);
+      }
+    },
+  );
 
   const rejectRequiresReason = interaction.payload.rejectRequiresReason === true;
   const allowRevise = interaction.payload.allowDeclineReason !== false;
@@ -3491,7 +3511,11 @@ function RequestItemVerdictsCard({
     [interaction.result],
   );
 
-  const [drafts, setDrafts] = useState<Map<string, VerdictDraft>>(new Map());
+  const [drafts, setDrafts] = useInteractionDraft<Map<string, VerdictDraft>>(
+    interaction.status === "pending" ? interaction.id : null,
+    "verdicts",
+    () => new Map(),
+  );
   const [applyingItemIds, setApplyingItemIds] = useState<Set<string>>(new Set());
   const [working, setWorking] = useState(false);
   const [attempted, setAttempted] = useState(false);
@@ -3847,6 +3871,10 @@ export function IssueThreadInteractionCard({
   externalReferences,
 }: IssueThreadInteractionCardProps) {
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
+  // Answered, accepted, rejected, cancelled or expired: no draft to keep.
+  useEffect(() => {
+    if (interaction.status !== "pending") clearInteractionDrafts(interaction.id);
+  }, [interaction.id, interaction.status]);
   const compactDecision = presentationVariant === "coordinator-decision";
   // Single enforcement point (PAP-424, plan from PAP-420; extended by PAP-437):
   // a card that should never be drawn — a degenerate `ask_user_questions`

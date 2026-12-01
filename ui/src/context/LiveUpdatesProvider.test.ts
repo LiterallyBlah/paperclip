@@ -60,6 +60,33 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(client.getQueryData(taskRecordKey)).toBeUndefined();
     client.clear();
   });
+  it.each(["issue_access_grant.created", "resource_membership.starred", "resource_membership.unstarred", "company_membership.created", "membership.joined"])(
+    "keeps the Inbox on screen and refreshes it in place after %s",
+    action => {
+      const client = new QueryClient();
+      const feedKey = [...queryKeys.attention("company-1"), "coordinator", "pending"];
+      client.setQueryData(feedKey, { items: [{ id: "open-card" }] });
+      __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+        entityType: "issue", entityId: "task-1", action,
+      }, { userId: "user-1", agentId: null });
+      expect(client.getQueryData(feedKey)).toEqual({ items: [{ id: "open-card" }] });
+      expect(client.getQueryState(feedKey)?.isInvalidated).toBe(true);
+      client.clear();
+    },
+  );
+  it.each(["issue_access_grant.revoked", "resource_membership.left", "company_membership.removed", "authorization.task_privacy", "membership.role_changed"])(
+    "still drops cached decisions at once after %s",
+    action => {
+      const client = new QueryClient();
+      const feedKey = [...queryKeys.attention("company-1"), "coordinator", "pending"];
+      client.setQueryData(feedKey, { items: [{ id: "open-card" }] });
+      __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+        entityType: "issue", entityId: "task-1", action,
+      }, { userId: "user-1", agentId: null });
+      expect(client.getQueryData(feedKey)).toBeUndefined();
+      client.clear();
+    },
+  );
   it("refreshes saved project access with permission saves and live agent activity", async () => {
     const client = new QueryClient();
     const target = queryKeys.agents.projectAccess("agent-1");

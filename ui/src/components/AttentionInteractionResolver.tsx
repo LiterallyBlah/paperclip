@@ -4,6 +4,7 @@ import { Loader2 } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
+import { clearInteractionDrafts } from "../lib/interaction-drafts";
 import {
   interactionReadinessRefetchInterval,
   isIssueThreadInteraction,
@@ -63,7 +64,7 @@ export function AttentionInteractionResolver({
 }: AttentionInteractionResolverProps) {
   const queryClient = useQueryClient();
 
-  const { data: interactions, isLoading, error } = useQuery({
+  const { data: interactions, isLoading } = useQuery({
     queryKey: queryKeys.issues.interactions(issueId),
     queryFn: () => issuesApi.listInteractions(issueId),
     enabled: !!issueId,
@@ -80,6 +81,9 @@ export function AttentionInteractionResolver({
     // secretProposal.executed/failed). Put that receipt in the cache before
     // invalidating so the attention surface never flashes a generic Accepted
     // state while the refetch catches up.
+    if (resolvedInteraction && resolvedInteraction.status !== "pending") {
+      clearInteractionDrafts(resolvedInteraction.id);
+    }
     if (resolvedInteraction) {
       queryClient.setQueryData<IssueThreadInteraction[] | undefined>(
         queryKeys.issues.interactions(issueId),
@@ -145,7 +149,9 @@ export function AttentionInteractionResolver({
     );
   }
 
-  if (error || !interaction) {
+  // A failed background refresh keeps the card it already has: the open answer
+  // form must not be swapped out while someone is typing into it.
+  if (!interaction) {
     return (
       <div className="space-y-3 py-3">
         <p className="text-xs text-muted-foreground">

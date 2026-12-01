@@ -1,3 +1,10 @@
+import { afterEach } from "vitest";
+import { clearAllInteractionDrafts } from "./src/lib/interaction-drafts";
+
+// Card answer drafts live in module memory for the page's lifetime; tests that
+// reuse one fixture id must not see each other's half-typed answers.
+afterEach(() => clearAllInteractionDrafts());
+
 const storageEntries = new Map<string, string>();
 
 function installStorageMock(target: Record<string, unknown>) {
