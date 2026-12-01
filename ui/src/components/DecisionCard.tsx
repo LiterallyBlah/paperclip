@@ -1,4 +1,5 @@
-import { useId, useMemo, useState, type ReactNode } from "react";
+import { useId, useMemo, type ReactNode } from "react";
+import { decisionDraftKey, useInteractionDraft } from "../lib/interaction-drafts";
 import {
   AlertTriangle,
   ArrowRight,
@@ -241,9 +242,11 @@ export function DecisionCard({
   onDismiss,
   className,
 }: DecisionCardProps) {
-  const [inputValues, setInputValues] = useState<Record<string, string>>({});
-  const [confirmOptionId, setConfirmOptionId] = useState<string | null>(null);
-  const [confirmText, setConfirmText] = useState("");
+  // Answers outlive a remount of the card while the decision is still open.
+  const draftId = decision.status === "open" ? decisionDraftKey(decision.id) : null;
+  const [inputValues, setInputValues] = useInteractionDraft<Record<string, string>>(draftId, "inputValues", {});
+  const [confirmOptionId, setConfirmOptionId] = useInteractionDraft<string | null>(draftId, "confirmOptionId", null);
+  const [confirmText, setConfirmText] = useInteractionDraft(draftId, "confirmText", "");
   const optionDomId = useId();
 
   const open = decision.status === "open";

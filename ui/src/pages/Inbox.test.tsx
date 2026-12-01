@@ -1783,6 +1783,44 @@ describe("Inbox toolbar", () => {
     }
   });
 
+  it("updates in place through a burst of background refreshes: no skeleton, no remount, rows added and removed", async () => {
+    routerMock.location.pathname = "/inbox/mine";
+    const issueA = createIssue({ id: "issue-a", identifier: "PAP-3001", title: "Stable row A" });
+    const issueB = createIssue({ id: "issue-b", identifier: "PAP-3002", title: "Stable row B" });
+    const issueC = createIssue({ id: "issue-c", identifier: "PAP-3003", title: "Resolved row C" });
+    setIssueRows([issueA, issueB, issueC]);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 0 } } });
+    const root = createRoot(container);
+    const rowFor = (title: string) => [...container.querySelectorAll("[data-inbox-item]")].find((row) => row.textContent?.includes(title)) ?? null;
+    let skeletonSeen = false;
+    const observer = new MutationObserver(() => {
+      if (container.querySelector('[role="status"][aria-label="Loading tasks"]')) skeletonSeen = true;
+    });
+    try {
+      await act(async () => {
+        root.render(<QueryClientProvider client={queryClient}><Inbox /></QueryClientProvider>);
+      });
+      await vi.waitFor(() => expect(rowFor("Stable row B")).not.toBeNull());
+      const rowA = rowFor("Stable row A");
+      const rowB = rowFor("Stable row B");
+      observer.observe(container, { childList: true, subtree: true });
+      for (let round = 0; round < 10; round += 1) {
+        await act(async () => { await queryClient.invalidateQueries(); });
+      }
+      const issueD = createIssue({ id: "issue-d", identifier: "PAP-3004", title: "New row D" });
+      setIssueRows([issueD, issueA, issueB]);
+      await act(async () => { await queryClient.invalidateQueries(); });
+      await vi.waitFor(() => expect(rowFor("New row D")).not.toBeNull());
+      expect(rowFor("Resolved row C")).toBeNull();
+      expect(rowFor("Stable row A")).toBe(rowA);
+      expect(rowFor("Stable row B")).toBe(rowB);
+      expect(skeletonSeen).toBe(false);
+    } finally {
+      observer.disconnect();
+      act(() => { root.unmount(); });
+    }
+  });
+
   it("holds the inbox order across a reordering poll, then re-sorts at an attention boundary (PAP-16015)", async () => {
     routerMock.location.pathname = "/inbox/mine";
     const base = new Date("2026-03-11T00:00:00.000Z").getTime();

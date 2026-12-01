@@ -1493,6 +1493,18 @@ function invalidateHeartbeatProgressQueries(
   }
 }
 
+/**
+ * Audience events that can only add access (or do not change it at all).
+ * Anything else — a revoke, a leave, a removal, a privacy change, or an action
+ * we do not recognise — is treated as narrowing, so stale permission-filtered
+ * payloads are still dropped at once.
+ */
+const AUDIENCE_WIDENING_ACTION = /\.(created|granted|added|joined|accepted|invited|starred|unstarred)$/;
+function isAudienceWideningAction(action: string | null | undefined): boolean {
+  if (!action || action.includes("privacy")) return false;
+  return AUDIENCE_WIDENING_ACTION.test(action);
+}
+
 function invalidateActivityQueries(
   queryClient: ReturnType<typeof useQueryClient>,
   companyId: string,
@@ -1538,13 +1550,19 @@ function invalidateActivityQueries(
     action?.startsWith("resource_membership.") ||
     action?.startsWith("company_membership.") ||
     action?.startsWith("membership.") || action?.includes("privacy");
-  if (decisionAudienceChanged) {
+  // Only a change that can take access away needs the cached payloads dropped.
+  // Grants, joins and stars only widen (or do not touch) what someone may see,
+  // so an ordinary refetch is enough. Resetting on those wiped the whole Inbox
+  // — and every half-typed answer in it — each time an agent was given access
+  // to a task, which on a busy company is every minute or two.
+  const decisionAudienceNarrowed = decisionAudienceChanged && !isAudienceWideningAction(action);
+  if (decisionAudienceNarrowed) {
     // Drop old permission-filtered payloads immediately while the API resolves
     // the current audience. A failed refetch must not retain a revoked receipt.
     for (const queryKey of [queryKeys.attention(companyId), ["decisions", companyId, "task-record"], ["issues", "decision-receipts"], ["issues", "chat-handoffs"], ["issues", "pending-questions"]]) {
       void queryClient.resetQueries({ queryKey });
     }
-  } else if (decisionProjectionChanged) {
+  } else if (decisionProjectionChanged || decisionAudienceChanged) {
     queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
     queryClient.invalidateQueries({ queryKey: ["decisions", companyId] });
     queryClient.invalidateQueries({ queryKey: queryKeys.decisionQueues.list(companyId) });
@@ -2207,6 +2225,7 @@ export const __liveUpdatesTestUtils = {
   applyRunLiveStatusPatchToCaches,
   hydrateVisibleIssueComment,
   invalidateActivityQueries,
+  isAudienceWideningAction,
   invalidateHeartbeatQueries,
   invalidateHeartbeatProgressQueries,
   invalidateVisibleIssueRunQueries,
