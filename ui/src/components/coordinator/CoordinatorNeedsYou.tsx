@@ -47,25 +47,26 @@ function draftKeyFor(item: AttentionItem): string | null {
 /**
  * A card left the feed while it held a draft. Ask the server whether it is
  * really closed (resolved, gone, or no longer visible to us) before dropping
- * the draft; a transient failure keeps it.
+ * the draft. "unknown" means the check itself failed transiently: the draft
+ * stays and the card is checked again on the next feed refresh.
  */
-async function confirmClosed(queryClient: QueryClient, item: AttentionItem): Promise<boolean> {
+async function confirmClosed(queryClient: QueryClient, item: AttentionItem): Promise<"closed" | "open" | "unknown"> {
   try {
     if (item.sourceKind === "decision") {
       const decision = await queryClient.fetchQuery({
         queryKey: queryKeys.decisions.detail(item.subject.id), queryFn: () => decisionsApi.get(item.subject.id), staleTime: 0,
       });
-      return decision.status !== "open";
+      return decision.status !== "open" ? "closed" : "open";
     }
     const issueId = item.relatedIssue?.id ?? String(item.subject.metadata?.issueId ?? "");
-    if (!issueId) return false;
+    if (!issueId) return "open";
     const interactions = await queryClient.fetchQuery({
       queryKey: queryKeys.issues.interactions(issueId), queryFn: () => issuesApi.listInteractions(issueId), staleTime: 0,
     });
     const match = interactions.find((entry) => entry.id === item.subject.id);
-    return !match || match.status !== "pending";
+    return !match || match.status !== "pending" ? "closed" : "open";
   } catch (error) {
-    return isAccessUnavailableError(error);
+    return isAccessUnavailableError(error) ? "closed" : "unknown";
   }
 }
 
@@ -192,17 +193,30 @@ export function CoordinatorNeedsYou() {
   // another session can leave the feed before it ever renders as closed, so
   // confirm each drafted card that disappears and drop its draft if closed.
   const previousPending = useRef(new Map<string, AttentionItem>());
+  // Drafted cards whose closure check failed (or is running): checked again
+  // on every feed refresh until it resolves or the card is back in the feed.
+  const unresolvedClosures = useRef(new Map<string, AttentionItem>());
+  const closureChecks = useRef(new Set<string>());
   useEffect(() => {
     if (!feed.data) return; // a reset with no data yet proves nothing
     const current = new Map<string, AttentionItem>();
     for (const item of pendingItems) { const key = draftKeyFor(item); if (key) current.set(key, item); }
     const drafted = new Set(interactionDraftIds());
-    for (const [key, item] of previousPending.current) {
-      if (current.has(key) || !drafted.has(key)) continue;
-      void confirmClosed(queryClient, item).then((closed) => { if (closed) clearInteractionDrafts(key); });
+    const candidates = new Map([...unresolvedClosures.current, ...previousPending.current]);
+    for (const [key, item] of candidates) {
+      if (current.has(key) || !drafted.has(key)) { unresolvedClosures.current.delete(key); continue; }
+      if (closureChecks.current.has(key)) continue;
+      closureChecks.current.add(key);
+      unresolvedClosures.current.set(key, item);
+      void confirmClosed(queryClient, item).then((state) => {
+        closureChecks.current.delete(key);
+        if (state === "unknown") return; // stays unresolved for the next refresh
+        unresolvedClosures.current.delete(key);
+        if (state === "closed") clearInteractionDrafts(key);
+      });
     }
     previousPending.current = current;
-  }, [feed.data, pendingItems, queryClient]);
+  }, [feed.data, feed.dataUpdatedAt, pendingItems, queryClient]);
   const groups = useMemo(() => {
     const result = new Map<string, AttentionItem[]>();
     for (const item of visible) {

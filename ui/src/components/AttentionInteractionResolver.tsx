@@ -5,7 +5,7 @@ import type { Agent } from "@paperclipai/shared";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
 import { clearInteractionDrafts } from "../lib/interaction-drafts";
-import { isAccessUnavailableError } from "../lib/access-unavailable";
+import { isCachedCopyDenied } from "../lib/access-unavailable";
 import {
   interactionReadinessRefetchInterval,
   isIssueThreadInteraction,
@@ -65,7 +65,7 @@ export function AttentionInteractionResolver({
 }: AttentionInteractionResolverProps) {
   const queryClient = useQueryClient();
 
-  const { data: interactions, isLoading, error } = useQuery({
+  const { data: interactions, isLoading, error, dataUpdatedAt } = useQuery({
     queryKey: queryKeys.issues.interactions(issueId),
     queryFn: () => issuesApi.listInteractions(issueId),
     enabled: !!issueId,
@@ -73,8 +73,9 @@ export function AttentionInteractionResolver({
   });
 
   // 401/403/404 means access was taken away: the cached copy (its private
-  // content and controls) must go. Any other failed refresh keeps the card.
-  const accessUnavailable = isAccessUnavailableError(error);
+  // content and controls) must go, and stay gone through any later failure
+  // until an authorised read succeeds. A transient failure alone keeps it.
+  const accessUnavailable = isCachedCopyDenied(queryKeys.issues.interactions(issueId), { error, dataUpdatedAt });
   const interaction = useMemo<IssueThreadInteraction | null>(() => {
     if (accessUnavailable) return null;
     const match = (interactions ?? []).find((entry) => entry.id === interactionId);

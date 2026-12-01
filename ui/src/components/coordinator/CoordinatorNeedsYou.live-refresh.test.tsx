@@ -216,6 +216,28 @@ describe("Inbox live refresh keeps cards in place", () => {
     expect(hasInteractionDraft("a")).toBe(false);
   });
 
+  it("keeps a denied card hidden when a later refresh fails transiently", async () => {
+    await renderInbox();
+    await startTyping("a", "Private answer");
+    fixture.interactionsStatus = 404;
+    await act(async () => { await client.invalidateQueries({ queryKey: ["issues"] }); });
+    await settle();
+    expect(cardFor("a")?.textContent).toContain("no longer available");
+    // A later failure replaces the 404 as the latest error; the denied copy must stay hidden.
+    fixture.interactionsStatus = null;
+    fixture.interactionsFail = true;
+    await act(async () => { await client.invalidateQueries({ queryKey: ["issues"] }); });
+    await settle();
+    expect(cardFor("a")?.textContent).toContain("no longer available");
+    expect(cardFor("a")?.textContent).not.toContain("What should we call the new surface?");
+    expect(cardFor("a")?.querySelector("textarea")).toBeNull();
+    // An authorised read brings it back.
+    fixture.interactionsFail = false;
+    await act(async () => { await client.invalidateQueries({ queryKey: ["issues"] }); });
+    await settle();
+    expect(cardFor("a")?.textContent).toContain("What should we call the new surface?");
+  });
+
   it("keeps the focused card rendered when a new arrival pushes it past the display limit", async () => {
     const ids = Array.from({ length: 40 }, (_, index) => `n${index}`);
     seed(ids);
@@ -250,6 +272,24 @@ describe("Inbox live refresh keeps cards in place", () => {
     expect(hasInteractionDraft("b")).toBe(true);
     expect(document.activeElement).toBe(textarea);
     expect(textarea.value).toBe("My other answer");
+  });
+
+  it("checks a remotely closed card again when its first closure check fails", async () => {
+    await renderInbox();
+    await startTyping("c", "Answer someone else beat me to");
+    fixture.pending = fixture.pending.filter((item) => item.subject.id !== "c");
+    fixture.interactions.set("task-c", [{ ...questionFor("c"), status: "answered" } as IssueThreadInteraction]);
+    fixture.interactionsFail = true;
+    await fireLiveEvents([{ action: "issue.thread_interaction_resolved", entityType: "issue", entityId: "task-c", actorType: "user", actorId: "other" }]);
+    await settle();
+    expect(cardFor("c")).toBeNull();
+    expect(hasInteractionDraft("c")).toBe(true); // the check failed: nothing proven yet
+    fixture.interactionsFail = false;
+    // A later feed refresh with the card still absent from the feed.
+    await fireLiveEvents([{ action: "issue.updated", entityType: "issue", entityId: "task-other", actorType: "agent", actorId: "agent-1" }]);
+    await settle();
+    expect(cardFor("c")).toBeNull();
+    expect(hasInteractionDraft("c")).toBe(false);
   });
 
   it("keeps the draft of a card that left the feed but is still pending", async () => {

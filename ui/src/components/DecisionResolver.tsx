@@ -5,7 +5,7 @@ import { decisionEffectTargetIssueIds, type Agent, type AttentionSubject } from 
 import { decisionsApi, type DecisionOutcome } from "../api/decisions";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
-import { isAccessUnavailableError } from "../lib/access-unavailable";
+import { isCachedCopyDenied } from "../lib/access-unavailable";
 import { clearInteractionDrafts, decisionDraftKey } from "../lib/interaction-drafts";
 import { useCompany } from "../context/CompanyContext";
 import { DecisionCard, type DecisionIssueRef } from "./DecisionCard";
@@ -60,9 +60,10 @@ export function DecisionResolver({ companyId, decisionId, originIssue, agentMap,
     initialData: initialDecision,
     staleTime: 30_000,
   });
-  // 401/403/404 hides the cached decision; any other failed background
-  // refresh keeps the mounted card (and the answer being typed into it).
-  const accessUnavailable = !recordedDecision && isAccessUnavailableError(detail.error);
+  // 401/403/404 hides the cached decision until an authorised read succeeds,
+  // even if a later transient failure replaces that error. A transient
+  // failure alone keeps the mounted card (and the answer typed into it).
+  const accessUnavailable = !recordedDecision && isCachedCopyDenied(queryKeys.decisions.detail(decisionId), detail);
   const decision = accessUnavailable ? undefined : recordedDecision ?? detail.data;
   const closed = accessUnavailable || (!!decision && decision.status !== "open");
   useEffect(() => {
