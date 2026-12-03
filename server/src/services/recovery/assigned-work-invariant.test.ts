@@ -281,6 +281,43 @@ describe("assigned-work invariant", () => {
   });
 });
 
+describe("standing event inbox (BLA-7912)", () => {
+  const quiet = { id: "r", status: "succeeded", errorCode: null, finishedAt: ago(3 * HOUR), settlingUntil: null, operatorStopped: false };
+  const marked = { executionPolicy: { standingEventInbox: true } };
+
+  it("a marked todo or in_progress inbox after a quiet run is waiting, not stranded", () => {
+    for (const status of ["todo", "in_progress"]) {
+      expect(evaluateAssignedWork(facts({ issue: { ...marked, status }, latestRun: quiet }), now))
+        .toEqual({ kind: "ok", clause: "waiting", reason: "standing_event_inbox" });
+    }
+    // A system cancellation that is not a work failure is quiet too.
+    expect(evaluateAssignedWork(facts({ issue: marked, latestRun: { ...quiet, status: "cancelled",
+      errorCode: "legacy_disposition_repair_suppressed" } }), now)).toMatchObject({ clause: "waiting", reason: "standing_event_inbox" });
+  });
+
+  it("an unmarked issue, or a marker that is not exactly true, keeps no_pending_path", () => {
+    for (const issue of [{}, { executionPolicy: { standingEventInbox: "true" } }, { executionPolicy: null }]) {
+      expect(evaluateAssignedWork(facts({ issue, latestRun: quiet }), now))
+        .toEqual({ kind: "violation", reason: "no_pending_path", stale: false });
+    }
+  });
+
+  it("a failed, timed-out, errored or otherwise cancelled latest run keeps ordinary recovery", () => {
+    for (const run of [{ status: "failed", errorCode: "adapter_failed" }, { status: "timed_out", errorCode: null },
+      { status: "error", errorCode: null }, { status: "cancelled", errorCode: "issue_assignee_changed" },
+      { status: "interrupted", errorCode: "server_shutdown_interrupted" }]) {
+      expect(evaluateAssignedWork(facts({ issue: marked, latestRun: { ...quiet, ...run } }), now)).toMatchObject({ kind: "violation" });
+    }
+  });
+
+  it("a marked blocked inbox, or one that never ran, is not exempted", () => {
+    expect(evaluateAssignedWork(facts({ issue: { ...marked, status: "blocked", blockedTransitionAt: ago(HOUR) }, latestRun: quiet }), now))
+      .toMatchObject({ kind: "violation" });
+    expect(evaluateAssignedWork(facts({ issue: { ...marked, createdAt: ago(3 * HOUR) }, latestRun: null }), now))
+      .toMatchObject({ kind: "violation", reason: "no_pending_path" });
+  });
+});
+
 describe("continuation allowance", () => {
   it("allows the first continuation and spaces later ones with doubling backoff", () => {
     expect(continuationAllowance([], now)).toEqual({ allowed: true });
