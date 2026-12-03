@@ -250,7 +250,9 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       payload: { version: 1, prompt: "Allow the tool?", toolAction: TOOL_ACTION },
       dismissedAt: new Date(),
     });
-    // An ordinary question answered by a later human comment is historical.
+    // An ordinary question with a later human comment is historical for agent
+    // wake and the task Mine list, but (fork, BLA-7926) it stays in the inbox:
+    // a comment is not an answer.
     const historical = await insertInteraction({
       companyId, issueId: task, workerId, addresseeUserId: SCOTT, kind: "ask_user_questions", ageDays: 1,
       payload: { version: 1, questions: [{ id: "q", prompt: "Which one?", selectionMode: "single", options: [{ id: "a", label: "A" }] }] },
@@ -261,17 +263,59 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       .filter((item) => item.sourceKind === "issue_thread_interaction")
       .map((item) => item.subject.id)
       .sort();
-    expect(listed).toEqual([current, governed].sort());
+    expect(listed).toEqual([current, governed, historical].sort());
     expect(listed).not.toContain(deferred);
-    expect(listed).not.toContain(historical);
 
-    // Mine (`pendingUserRequestRowCondition`) selects exactly the same cards.
+    // Mine (`pendingUserRequestRowCondition`) selects the same cards except the
+    // historical question, which it still treats as answered (unchanged upstream rule).
     const mine = await db
       .select({ id: issueThreadInteractions.id })
       .from(issueThreadInteractions)
       .innerJoin(issues, eq(issues.id, issueThreadInteractions.issueId))
       .where(pendingUserRequestRowCondition(companyId, SCOTT));
-    expect(mine.map((row) => row.id).sort()).toEqual(listed);
+    expect(mine.map((row) => row.id).sort()).toEqual(listed.filter((id) => id !== historical));
+  });
+
+  // Fork regression (BLA-7926): in v2026.1202.0 a pending question left every
+  // inbox view, and the counts, once any board-user comment landed on its task.
+  it("keeps a pending question in the inbox after a later board-user comment, and drops a deferred one", async () => {
+    const { companyId, workerId } = await seedCompany("HIS");
+    const task = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const questions: typeof issueThreadInteractions.$inferInsert.payload = { version: 1, questions: [{ id: "q", prompt: "Post it?", selectionMode: "single", options: [{ id: "a", label: "Yes" }] }] };
+    // Ownerless, as agents raise them: audience comes from the human task creator.
+    const ownerless = await insertInteraction({
+      companyId, issueId: task, workerId, kind: "ask_user_questions", ageDays: 1, payload: questions,
+    });
+    const addressed = await insertInteraction({
+      companyId, issueId: task, workerId, kind: "ask_user_questions", ageDays: 1, payload: questions, addresseeUserId: SCOTT,
+    });
+    const deferred = await insertInteraction({
+      companyId, issueId: task, workerId, kind: "ask_user_questions", ageDays: 1, payload: questions,
+      addresseeUserId: SCOTT, dismissedAt: new Date(),
+    });
+    // A relayed board-user comment that does not answer either card.
+    await db.insert(issueComments).values({ companyId, issueId: task, authorUserId: SCOTT, body: "From FirstMate: status update." });
+
+    const ids = (items: AttentionItem[]) => items
+      .filter((item) => item.sourceKind === "issue_thread_interaction")
+      .map((item) => item.subject.id)
+      .sort();
+    for (const view of ["all", "mine"] as const) {
+      const listed = ids(await list(companyId, SCOTT, view));
+      expect(listed, view).toEqual([ownerless, addressed].sort());
+      expect(listed, view).not.toContain(deferred);
+    }
+
+    // The badge and view counts agree with the list.
+    const summary = await attentionService(db).summary(companyId, { userId: SCOTT });
+    expect(summary.viewCounts.mine).toBe(2);
+    expect(summary.deskBadgeCount).toBe(2);
+    expect(summary.viewCounts.all).toBe(2);
+    // So does the task-question path (questionIssueIds).
+    const taskQuestions = await attentionService(db).taskQuestions(companyId, [task], {
+      userId: SCOTT, actor: { type: "board", source: "session", userId: SCOTT, companyIds: [companyId], isInstanceAdmin: false },
+    });
+    expect(ids(taskQuestions)).toEqual([ownerless, addressed].sort());
   });
 
   it("labels 30-day-old cards stale and escalates a stale approval without withdrawing it", async () => {
