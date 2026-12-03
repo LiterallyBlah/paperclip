@@ -7862,8 +7862,9 @@ registry.registerPath({
   method: "get",
   path: "/api/instance/maintenance-redispatch",
   tags: ["instance"],
-  summary:
-    "Read-only affected-run manifest for one task drain (default: the latest): each run or stage wake the window ended, the re-dispatch decision and any dispatched wake",
+  summary: "Read the maintenance re-dispatch manifest",
+  description:
+    "Read-only affected-run manifest for one task drain (default: the latest): each run or stage wake the window ended, the re-dispatch decision and any dispatched wake.",
   request: { query: z.object({ operationId: z.string().uuid().optional() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
