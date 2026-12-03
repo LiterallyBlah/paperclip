@@ -3,6 +3,12 @@ import { runAdapterExecutionTargetProcess } from "@paperclipai/adapter-utils/exe
 import path from "node:path";
 
 const effortFlagSupportCache = new Map<string, Promise<boolean | null>>();
+// Last version each command/target reported successfully. Used only when a later
+// probe times out or fails, so a transient `claude --version` failure on a busy
+// host does not fail the run as version-incompatible. A probe that succeeds is
+// always authoritative, so upgrades and downgrades are still detected.
+const lastKnownVersionCache = new Map<string, string>();
+const VERSION_PROBE_RETRY_DELAY_MS = 2_000;
 
 export const CLAUDE_FABLE_5_1_MIN_CLI_VERSION = "2.1.251";
 export const CLAUDE_FABLE_5_2_MIN_CLI_VERSION = "2.1.321";
@@ -105,11 +111,28 @@ export async function readClaudeCommandVersion(input: {
   env: Record<string, string>;
   timeoutSec: number;
   graceSec: number;
+  retryDelayMs?: number;
 }): Promise<string | null> {
-  // Do not cache this probe: an operator may upgrade Claude Code while the
-  // Paperclip server is running, and the next Test/run should recover without
-  // requiring a server restart.
-  return probeClaudeCommandVersion(input).catch(() => null);
+  // Always probe: an operator may upgrade Claude Code while the Paperclip
+  // server is running, and the next Test/run should see the new version without
+  // a server restart. A failed probe is retried once; if it still fails on a
+  // local target, fall back to the last version that command reported. Remote
+  // targets get no fallback: a fresh sandbox lease may genuinely lack the CLI
+  // and must still reach the install path.
+  const key = !input.target || input.target.kind === "local"
+    ? cacheKeyForTarget(input.command, input.target)
+    : null;
+  let version = await probeClaudeCommandVersion(input).catch(() => null);
+  if (!version) {
+    const delayMs = input.retryDelayMs ?? VERSION_PROBE_RETRY_DELAY_MS;
+    if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    version = await probeClaudeCommandVersion(input).catch(() => null);
+  }
+  if (version) {
+    if (key) lastKnownVersionCache.set(key, version);
+    return version;
+  }
+  return key ? lastKnownVersionCache.get(key) ?? null : null;
 }
 
 async function probeClaudeCommandSupportsEffortFlag(input: {
@@ -170,4 +193,5 @@ export async function claudeCommandSupportsEffortFlag(input: {
 
 export function resetClaudeCliCapabilitiesCacheForTests() {
   effortFlagSupportCache.clear();
+  lastKnownVersionCache.clear();
 }

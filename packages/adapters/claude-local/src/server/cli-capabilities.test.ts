@@ -40,3 +40,45 @@ describe.skipIf(process.platform === "win32")("Claude CLI capability probe budge
     await expect(claudeCommandSupportsEffortFlag(input)).resolves.toBeNull();
   }, 30_000);
 });
+
+function scriptedClaude(versions: string[]) {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), "paperclip-scripted-claude-"));
+  directories.push(cwd);
+  const command = path.join(cwd, "claude");
+  const queue = path.join(cwd, "versions.json");
+  writeFileSync(queue, JSON.stringify(versions));
+  writeFileSync(command, `#!${process.execPath}
+const fs = require("node:fs");
+const queue = ${JSON.stringify(queue)};
+const versions = JSON.parse(fs.readFileSync(queue, "utf8"));
+const next = versions.length > 1 ? versions.shift() : versions[0];
+fs.writeFileSync(queue, JSON.stringify(versions));
+if (next === "fail") process.exit(1);
+console.log(next + " (test CLI)");\n`);
+  chmodSync(command, 0o755);
+  return { runId: "version-probe", command, target: null, cwd, env: {}, timeoutSec: 10, graceSec: 1, retryDelayMs: 0 };
+}
+
+describe.skipIf(process.platform === "win32")("Claude CLI version probe resilience (BLA-7731)", () => {
+  it("retries a failed probe once", async () => {
+    const input = scriptedClaude(["fail", "2.1.332"]);
+    await expect(readClaudeCommandVersion(input)).resolves.toBe("2.1.332");
+  });
+
+  it("returns null when the probe keeps failing and no version was ever read", async () => {
+    const input = scriptedClaude(["fail"]);
+    await expect(readClaudeCommandVersion(input)).resolves.toBeNull();
+  });
+
+  it("falls back to the last successful version when a later probe fails", async () => {
+    const input = scriptedClaude(["2.1.332", "fail"]);
+    await expect(readClaudeCommandVersion(input)).resolves.toBe("2.1.332");
+    await expect(readClaudeCommandVersion(input)).resolves.toBe("2.1.332");
+  });
+
+  it("reports a successfully read lower version instead of the remembered one", async () => {
+    const input = scriptedClaude(["2.1.332", "2.1.200"]);
+    await expect(readClaudeCommandVersion(input)).resolves.toBe("2.1.332");
+    await expect(readClaudeCommandVersion(input)).resolves.toBe("2.1.200");
+  });
+});
