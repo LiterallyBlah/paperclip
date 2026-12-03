@@ -281,7 +281,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
   it("keeps a pending question in the inbox after a later board-user comment, and drops a deferred one", async () => {
     const { companyId, workerId } = await seedCompany("HIS");
     const task = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
-    const questions = { version: 1, questions: [{ id: "q", prompt: "Post it?", selectionMode: "single", options: [{ id: "a", label: "Yes" }] }] };
+    const questions: typeof issueThreadInteractions.$inferInsert.payload = { version: 1, questions: [{ id: "q", prompt: "Post it?", selectionMode: "single", options: [{ id: "a", label: "Yes" }] }] };
     // Ownerless, as agents raise them: audience comes from the human task creator.
     const ownerless = await insertInteraction({
       companyId, issueId: task, workerId, kind: "ask_user_questions", ageDays: 1, payload: questions,
