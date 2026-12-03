@@ -1889,7 +1889,10 @@ export function routineService(
       await assertAgentInteraction(tx, { companyId: input.routine.companyId, actorAgentId: interactionActorAgentId,
         actorCompanyId: interactionActorCompanyId,
         operation: "assign", targetAgentId: assigneeAgentId, parentIssueId: input.routine.parentIssueId,
-        texts: [title, description ?? ""], lock: true });
+        // A manual agent run creates its issue as that agent, and issueService.create re-checks
+        // assign + parent under its own row locks on another connection. Locking the parent
+        // here too would make that check wait on this transaction forever (BLA-7676).
+        texts: [title, description ?? ""], lock: !(input.source === "manual" && input.actor?.agentId) });
 
       if (input.trigger && (input.source === "webhook" || input.source === "schedule")) {
         const currentTrigger = await txDb.select().from(routineTriggers).where(eq(routineTriggers.id, input.trigger.id)).then((rows) => rows[0]);
