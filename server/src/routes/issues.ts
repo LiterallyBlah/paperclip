@@ -11051,9 +11051,14 @@ export function issueRoutes(
         )).limit(1).for("update");
         // BLA-4186: `restored` at an unchanged `blocked` status, without
         // workspace repair evidence, is admitted only by the settled
-        // stopped-pending-stage recovery below.
+        // stopped-pending-stage recovery below. Upstream's controller
+        // containment (controllerStopped / controllerAuthorityDigest) records
+        // the original execution at an unchanged status and carries its own
+        // board + runtime:confirm_owner_stop checks, so it is not refused here.
+        const requestsControllerContainment = executionReconciliation?.controllerStopped === true
+          || executionReconciliation?.controllerAuthorityDigest !== undefined;
         const blockedStageRecoveryOnly = outcome === "restored" && sourceIssueStatus === "blocked" &&
-          !executionReconciliation?.workspaceRepairEvidence;
+          !executionReconciliation?.workspaceRepairEvidence && !requestsControllerContainment;
         const refuseBlockedRestore = () => unprocessable(
           "Restored recovery actions must move the source issue to todo, done, or in_review",
           { code: "recovery_restore_status_invalid" },
