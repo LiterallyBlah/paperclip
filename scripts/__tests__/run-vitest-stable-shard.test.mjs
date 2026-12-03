@@ -449,9 +449,16 @@ test("the native-runner lane runs exactly the cargo-dependent suites", () => {
   ]);
 });
 
-test("shard flags are rejected for the native-runner group", () => {
-  const result = dryRun(["--mode", "general", "--group", "general-server-native-runner", "--shard-index", "0", "--shard-count", "2"]);
-  assert.notEqual(result.status, 0, "the native-runner lane is a single suite and must not accept shard flags");
+// Upstream v2026.1202.0 shards this group in master Release verification, so
+// valid shard flags are accepted; malformed ones are still rejected.
+test("shard flags are validated for the native-runner group", () => {
+  const group = ["--mode", "general", "--group", "general-server-native-runner"];
+  for (const index of ["0", "1"]) {
+    const result = dryRun([...group, "--shard-index", index, "--shard-count", "2"]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  }
+  assert.notEqual(dryRun([...group, "--shard-index", "2", "--shard-count", "2"]).status, 0);
+  assert.notEqual(dryRun([...group, "--shard-index", "0"]).status, 0);
 });
 
 // The PR-side exclusion above is safe only while the wiring it assumes holds:
