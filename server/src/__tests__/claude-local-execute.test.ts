@@ -446,6 +446,84 @@ describe("claude execute", () => {
     }
   });
 
+  describe("CLI version probe (BLA-7731)", () => {
+    async function writeVersionControlledClaude(commandPath: string): Promise<void> {
+      await writeFakeClaudeCommand(commandPath);
+      const script = await fs.readFile(commandPath, "utf8");
+      await fs.writeFile(commandPath, script.replace(
+        'if (process.argv.includes("--version")) { console.log("2.1.286 (Claude Code)"); process.exit(0); }',
+        'if (process.argv.includes("--version")) { const v = require("node:fs").readFileSync(__filename + ".version", "utf8").trim(); if (v === "fail") { process.stderr.write("fixture diagnostic EAGAIN"); process.exit(37); } console.log(v + " (Claude Code)"); process.exit(0); }',
+      ), "utf8");
+    }
+
+    async function runSonnet(commandPath: string, workspace: string, capturePath: string, runId: string, logs: string[] = []) {
+      return execute({
+        runId,
+        agent: { id: "agent-1", companyId: "co-1", name: "Test", adapterType: "claude_local", adapterConfig: { engine: "cli" } },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: { engine: "cli", model: "claude-sonnet-5-5", command: commandPath, cwd: workspace,
+          env: { PAPERCLIP_TEST_CAPTURE_PATH: capturePath } },
+        context: {}, onLog: async (_stream, chunk) => { logs.push(chunk); },
+      });
+    }
+
+    it("launches the CLI once when the version stays unknown and there is no earlier read", async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-claude-version-cold-"));
+      const { workspace, commandPath, capturePath, restore } = await setupExecuteEnv(root, { commandWriter: writeVersionControlledClaude });
+      try {
+        await fs.writeFile(`${commandPath}.version`, "fail");
+        const logs: string[] = [];
+        const result = await runSonnet(commandPath, workspace, capturePath, "run-version-cold", logs);
+        expect(result.errorCode).not.toBe("claude_cli_version_incompatible");
+        expect(result.exitCode).toBe(0);
+        await expect(fs.readFile(capturePath, "utf8")).resolves.toContain("claude-sonnet-5-5");
+        const text = logs.join("");
+        expect(text).toContain("exitCode=37 signal=null timedOut=false stderr=\"fixture diagnostic EAGAIN\"");
+        expect(text).toContain("version unknown");
+        expect(text).toContain("continuing with the installed CLI");
+      } finally {
+        restore();
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    }, 20_000);
+
+    it("proceeds when the version probe fails after an earlier successful read", async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-claude-version-transient-"));
+      const { workspace, commandPath, capturePath, restore } = await setupExecuteEnv(root, { commandWriter: writeVersionControlledClaude });
+      try {
+        await fs.writeFile(`${commandPath}.version`, "2.1.332");
+        expect((await runSonnet(commandPath, workspace, capturePath, "run-version-ok")).exitCode).toBe(0);
+        await fs.rm(capturePath, { force: true });
+        await fs.writeFile(`${commandPath}.version`, "fail");
+        const result = await runSonnet(commandPath, workspace, capturePath, "run-version-transient");
+        expect(result.errorCode).not.toBe("claude_cli_version_incompatible");
+        expect(result.exitCode).toBe(0);
+        await expect(fs.readFile(capturePath, "utf8")).resolves.toContain("claude-sonnet-5-5");
+      } finally {
+        restore();
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    }, 20_000);
+
+    it("still fails when the probe succeeds with a version below the minimum, even after an earlier compatible read", async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-claude-version-low-"));
+      const { workspace, commandPath, capturePath, restore } = await setupExecuteEnv(root, { commandWriter: writeVersionControlledClaude });
+      try {
+        await fs.writeFile(`${commandPath}.version`, "2.1.332");
+        expect((await runSonnet(commandPath, workspace, capturePath, "run-version-ok")).exitCode).toBe(0);
+        await fs.rm(capturePath, { force: true });
+        await fs.writeFile(`${commandPath}.version`, "2.1.200");
+        const result = await runSonnet(commandPath, workspace, capturePath, "run-version-low");
+        expect(result.errorCode).toBe("claude_cli_version_incompatible");
+        expect(result.resultJson).toMatchObject({ detectedClaudeCodeVersion: "2.1.200", requiredClaudeCodeVersion: "2.1.284" });
+        await expect(fs.readFile(capturePath)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        restore();
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    }, 20_000);
+  });
+
   it("uses a strict per-agent MCP config only when managed servers are present", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-claude-mcp-config-"));
     const { workspace, commandPath, capturePath, restore } = await setupExecuteEnv(root);

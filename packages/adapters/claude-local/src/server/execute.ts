@@ -1379,6 +1379,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         timeoutSec,
         graceSec,
         minimumVersion: minimumCliVersion,
+        onDiagnostic: (message) => onLog("stderr", `${message}\n`),
       });
       if (prepared.check) {
         await onLog("stderr", `[paperclip] ${prepared.check.message} ${prepared.check.detail ?? ""}\n`);
@@ -1391,15 +1392,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         resolvedCommand,
       });
       const detectedCliVersion = prepared.version;
-      if (
-        !detectedCliVersion ||
-        !claudeCliVersionAtLeast(detectedCliVersion, minimumCliVersion)
-      ) {
-        const detected = detectedCliVersion
-          ? `detected ${detectedCliVersion}`
-          : "could not determine the installed version";
+      if (!detectedCliVersion) {
+        // An unreadable version is not evidence of an old CLI: the probe can
+        // fail transiently on a loaded host. Launch and let the CLI report its
+        // own result; only a measured version below the minimum blocks the run.
+        await onLog(
+          "stderr",
+          `[paperclip] Could not determine the Claude Code version (${model} needs ${minimumCliVersion} or newer); continuing with the installed CLI.\n`,
+        );
+      } else if (!claudeCliVersionAtLeast(detectedCliVersion, minimumCliVersion)) {
         const errorMessage =
-          `${model} requires Claude Code ${minimumCliVersion} or newer on the CLI lane; ${detected}. ` +
+          `${model} requires Claude Code ${minimumCliVersion} or newer on the CLI lane; detected ${detectedCliVersion}. ` +
           "Upgrade Claude Code or restore the default ACP lane before retrying.";
         await onLog("stderr", `[paperclip] ${errorMessage}\n`);
         return {
