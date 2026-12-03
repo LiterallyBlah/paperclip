@@ -11,7 +11,6 @@ import {
   OnboardingCardField,
   OnboardingLoginCodeRow,
   onboardingCardInputClass,
-  LocalProviderLoginInstructions,
 } from "./AdapterLoginChrome";
 import { isBlockedFromReplay, replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
 

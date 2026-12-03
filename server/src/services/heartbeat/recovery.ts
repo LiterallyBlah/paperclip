@@ -1238,6 +1238,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         eq(heartbeatRuns.status, "interrupted"),
         eq(heartbeatRuns.errorCode, "server_shutdown_interrupted"),
       ));
+  }
+
   const nativeRunsHandedOffEarly = new Map<string, Promise<boolean>>();
 
   async function settleEarlyNativeHandOff(runId: string, handOff: Promise<boolean>) {
@@ -3083,8 +3085,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           : undefined;
       if (plannedShutdown) {
         const finalized = await finalizePlannedShutdownLeftover({
-          run,
-          agent: { adapterType, adapterConfig },
+          run: settledRun,
+          agent: { adapterType, adapterConfig: settlement.adapterConfig },
           signal: plannedShutdown.signal,
           interruptedBeforeDispatch: restartInterruptedBeforeDispatch,
           now,

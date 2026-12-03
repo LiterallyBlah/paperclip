@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { createAcpRuntime, createAgentRegistry, createRuntimeStore } from "acpx/runtime";
 import { evictStaleSessionRecord } from "./execute.js";
+import { stockAcpRuntimeOptions } from "./stock-runtime-options.js";
 
 const fixture = fileURLToPath(new URL("../../../../scripts/mcp-fixtures/servers/acp-echo-agent.mjs", import.meta.url));
 const roots: string[] = [];
@@ -24,14 +25,16 @@ const sessionKey = "stale-record";
 
 function runner(store: ReturnType<typeof createRuntimeStore>, cwd: string) {
   return async (resumeSessionId?: string): Promise<string> => {
-    const runtime = createAcpRuntime({
+    // ACPX 0.22 (upstream #20770) dropped inheritProcessEnv; an empty
+    // agentEnvironment keeps the agent from inheriting host variables.
+    const runtime = createAcpRuntime(stockAcpRuntimeOptions({
       cwd,
       sessionStore: store,
       agentRegistry: createAgentRegistry({ overrides: { custom: `${JSON.stringify(process.execPath.replaceAll("\\", "/"))} ${JSON.stringify(fixture.replaceAll("\\", "/"))}` } }),
       permissionMode: "approve-all",
       nonInteractivePermissions: "deny",
-      inheritProcessEnv: false,
-    });
+      agentEnvironment: () => ({}),
+    }));
     const handle = await runtime.ensureSession({
       sessionKey, agent: "custom", mode: "persistent", cwd, resumeSessionId, sessionOptions: { env: {} },
     });
