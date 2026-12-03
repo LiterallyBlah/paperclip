@@ -30,6 +30,7 @@ import {
 } from "@tanstack/react-query";
 import { classifyError, describeError, errorRetryAfterMs, isTransientError } from "@/api/errors";
 import { MAX_PROBE_DELAY_MS, PROBE_BACKOFF_MS, type ConnectivityStore } from "./connectivity";
+import { trackAccessDenials } from "./access-unavailable";
 
 export interface AppMutationMeta extends Record<string, unknown> {
   /**
@@ -203,7 +204,7 @@ export function createAppQueryClient(deps: AppQueryClientDeps, config: QueryClie
     if (event.action.type === "failed" || event.action.type === "error") deps.connectivity.reportError(event.action.error);
   });
 
-  return new AppQueryClient({
+  const client = new AppQueryClient({
     ...config,
     queryCache,
     mutationCache,
@@ -222,6 +223,9 @@ export function createAppQueryClient(deps: AppQueryClientDeps, config: QueryClie
       },
     },
   });
+  // Record 401/403/404 denials from the first query on, wherever they happen.
+  trackAccessDenials(client);
+  return client;
 }
 
 /** `setPendingWrites` source for replayable mutations paused by an outage. */

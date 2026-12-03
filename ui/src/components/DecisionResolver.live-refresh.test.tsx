@@ -113,4 +113,20 @@ describe("DecisionResolver background refreshes", () => {
     expect(container.querySelector("textarea")).toBeNull();
     expect(hasInteractionDraft(decisionDraftKey("decision-1"))).toBe(false);
   });
+
+  it("keeps a denied decision hidden when a later refetch fails transiently", async () => {
+    await render();
+    await type("Private note");
+    fixture.failure = 403;
+    await refetch();
+    expect(container.textContent).toContain("no longer available");
+    fixture.failure = "transient";
+    await refetch();
+    expect(container.textContent).toContain("no longer available");
+    expect(container.textContent).not.toContain("Pick a follow-up");
+    expect(container.querySelector("textarea")).toBeNull();
+    fixture.failure = null;
+    await refetch();
+    expect(container.textContent).toContain("Pick a follow-up");
+  });
 });

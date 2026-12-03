@@ -30,7 +30,7 @@ import { NativeSelect } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
 import { readIssueReviewPolicyMetadata } from "@/lib/review-policy";
-import { isAccessUnavailableError } from "@/lib/access-unavailable";
+import { isAccessUnavailableError, trackAccessDenials } from "@/lib/access-unavailable";
 import { clearInteractionDrafts, decisionDraftKey, interactionDraftIds } from "@/lib/interaction-drafts";
 import { CoordinatorDecisionReceipt as Receipt } from "./CoordinatorDecisionReceipt";
 import { CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
@@ -45,27 +45,37 @@ function draftKeyFor(item: AttentionItem): string | null {
 }
 
 /**
+ * Drafted cards whose closure check failed (or is running), keyed by draft
+ * key. Module-level like the drafts themselves, so leaving the Inbox and
+ * coming back still checks them again on the next feed refresh, until the
+ * check resolves, the card is back in the feed, or its draft is gone.
+ */
+const unresolvedClosures = new Map<string, AttentionItem>();
+const closureChecks = new Set<string>();
+
+/**
  * A card left the feed while it held a draft. Ask the server whether it is
  * really closed (resolved, gone, or no longer visible to us) before dropping
- * the draft; a transient failure keeps it.
+ * the draft. "unknown" means the check itself failed transiently: the draft
+ * stays and the card is checked again on the next feed refresh.
  */
-async function confirmClosed(queryClient: QueryClient, item: AttentionItem): Promise<boolean> {
+async function confirmClosed(queryClient: QueryClient, item: AttentionItem): Promise<"closed" | "open" | "unknown"> {
   try {
     if (item.sourceKind === "decision") {
       const decision = await queryClient.fetchQuery({
         queryKey: queryKeys.decisions.detail(item.subject.id), queryFn: () => decisionsApi.get(item.subject.id), staleTime: 0,
       });
-      return decision.status !== "open";
+      return decision.status !== "open" ? "closed" : "open";
     }
     const issueId = item.relatedIssue?.id ?? String(item.subject.metadata?.issueId ?? "");
-    if (!issueId) return false;
+    if (!issueId) return "open";
     const interactions = await queryClient.fetchQuery({
       queryKey: queryKeys.issues.interactions(issueId), queryFn: () => issuesApi.listInteractions(issueId), staleTime: 0,
     });
     const match = interactions.find((entry) => entry.id === item.subject.id);
-    return !match || match.status !== "pending";
+    return !match || match.status !== "pending" ? "closed" : "open";
   } catch (error) {
-    return isAccessUnavailableError(error);
+    return isAccessUnavailableError(error) ? "closed" : "unknown";
   }
 }
 
@@ -197,12 +207,22 @@ export function CoordinatorNeedsYou() {
     const current = new Map<string, AttentionItem>();
     for (const item of pendingItems) { const key = draftKeyFor(item); if (key) current.set(key, item); }
     const drafted = new Set(interactionDraftIds());
-    for (const [key, item] of previousPending.current) {
-      if (current.has(key) || !drafted.has(key)) continue;
-      void confirmClosed(queryClient, item).then((closed) => { if (closed) clearInteractionDrafts(key); });
+    trackAccessDenials(queryClient);
+    const candidates = new Map([...unresolvedClosures, ...previousPending.current]);
+    for (const [key, item] of candidates) {
+      if (current.has(key) || !drafted.has(key)) { unresolvedClosures.delete(key); continue; }
+      if (closureChecks.has(key)) continue;
+      closureChecks.add(key);
+      unresolvedClosures.set(key, item);
+      void confirmClosed(queryClient, item).then((state) => {
+        closureChecks.delete(key);
+        if (state === "unknown") return; // stays unresolved for the next refresh
+        unresolvedClosures.delete(key);
+        if (state === "closed") clearInteractionDrafts(key);
+      });
     }
     previousPending.current = current;
-  }, [feed.data, pendingItems, queryClient]);
+  }, [feed.data, feed.dataUpdatedAt, pendingItems, queryClient]);
   const groups = useMemo(() => {
     const result = new Map<string, AttentionItem[]>();
     for (const item of visible) {
