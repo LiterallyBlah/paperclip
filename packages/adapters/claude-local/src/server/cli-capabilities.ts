@@ -1,4 +1,8 @@
-import { redactDiagnosticText } from "@paperclipai/adapter-utils/command-redaction";
+import {
+  collectDiagnosticEnvironmentSecrets,
+  REDACTED_COMMAND_TEXT_VALUE,
+  redactDiagnosticText,
+} from "@paperclipai/adapter-utils/command-redaction";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { runAdapterExecutionTargetProcess } from "@paperclipai/adapter-utils/execution-target";
 import { resolveCommandForLogs } from "@paperclipai/adapter-utils/server-utils";
@@ -84,8 +88,26 @@ export function claudeCliVersionAtLeast(version: string, minimum: string): boole
 
 type VersionProbeOutcome = { version: string | null; diagnostic: string | null };
 
-function boundedDiagnosticText(value: string, max: number): string {
-  const flat = redactDiagnosticText(value).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+// One-pass pattern for every secret value the run environment carries (values
+// of plausible credential length, as the host-process rule selects them), in
+// literal, JSON-escaped and URI-encoded form. Longest first, so a short value
+// cannot alter the marker inserted for a longer one.
+function environmentSecretPattern(env: Record<string, string>): RegExp | null {
+  const forms = [...new Set(collectDiagnosticEnvironmentSecrets(env, [], { hostProcess: true }).flatMap((value) => {
+    const variants = [value, JSON.stringify(value).slice(1, -1)];
+    try { variants.push(encodeURIComponent(value)); } catch { /* keep literal forms */ }
+    return variants;
+  }))].filter(Boolean).sort((a, b) => b.length - a.length);
+  return forms.length > 0
+    ? new RegExp(forms.map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "gu")
+    : null;
+}
+
+// Redact while the text is intact, then flatten and truncate, so truncation can
+// never leave a fragment of a secret the redactors would have recognised whole.
+function boundedDiagnosticText(value: string, max: number, secrets: RegExp | null): string {
+  const masked = secrets ? value.replace(secrets, () => REDACTED_COMMAND_TEXT_VALUE) : value;
+  const flat = redactDiagnosticText(masked).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
   if (flat.length <= max) return flat;
   // Keep both ends: wrapper errors put the command first and the cause last.
   const half = Math.floor((max - 1) / 2);
@@ -101,6 +123,7 @@ async function probeClaudeCommandVersion(input: {
   timeoutSec: number;
   graceSec: number;
 }): Promise<VersionProbeOutcome> {
+  const secrets = environmentSecretPattern(input.env);
   try {
     const result = await runAdapterExecutionTargetProcess(
       input.runId,
@@ -122,7 +145,7 @@ async function probeClaudeCommandVersion(input: {
       ? parseClaudeCliVersion(`${result.stdout}\n${result.stderr}`)
       : null;
     if (version) return { version, diagnostic: null };
-    const stderr = boundedDiagnosticText(result.stderr ?? "", VERSION_DIAGNOSTIC_EXCERPT_CHARS);
+    const stderr = boundedDiagnosticText(result.stderr ?? "", VERSION_DIAGNOSTIC_EXCERPT_CHARS, secrets);
     return {
       version: null,
       diagnostic:
@@ -137,8 +160,8 @@ async function probeClaudeCommandVersion(input: {
     const errorCode = typeof code === "string" ? code : typeof cause === "string" ? cause : null;
     return {
       version: null,
-      diagnostic: (errorCode ? `errorCode=${boundedDiagnosticText(errorCode, 40)} ` : "") +
-        `error="${boundedDiagnosticText(message, VERSION_DIAGNOSTIC_EXCERPT_CHARS)}"`,
+      diagnostic: (errorCode ? `errorCode=${boundedDiagnosticText(errorCode, 40, secrets)} ` : "") +
+        `error="${boundedDiagnosticText(message, VERSION_DIAGNOSTIC_EXCERPT_CHARS, secrets)}"`,
     };
   }
 }
@@ -186,22 +209,35 @@ export async function readClaudeCommandVersion(input: {
     await input.onDiagnostic(`[paperclip] Claude CLI version probe: ${message}`).catch(() => {});
   };
 
+  // Identify the binary before each probe and again afterwards. A read is
+  // cached, or a cached read reused, only when the identity did not change
+  // across the probe: a binary replaced while the old process was still
+  // printing its version must never inherit that old read.
+  const identify = () => (isLocal ? localBinaryIdentity(input) : Promise.resolve(null));
+  const sameBinary = (
+    a: { key: string; identity: string } | null,
+    b: { key: string; identity: string } | null,
+  ) => Boolean(a && b && a.key === b.key && a.identity === b.identity);
+  const remember = async (before: { key: string; identity: string } | null, version: string) => {
+    if (!before) return;
+    const after = await identify();
+    if (after && sameBinary(before, after)) {
+      lastKnownVersionCache.set(after.key, { identity: after.identity, version, at: Date.now() });
+    }
+  };
+
+  const beforeFirst = await identify();
   const first = await probeClaudeCommandVersion(input);
   if (first.version) {
-    if (isLocal) {
-      const binary = await localBinaryIdentity(input);
-      if (binary) {
-        lastKnownVersionCache.set(binary.key, { identity: binary.identity, version: first.version, at: Date.now() });
-      }
-    }
+    await remember(beforeFirst, first.version);
     return first.version;
   }
 
   if (isLocal) {
-    const binary = await localBinaryIdentity(input);
-    const cached = binary ? lastKnownVersionCache.get(binary.key) : undefined;
+    const afterFirst = await identify();
+    const cached = afterFirst ? lastKnownVersionCache.get(afterFirst.key) : undefined;
     if (
-      binary && cached && cached.identity === binary.identity &&
+      afterFirst && cached && sameBinary(beforeFirst, afterFirst) && cached.identity === afterFirst.identity &&
       Date.now() - cached.at <= VERSION_CACHE_TTL_MS
     ) {
       await report(`${first.diagnostic}; using the last good read ${cached.version} of the same binary.`);
@@ -211,14 +247,10 @@ export async function readClaudeCommandVersion(input: {
 
   const delayMs = input.retryDelayMs ?? VERSION_PROBE_RETRY_DELAY_MS;
   if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+  const beforeSecond = await identify();
   const second = await probeClaudeCommandVersion(input);
   if (second.version) {
-    if (isLocal) {
-      const binary = await localBinaryIdentity(input);
-      if (binary) {
-        lastKnownVersionCache.set(binary.key, { identity: binary.identity, version: second.version, at: Date.now() });
-      }
-    }
+    await remember(beforeSecond, second.version);
     await report(`${first.diagnostic}; retry read ${second.version}.`);
     return second.version;
   }

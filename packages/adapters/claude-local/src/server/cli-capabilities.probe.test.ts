@@ -1,3 +1,6 @@
+import { chmodSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const { runAdapterExecutionTargetProcess } = vi.hoisted(() => ({ runAdapterExecutionTargetProcess: vi.fn() }));
@@ -31,5 +34,50 @@ describe("Claude CLI version probe outcomes (BLA-7731)", () => {
     expect(diagnostics[0]).toContain('errorCode=EAGAIN error="Error: spawn EAGAIN');
     expect(diagnostics[0]).toContain("exitCode=null signal=SIGTERM timedOut=true");
     expect(diagnostics[0]).not.toContain("abc123secret");
+  });
+
+  it("does not reuse a read from a binary that was replaced while its probe ran", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "paperclip-replaced-claude-"));
+    try {
+      const command = path.join(dir, "claude");
+      writeFileSync(command, "#!/bin/sh\necho old\n");
+      chmodSync(command, 0o755);
+      const replace = () => {
+        const next = path.join(dir, "claude.next");
+        writeFileSync(next, "#!/bin/sh\necho new build\n");
+        chmodSync(next, 0o755);
+        renameSync(next, command);
+      };
+      runAdapterExecutionTargetProcess
+        // The old process prints its version after its binary was atomically replaced.
+        .mockImplementationOnce(async () => { replace(); return { ...base, exitCode: 0, timedOut: false, stdout: "2.1.279\n" }; })
+        .mockResolvedValue({ ...base, exitCode: 37, timedOut: false, stdout: "" });
+      const probe = { ...input, command, cwd: dir };
+      // The measured value is still returned for the read that produced it.
+      await expect(readClaudeCommandVersion(probe)).resolves.toBe("2.1.279");
+      // The replacement's probes fail: the old read must not stand in for it.
+      await expect(readClaudeCommandVersion(probe)).resolves.toBeNull();
+      expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("masks a run secret before truncating, leaving no fragment at the boundary", async () => {
+    const secret = "q7Zr2pLx9VmK4tWb8NcY3hFd6GsJ1uEa5oTi0RyBn";
+    // Place the opaque value across the head/tail truncation boundary of the excerpt.
+    const stderr = `${"a".repeat(40)} ${secret} ${"b".repeat(120)}`;
+    runAdapterExecutionTargetProcess.mockResolvedValue({ ...base, exitCode: 37, timedOut: false, stdout: "", stderr });
+    const diagnostics: string[] = [];
+    await expect(readClaudeCommandVersion({
+      ...input,
+      env: { OPAQUE_SETTING: secret },
+      onDiagnostic: async (line) => { diagnostics.push(line); },
+    })).resolves.toBeNull();
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]).toContain("exitCode=37");
+    for (let start = 0; start + 8 <= secret.length; start += 1) {
+      expect(diagnostics[0]).not.toContain(secret.slice(start, start + 8));
+    }
   });
 });
