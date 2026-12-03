@@ -457,7 +457,7 @@ function runVendorMergeCheck({ mergeTagged, permission = 'admin', handEdit = fal
         return ug('rev-parse', 'HEAD');
       };
       upCommit('release', { 'pnpm-lock.yaml': 'lock: upstream release\n' });
-      ug('tag', '-a', '-m', 'release', 'v2026.1202.0');
+      ug('-c', 'user.name=up', '-c', 'user.email=up@example.invalid', 'tag', '-a', '-m', 'release', 'v2026.1202.0');
       const untagged = upCommit('wip', { 'pnpm-lock.yaml': 'lock: upstream wip\n' });
       git('fetch', '-q', upstream, 'main', '--tags');
       const second = mergeTagged ? git('rev-parse', 'v2026.1202.0^{commit}') : untagged;
