@@ -1,4 +1,5 @@
 import { SERVER_RESTART_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_WINDOW_MS } from "../execution-recovery-attempt.js";
+import { isStandingEventInboxQuietWait } from "./standing-event-inbox.js";
 
 /**
  * The assigned-work invariant. Every open task assigned to an agent (`todo`,
@@ -46,6 +47,9 @@ export const WAITING_REASONS = [
   "conversation",
   "awaiting_first_message",
   "board_confirmation",
+  /** Fork overlay (BLA-1795, BLA-7913): an explicitly marked standing event
+   * inbox after a quiet run. Its next run comes from a delivered event. */
+  "standing_event_inbox",
 ] as const;
 export type WaitingReason = (typeof WAITING_REASONS)[number];
 
@@ -141,6 +145,8 @@ export type AssignedWorkFacts = {
     monitorNextCheckAt: Date | null;
     isConversation: boolean;
     awaitingFirstMessage: boolean;
+    /** The issue's execution policy; read only for the standing-event-inbox marker. */
+    executionPolicy?: unknown;
   };
   /** Non-terminal runs (queued, running, scheduled_retry) for this task. */
   activeRuns: Array<{ id: string; status: string; scheduledRetryAt: Date | null; owner: RunOwnerVerdict;
@@ -278,6 +284,12 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
   }
   if (facts.interruption?.responsibility === "system" && facts.interruption.state === "failed" && facts.interruption.canRetry) {
     return { kind: "violation", reason: "retry_offered", stale: false };
+  }
+  // Fork overlay (BLA-1795, BLA-7913): a marked standing event inbox whose
+  // latest run was quiet waits for its next delivered event. A failed,
+  // timed-out or errored run keeps ordinary recovery.
+  if (isStandingEventInboxQuietWait(issue, facts.latestRun)) {
+    return { kind: "ok", clause: "waiting", reason: "standing_event_inbox" };
   }
   return { kind: "violation", reason: "no_pending_path", stale: false };
 }

@@ -423,6 +423,37 @@ describePostgres("assigned-work invariant sweep", () => {
     for (const id of [approvalTask, questionTask, dependent, declared]) expect(suspects.map(row => row.id)).not.toContain(id);
   }, 60_000);
 
+  it("leaves a marked standing event inbox after a quiet run, and still continues one whose run failed (BLA-7913)", async () => {
+    const f = await seedCompany();
+    const policy = { mode: "normal", commentRequired: true, stages: [], standingEventInbox: true } as never;
+    const quietInbox = await f.issue({ executionPolicy: policy });
+    await f.run(quietInbox, { status: "succeeded", errorCode: null, livenessState: null });
+    const todoInbox = await f.issue({ status: "todo", executionPolicy: policy });
+    await f.run(todoInbox, { status: "succeeded", errorCode: null, livenessState: null });
+    const failedInbox = await f.issue({ executionPolicy: policy });
+    await f.run(failedInbox, { status: "failed", errorCode: "adapter_failed" });
+    const unmarked = await f.issue();
+    await f.run(unmarked, { status: "succeeded", errorCode: null, livenessState: null });
+
+    const queue = wakeQueue();
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
+    for (const issueId of [quietInbox, todoInbox]) {
+      expect(await sweep.checkIssue({ companyId: f.companyId, issueId }))
+        .toMatchObject({ outcome: "ok", verdict: { kind: "ok", clause: "waiting", reason: "standing_event_inbox" } });
+    }
+    // A second pass still queues nothing for the quiet inboxes.
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: quietInbox }))
+      .toMatchObject({ outcome: "ok", verdict: { reason: "standing_event_inbox" } });
+    expect(queue.calls).toHaveLength(0);
+
+    // The failed run keeps ordinary recovery (its interruption offers a system Retry).
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: failedInbox }))
+      .toMatchObject({ outcome: "repaired", verdict: { kind: "violation" } });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: unmarked }))
+      .toMatchObject({ outcome: "repaired", verdict: { kind: "violation", reason: "no_pending_path" } });
+    expect(queue.calls.map(call => call.issueId).sort()).toEqual([failedInbox, unmarked].sort());
+  }, 60_000);
+
   it("a refused or later-declined continuation stays a violation, says so, and is tried again under the cap", async () => {
     const f = await seedCompany();
     const issueId = await f.issue();

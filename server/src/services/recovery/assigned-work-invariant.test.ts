@@ -241,6 +241,49 @@ describe("assigned-work invariant", () => {
     });
   });
 
+  describe("a standing event inbox (fork overlay, BLA-7913)", () => {
+    const marked = { executionPolicy: { mode: "normal", standingEventInbox: true } };
+    const quiet = { id: "run-1", status: "succeeded", errorCode: null, finishedAt: ago(HOUR), settlingUntil: null, operatorStopped: false };
+
+    it("waits for its next event after a quiet run, in_progress or todo", () => {
+      for (const status of ["in_progress", "todo"]) {
+        expect(evaluateAssignedWork(facts({ issue: { status, ...marked }, latestRun: quiet }), now))
+          .toEqual({ kind: "ok", clause: "waiting", reason: "standing_event_inbox" });
+      }
+      expect(evaluateAssignedWork(facts({ issue: marked, latestRun: { ...quiet, status: "cancelled",
+        errorCode: "legacy_disposition_repair_suppressed" } }), now))
+        .toEqual({ kind: "ok", clause: "waiting", reason: "standing_event_inbox" });
+    });
+
+    it("keeps ordinary recovery for a failed, timed-out or interrupted run", () => {
+      for (const latestRun of [{ ...quiet, status: "failed", errorCode: "adapter_failed" },
+        { ...quiet, status: "timed_out", errorCode: "timeout" }, { ...quiet, status: "cancelled", errorCode: null },
+        { ...quiet, status: "interrupted", errorCode: "server_shutdown_interrupted" }]) {
+        expect(evaluateAssignedWork(facts({ issue: marked, latestRun }), now))
+          .toEqual({ kind: "violation", reason: "no_pending_path", stale: false });
+      }
+    });
+
+    it("leaves an unmarked task, or one with no run yet, as a violation", () => {
+      expect(evaluateAssignedWork(facts({ latestRun: quiet }), now))
+        .toEqual({ kind: "violation", reason: "no_pending_path", stale: false });
+      expect(evaluateAssignedWork(facts({ issue: { executionPolicy: { standingEventInbox: "true" } }, latestRun: quiet }), now))
+        .toEqual({ kind: "violation", reason: "no_pending_path", stale: false });
+      expect(evaluateAssignedWork(facts({ issue: marked, latestRun: null }), now))
+        .toEqual({ kind: "violation", reason: "no_pending_path", stale: false });
+    });
+
+    it("does not change a live run, a pending intent or the settling grace", () => {
+      expect(evaluateAssignedWork(facts({ issue: marked, latestRun: quiet,
+        activeRuns: [{ id: "r", status: "running", scheduledRetryAt: null, owner: "alive" }] }), now))
+        .toEqual({ kind: "ok", clause: "live_run", runId: "r" });
+      expect(evaluateAssignedWork(facts({ issue: marked, latestRun: quiet, pendingWakes: 1 }), now))
+        .toEqual({ kind: "ok", clause: "pending_intent", intent: "queued_wake" });
+      expect(evaluateAssignedWork(facts({ issue: marked, latestRun: { ...quiet, finishedAt: ago(1_000) } }), now))
+        .toMatchObject({ kind: "settling" });
+    });
+  });
+
   describe("settling: a run that ended seconds ago", () => {
     it("leaves a task whose latest run ended seconds ago, with a re-check at the end of the grace", () => {
       const finishedAt = ago(2_000);
