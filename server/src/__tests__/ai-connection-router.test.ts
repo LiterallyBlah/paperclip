@@ -714,7 +714,7 @@ describe("durable, authorized connection routing", () => {
   }, 30_000);
 
   describe("static binding to a pool that selects the same account", () => {
-    const sameAccountCase = async (options: { profile?: Record<string, unknown>; routerPatch?: Record<string, unknown> } = {}) => {
+    const sameAccountCase = async (options: { profile?: Record<string, unknown>; routerPatch?: Record<string, unknown>; adapterPatch?: Record<string, unknown> } = {}) => {
       await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true });
       const member = { ...members[1]!, id: randomUUID(), profile: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-5", effort: "high", ...options.profile } } as AiConnectionPoolMember;
       const pool = await makePool({ members: [member] });
@@ -744,7 +744,8 @@ describe("durable, authorized connection routing", () => {
         await revise({ runtimeConfig: { ...agent!.runtimeConfig, aiConnection: staticBinding } });
         const baseline = await wake();
         expect(baseline.runtime.sessionId).toBeNull();
-        await revise({ ...options.routerPatch, runtimeConfig: { ...agent!.runtimeConfig, aiConnection: { mode: "router", connectionId: pool.id } } });
+        await revise({ ...options.routerPatch, ...(options.adapterPatch ? { adapterConfig: { ...agent!.adapterConfig, ...options.adapterPatch } } : {}),
+          runtimeConfig: { ...agent!.runtimeConfig, aiConnection: { mode: "router", connectionId: pool.id } } });
         const routed = await wake();
         expect((routed.finished?.contextSnapshot?.aiRouterSelection as { memberId?: string })?.memberId).toBe(member.id);
         return { savedSession, routed };
@@ -758,11 +759,18 @@ describe("durable, authorized connection routing", () => {
     it.each([
       ["a different model", { profile: { model: "claude-opus-5" } }],
       ["a different effort", { profile: { effort: "low" } }],
-      ["an unrelated setting in the same revision", { routerPatch: { name: "Renamed fixture" } }],
+      ["an unrelated adapter setting in the same revision", { adapterPatch: { extraArgs: ["--verbose"] } }],
     ])("still starts a new session for %s", async (_label, options) => {
       const { routed } = await sameAccountCase(options);
       expect(routed.freshness).toMatchObject({ reset: true, taskSessionReused: false });
       expect(routed.runtime.sessionId).toBeNull();
+    }, 60_000);
+    // Upstream #21862: the session fingerprint no longer hashes the config
+    // revision, so a rename in the same revision is invisible to the thread.
+    it("resumes the saved session when the same revision also renames the agent", async () => {
+      const { savedSession, routed } = await sameAccountCase({ routerPatch: { name: "Renamed fixture" } });
+      expect(routed.freshness).toMatchObject({ reset: false, taskSessionReused: true });
+      expect(routed.runtime.sessionId).toBe(savedSession);
     }, 60_000);
   });
   it("keeps session identity and fingerprints stable on authenticated refresh, but changes them on manual replacement", async () => {
