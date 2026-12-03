@@ -1,3 +1,4 @@
+import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
@@ -11,9 +12,12 @@ import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } 
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { logger } from "../middleware/logger.js";
-import { and, desc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
 import {
+  agentWakeupRequests,
+  agents,
   chatActions,
   environmentLeases,
   heartbeatRuns,
@@ -34,6 +38,13 @@ import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
+import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
+import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
+import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
+import { continuationDeliveryDue, deferForUnwakeableAssignee, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
+import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, recordFreshContinuationCheck,
+  settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { alias } from "drizzle-orm/pg-core";
 import { getExecutionBlocker } from "./execution-blocker.js";
 
@@ -76,6 +87,17 @@ export async function isApprovedStageAdvanceSource(db: Db, input: {
     policy.stages[decidedIndex]!.type === latest.stageType &&
     state.completedStageIds.includes(latest.stageId);
 }
+import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
+import { agentRecoveryQueueIsFull } from "./recovery-queue-admission.js";
+import { parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
+
+import { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_BACKLOG_SHARE_PER_PASS, RECOVERY_CONTINUATION_MAX_HOLD_MS,
+  recoveryContinuationHeldSince } from "./recovery-continuation-pacing.js";
+import { emitSystemTaskBlockedAfterCommit } from "./product-telemetry.js";
+
+export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
+  RECOVERY_CONTINUATION_MAX_HOLD_MS } from "./recovery-continuation-pacing.js";
+const RECOVERY_CONTINUATION_PAGES_PER_PASS = 8;
 
 /** An operator records observed outcomes; this is not permission to blindly retry. */
 /**
@@ -85,8 +107,13 @@ export async function isApprovedStageAdvanceSource(db: Db, input: {
  */
 export function executionRecoverySettlementNote(input: {
   current: boolean; cause: string; workspaceRestoreFailed: boolean;
+  /** The hold's recorded trigger; a same-run retry is not a server restart. */
+  trigger?: unknown;
 }): string {
   if (!input.current) return "Recovery closed because the task's owner, execution, or status changed. No work was replayed.";
+  if (input.cause === "native_restart_recovery_blocked" && input.trigger === "same_run_retry") {
+    return "Automatic retry of this run stopped. Saved work is preserved; actions with unverified outcomes will not be repeated.";
+  }
   if (input.cause === "native_restart_recovery_blocked") {
     return "Automatic recovery stopped after a server restart because the previous execution could not be verified. Saved work is preserved; actions with unverified outcomes will not be repeated.";
   }
@@ -95,7 +122,7 @@ export function executionRecoverySettlementNote(input: {
     : "Automatic recovery stopped. Recorded work is preserved; actions with unverified outcomes will not be repeated.";
 }
 
-export async function validateExecutionReconciliation(input: {
+type ExecutionReconciliationInput = {
   db: Db;
   companyId: string;
   issueId: string;
@@ -115,12 +142,36 @@ export async function validateExecutionReconciliation(input: {
    * stopped provider, but authorize no continuation (none will be built).
    */
   withoutContinuation?: boolean;
-}) {
+  controllerContainment?: { actionId: string; actorId: string };
+};
+
+export async function validateExecutionReconciliation(input: ExecutionReconciliationInput) {
+  if (input.controllerContainment) {
+    // Validation and contained-owner settlement must roll back together even
+    // when a caller is not already inside the board route's transaction.
+    return input.db.transaction(tx => validateExecutionReconciliationInScope({ ...input, db: tx as unknown as Db }));
+  }
+  return validateExecutionReconciliationInScope(input);
+}
+
+async function validateExecutionReconciliationInScope(input: ExecutionReconciliationInput) {
   const { db, companyId, issueId, agentId, decision } = input;
   if (!decision || decision.runId !== input.sourceRunId || (!agentId && !input.workspaceRepairOnly)) {
     throw conflict(
       "Reconcile the recorded execution and its action outcomes before continuing this task.",
     );
+  }
+  let operatorContained = false;
+  if (decision.controllerStopped !== undefined || decision.controllerAuthorityDigest !== undefined) {
+    if (!decision.controllerStopped || !decision.controllerAuthorityDigest || !input.controllerContainment
+      || input.workspaceRepairOnly) throw conflict("Original-host controller containment requires its exact board recovery action.");
+    operatorContained = await settleOperatorContainedNativeOwner(db, {
+      companyId, issueId, runId: decision.runId, actionId: input.controllerContainment.actionId,
+      actorId: input.controllerContainment.actorId, authorityDigest: decision.controllerAuthorityDigest,
+      actionOutcome: decision.actionOutcome, outcomeEvidence: decision.outcomeEvidence,
+    });
+    if (!operatorContained) throw conflict("The recorded controller authority changed, is still leased, or its cleanup is unsettled. Refresh before recording containment.",
+      { code: "native_controller_containment_stale" });
   }
   const [run] = await db
     .select()
@@ -180,7 +231,7 @@ export async function validateExecutionReconciliation(input: {
       (!decision.workspaceRepairEvidence || decision.workspaceRepairEvidence.trim().length < 20)) {
     throw conflict("Verify safe workspace staging or repair and record workspaceRepairEvidence before continuing this run.");
   }
-  let checkLocalProcesses = true;
+  let checkLocalProcesses = !operatorContained;
   if (retainedWorkspace) {
     const leases = await db.select().from(environmentLeases).where(and(
       eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, run.id),
@@ -198,7 +249,7 @@ export async function validateExecutionReconciliation(input: {
           : !hasRemoteTerminationReceipt(lease))) {
       throw conflict("The retained workspace environment has not confirmed that it stopped. Wait for cleanup before recording workspace repair.");
     }
-    checkLocalProcesses = leases.some(lease => lease.provider === "local");
+    checkLocalProcesses = !operatorContained && leases.some(lease => lease.provider === "local");
   }
   // A retained remote source's PIDs belong to its sandbox, not this server.
   // Its exact lease receipts above replace host-local process probes.
@@ -293,6 +344,7 @@ export async function markExecutionReconciliation(
     | PendingStageParticipantDeliveryOwner,
   options?: {
     workspaceRepairOnly?: boolean;
+    controllerContainmentOnly?: boolean;
     continuationAgentId?: string;
     /**
      * BLA-4737 record-only settlement: clear a retained no-replay hold on a
@@ -302,6 +354,8 @@ export async function markExecutionReconciliation(
     withoutContinuation?: boolean;
   },
 ) {
+  if (options?.controllerContainmentOnly && (!decision.controllerStopped || !decision.controllerAuthorityDigest || deliveryOwner))
+    throw conflict("Controller containment records no automatic continuation.");
   if (options?.workspaceRepairOnly && (deliveryOwner || !hasRequiredWorkspaceRecovery(action.evidence))) {
     throw conflict("Workspace repair must target the retained source without a continuation owner.");
   }
@@ -365,7 +419,7 @@ export async function markExecutionReconciliation(
             actorId,
             recordedAt: new Date().toISOString(),
           },
-          continuationDelivery: notRequested ? "not_requested" : deliveryOwner ? "delegated" : "pending",
+          continuationDelivery: notRequested || options?.controllerContainmentOnly ? "not_requested" : deliveryOwner ? "delegated" : "pending",
           ...(deliveryOwner ? { continuationDeliveryOwner: deliveryOwner } : {}),
           ...(options?.continuationAgentId ? { continuationAgentId: options.continuationAgentId } : {}),
         },
@@ -381,6 +435,20 @@ export async function markExecutionReconciliation(
         kind: issueRecoveryActions.kind,
         evidence: issueRecoveryActions.evidence,
       });
+    if (options?.controllerContainmentOnly) {
+      // A Retry clicked before the operator reviewed the effects must not turn
+      // into an automatic replay after containment. Retain only that exact,
+      // unadmitted source receipt as skipped; newer/accepted intents are untouched.
+      await tx.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date(), updatedAt: new Date(),
+        error: "controller_containment_requires_new_retry" }).where(and(
+        eq(agentWakeupRequests.companyId, action.companyId), isNull(agentWakeupRequests.runId),
+        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${action.sourceIssueId}`,
+        sql`${agentWakeupRequests.payload}->'taskRetry'->>'schema' = 'paperclip.task-retry.v1'`,
+        sql`${agentWakeupRequests.payload}->'taskRetry'->>'sourceRunId' = ${decision.runId}`,
+      ));
+      return;
+    }
     if (
       !source || options?.workspaceRepairOnly ||
       source.cause !== "legacy_execution_requires_reconciliation" ||
@@ -421,92 +489,240 @@ export async function deliverReconciledExecutions(
   db: Db,
   wake: ReturnType<typeof import("./heartbeat.js").heartbeatService>["wakeup"],
 ) {
-  const pending = await db
-    .select()
-    .from(issueRecoveryActions)
-    .where(
-      and(
-        eq(issueRecoveryActions.status, "resolved"),
-        sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
-      ),
-    )
-    .limit(25);
-  for (const action of pending) {
-    try {
-      const decision = action.evidence.executionReconciliation as
-        ExecutionReconciliation | undefined;
+  if (isReattachPhaseActive()) return;
+  const recoveryReasons = [...RECOVERY_WAKE_REASONS];
+  const sourceRun = alias(heartbeatRuns, "continuation_source_run");
+  const seenActionIds = new Set<string>();
+  const seenAgentIds: Record<ContinuationClass, Set<string>> = { fresh: new Set(), backlog: new Set() };
+  const admittedByCompany = new Map<string, number>();
+  let companyLimit = RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS;
+  const fullCompanies = () => [...admittedByCompany].flatMap(([companyId, count]) =>
+    count >= companyLimit ? [companyId] : []);
+  const heldSince = sql`coalesce(${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}', ${issueRecoveryActions.resolvedAt}::text, ${issueRecoveryActions.updatedAt}::text)::timestamptz`;
+  const attemptedAt = sql`(${issueRecoveryActions.evidence}->>'continuationDeliveryAttemptedAt')::timestamptz`;
+  const freshSource = () => sql`coalesce(${sourceRun.finishedAt} > ${new Date(Date.now() - RECOVERY_BACKLOG_AGE_MS).toISOString()}::timestamptz, false)`;
+  const readPendingPage = async (kind: ContinuationClass) => {
+    const companies = fullCompanies();
+    const seenAgents = seenAgentIds[kind];
+    const heldBound = new Date(Date.now() - RECOVERY_CONTINUATION_MAX_HOLD_MS).toISOString();
+    const pastBound = sql`${heldSince} <= ${heldBound}::timestamptz`;
+    const overdueTurn = sql`case when ${pastBound} then greatest(${heldSince}, ${attemptedAt}) end`;
+    const priority = kind === "fresh" ? [
+      sql`${attemptedAt} asc nulls first`,
+      sql`${sourceRun.finishedAt} desc`,
+      sql`${issueRecoveryActions.updatedAt} asc`,
+    ] : [
+      sql`${pastBound} desc`,
+      sql`${overdueTurn} asc nulls last`,
+      sql`${attemptedAt} asc nulls first`,
+      sql`${sourceRun.finishedAt} desc nulls last`,
+      sql`${issueRecoveryActions.updatedAt} asc`,
+    ];
+    const candidates = db
+      .select({
+        id: issueRecoveryActions.id,
+        pastBound: sql<boolean>`${pastBound}`.as("past_bound"),
+        heldAt: sql<Date | null>`${overdueTurn}`.as("held_at"),
+        sourceFinishedAt: sql<Date | null>`${sourceRun.finishedAt}`.as("source_finished_at"),
+        attemptedAt: sql<Date | null>`${attemptedAt}`.as("attempted_at"),
+        actionUpdatedAt: sql<Date>`${issueRecoveryActions.updatedAt}`.as("action_updated_at"),
+        agentRank: sql<number>`row_number() over (
+          partition by coalesce(${issueRecoveryActions.returnOwnerAgentId}::text, ${issueRecoveryActions.id}::text)
+          order by ${sql.join(priority, sql`, `)})`
+          .as("agent_rank"),
+      })
+      .from(issueRecoveryActions)
+      .leftJoin(sourceRun, and(
+        eq(sourceRun.companyId, issueRecoveryActions.companyId),
+        sql`${sourceRun.id}::text = ${issueRecoveryActions.evidence}#>>'{executionReconciliation,runId}'`,
+      ))
+      .where(
+        and(
+          eq(issueRecoveryActions.status, "resolved"),
+          sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
+          continuationDeliveryDue(new Date()),
+          seenActionIds.size ? not(inArray(issueRecoveryActions.id, [...seenActionIds])) : undefined,
+          seenAgents.size ? sql`coalesce(${issueRecoveryActions.returnOwnerAgentId}::text, '') <> all(${sql.param([...seenAgents])}::text[])` : undefined,
+          companies.length ? not(inArray(issueRecoveryActions.companyId, companies)) : undefined,
+          kind === "fresh" ? freshSource() : sql`not ${freshSource()}`,
+          kind === "fresh" ? undefined : sql`(${pastBound} or not exists (select 1 from ${heartbeatRuns} queued_recovery
+            where queued_recovery.company_id = ${issueRecoveryActions.companyId}
+              and queued_recovery.agent_id = ${issueRecoveryActions.returnOwnerAgentId}
+              and queued_recovery.status = 'queued'
+              and queued_recovery.context_snapshot->>'recoveryActionId' is distinct from ${issueRecoveryActions.id}::text
+              and queued_recovery.context_snapshot->>'wakeReason' in (${sql.join(recoveryReasons.map(reason => sql`${reason}`), sql`, `)})))`,
+        ),
+      )
+      .as("continuation_candidates");
+    const rows = await db
+      .select({ action: issueRecoveryActions })
+      .from(candidates)
+      .innerJoin(issueRecoveryActions, eq(issueRecoveryActions.id, candidates.id))
+      .where(eq(candidates.agentRank, 1))
+      .orderBy(...(kind === "fresh" ? [
+        sql`${candidates.attemptedAt} asc nulls first`,
+        sql`${candidates.sourceFinishedAt} desc`,
+        sql`${candidates.actionUpdatedAt} asc`,
+      ] : [
+        sql`${candidates.pastBound} desc`,
+        sql`${candidates.heldAt} asc nulls last`,
+        sql`${candidates.attemptedAt} asc nulls first`,
+        sql`${candidates.sourceFinishedAt} desc nulls last`,
+        sql`${candidates.actionUpdatedAt} asc`,
+      ]))
+      .limit(25);
+    return rows.map(row => row.action);
+  };
+  const deferRefusedContinuation = (action: typeof issueRecoveryActions.$inferSelect) => recordContinuationDeliveryAttempt(db, action);
+  const agentHasRoom = async (action: typeof issueRecoveryActions.$inferSelect, agentId: string, kind: ContinuationClass) => {
+    if ((admittedByCompany.get(action.companyId) ?? 0) >= companyLimit) return false;
+    // A few at a time per agent, fresh or not: the rest waits here, durably,
+    // until a queued recovery run starts or is dropped.
+    if (await agentRecoveryQueueIsFull(db, action.companyId, agentId)) return false;
+    if (kind === "fresh") return true;
+    const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, action.companyId), eq(agents.id, agentId)));
+    if (!agent) return true;
+    const [queued] = await db.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, action.companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")));
+    if (Number(queued?.count ?? 0) < parseHeartbeatPolicy(agent).maxConcurrentRuns) return true;
+    return Date.now() - recoveryContinuationHeldSince(action) >= RECOVERY_CONTINUATION_MAX_HOLD_MS;
+  };
+  const cap = RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS;
+  const phases: Array<[ContinuationClass, number]> = [
+    ["fresh", cap - RECOVERY_CONTINUATION_BACKLOG_SHARE_PER_PASS], ["backlog", cap], ["fresh", cap]];
+  for (let page = 0; page < RECOVERY_CONTINUATION_PAGES_PER_PASS * phases.length; page += 1) {
+    const phase = Math.floor(page / RECOVERY_CONTINUATION_PAGES_PER_PASS);
+    const [kind, limit] = phases[phase]!;
+    companyLimit = limit;
+    const seenAgents = seenAgentIds[kind];
+    const pending = await readPendingPage(kind);
+    if (!pending.length) {
+      page = (phase + 1) * RECOVERY_CONTINUATION_PAGES_PER_PASS - 1;
+      continue;
+    }
+    for (const action of pending) {
+      if ((admittedByCompany.get(action.companyId) ?? 0) >= companyLimit) continue;
+      seenActionIds.add(action.id);
+      // A reviewer's hand-back or an approved stage advance records the agent
+      // the continuation wakes when it is not the action's return owner (fork).
       const recordedContinuationAgentId = action.evidence.continuationAgentId;
       const continuationAgentId = typeof recordedContinuationAgentId === "string"
         ? recordedContinuationAgentId : action.returnOwnerAgentId;
-      if (!decision || !continuationAgentId) continue;
-      const pendingDecision = and(
-        eq(issueRecoveryActions.companyId, action.companyId),
-        eq(issueRecoveryActions.id, action.id),
-        eq(issueRecoveryActions.status, "resolved"),
-        sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
-        sql`${issueRecoveryActions.evidence}->'executionReconciliation' = ${JSON.stringify(decision)}::jsonb`,
-      );
-      const [task] = await db
-        .select()
-        .from(issues)
-        .where(
-          and(
-            eq(issues.companyId, action.companyId),
-            eq(issues.id, action.sourceIssueId),
-          ),
+      if (continuationAgentId && seenAgents.has(continuationAgentId)) continue;
+      try {
+        const decision = action.evidence.executionReconciliation as
+          ExecutionReconciliation | undefined;
+        if (!decision || !continuationAgentId) continue;
+        const pendingDecision = and(
+          eq(issueRecoveryActions.companyId, action.companyId),
+          eq(issueRecoveryActions.id, action.id),
+          eq(issueRecoveryActions.status, "resolved"),
+          sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
+          sql`${issueRecoveryActions.evidence}->'executionReconciliation' = ${JSON.stringify(decision)}::jsonb`,
         );
-      if (
-        !task ||
-        task.assigneeAgentId !== continuationAgentId ||
-        ["done", "cancelled"].includes(task.status)
-      ) {
-        await db
-          .update(issueRecoveryActions)
-          .set({
-            evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"invalidated"}'::jsonb`,
-          })
-          .where(pendingDecision);
-        continue;
-      }
-      // Re-check immediately before waking: a decision withdrawn or delivered
-      // since this batch was read must not cause a stale wake.
-      const [stillPending] = await db.select({ id: issueRecoveryActions.id })
-        .from(issueRecoveryActions).where(pendingDecision).limit(1);
-      if (!stillPending) continue;
-      // An automatic settlement is bound to the verdict it verified. If the
-      // review has moved on, the continuation it planned is no longer the
-      // next step; a newer hold keeps it pending until that hold clears.
-      const automatic = action.evidence.automaticReconciliation as { decisionId?: unknown } | undefined;
-      if (automatic?.decisionId !== undefined) {
-        const state = parseIssueExecutionState(task.executionState);
-        if (state?.lastDecisionId !== automatic.decisionId) {
-          await db.update(issueRecoveryActions).set({
-            evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"invalidated"}'::jsonb`,
-          }).where(pendingDecision);
+        const [task] = await db
+          .select()
+          .from(issues)
+          .where(
+            and(
+              eq(issues.companyId, action.companyId),
+              eq(issues.id, action.sourceIssueId),
+            ),
+          );
+        if (
+          !task ||
+          task.assigneeAgentId !== continuationAgentId ||
+          ["done", "cancelled"].includes(task.status)
+        ) {
+          await db
+            .update(issueRecoveryActions)
+            .set({
+              evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"invalidated"}'::jsonb`,
+            })
+            .where(pendingDecision);
+          await settleCoalescedFreshContinuationHolds(db, { companyId: action.companyId, primaryId: action.id, delivery: "invalidated" });
           continue;
         }
-        if (await getExecutionBlocker(db, task.companyId, task.id, { admittingAgentId: continuationAgentId })) continue;
-      }
-      const run = await wake(continuationAgentId, {
-        source: "automation",
-        triggerDetail: "system",
-        reason: "issue_recovery_action_restored",
-        idempotencyKey: `execution-reconciliation:${action.id}`,
-        payload: { issueId: task.id, recoveryActionId: action.id },
-        requestedByActorType: "system",
-        requestedByActorId: "execution-recovery",
-        contextSnapshot: {
-          issueId: task.id,
-          taskId: task.id,
-          recoveryActionId: action.id,
-          previousRunId: decision.runId,
-          retryOfRunId: decision.runId,
-          forceFreshSession: true,
-          wakeReason: "issue_recovery_action_restored",
-          source: "execution.reconciled",
-        },
-      });
-      if (run)
+        // A fresh continuation is the task's next run only while nothing else
+        // started one: a person's Retry or saved input that ran since it was
+        // recorded already continues the task, so it is never a second run.
+        const fresh = action.evidence.freshContinuation as { recordedAt?: unknown } | undefined;
+        if (fresh && typeof fresh.recordedAt === "string") {
+          const [newer] = await db.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, action.companyId), sql`${heartbeatRuns.id}::text <> ${decision.runId}`,
+            or(eq(heartbeatRuns.nativeIssueId, task.id), eq(heartbeatRuns.issueId, task.id),
+              sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${task.id}::text`),
+            sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
+          if (newer) {
+            await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(
+              { continuationDelivery: "delivered", continuationRunId: newer.id, continuationSupersededByRun: true })}::jsonb` })
+              .where(pendingDecision);
+            await settleCoalescedFreshContinuationHolds(db, { companyId: action.companyId, primaryId: action.id,
+              delivery: "delivered", continuationRunId: newer.id });
+            if (newer.contextSnapshot?.recoveryActionId === action.id)
+              await db.transaction(async tx => {
+                await tx.execute(sql`select id from issues where company_id = ${action.companyId} and id = ${task.id} for update`);
+                await foldWaitingRetriesIntoContinuation(tx as unknown as Db, { companyId: action.companyId, issueId: task.id, runId: newer.id,
+                  sourceRunId: decision.runId });
+              });
+            continue;
+          }
+        }
+        // Re-check immediately before waking: a decision withdrawn or delivered
+        // since this batch was read must not cause a stale wake.
+        const [stillPending] = await db.select({ id: issueRecoveryActions.id })
+          .from(issueRecoveryActions).where(pendingDecision).limit(1);
+        if (!stillPending) continue;
+        // An automatic settlement is bound to the verdict it verified. If the
+        // review has moved on, the continuation it planned is no longer the
+        // next step; a newer hold keeps it pending until that hold clears.
+        const automatic = action.evidence.automaticReconciliation as { decisionId?: unknown } | undefined;
+        if (automatic?.decisionId !== undefined) {
+          const state = parseIssueExecutionState(task.executionState);
+          if (state?.lastDecisionId !== automatic.decisionId) {
+            await db.update(issueRecoveryActions).set({
+              evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"invalidated"}'::jsonb`,
+            }).where(pendingDecision);
+            await settleCoalescedFreshContinuationHolds(db, { companyId: action.companyId, primaryId: action.id, delivery: "invalidated" });
+            continue;
+          }
+          if (await getExecutionBlocker(db, task.companyId, task.id, { admittingAgentId: continuationAgentId })) continue;
+        }
+        if (await deferForUnwakeableAssignee(db, { ...action, returnOwnerAgentId: continuationAgentId })) { seenAgents.add(continuationAgentId); continue; }
+        if (!await agentHasRoom(action, continuationAgentId, kind)) {
+          seenAgents.add(continuationAgentId);
+          continue;
+        }
+        const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
+        if (slot.heldUntil) { await deferRefusedContinuation(action); continue; }
+        const run = await wake(continuationAgentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "issue_recovery_action_restored",
+          idempotencyKey: `execution-reconciliation:${action.id}`,
+          payload: { issueId: task.id, recoveryActionId: action.id },
+          requestedByActorType: "system",
+          requestedByActorId: "execution-recovery",
+          contextSnapshot: {
+            issueId: task.id,
+            taskId: task.id,
+            recoveryActionId: action.id,
+            previousRunId: decision.runId,
+            retryOfRunId: decision.runId,
+            forceFreshSession: true,
+            wakeReason: "issue_recovery_action_restored",
+            source: "execution.reconciled",
+            ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"
+              ? { freshContinuationIsolation: action.id } : {}),
+          },
+        }).catch(async error => { await slot.release(); throw error; });
+        seenAgents.add(continuationAgentId);
+        if (!run) {
+          await slot.release();
+          await deferRefusedContinuation(action);
+          continue;
+        }
+        admittedByCompany.set(action.companyId, (admittedByCompany.get(action.companyId) ?? 0) + 1);
         await db.transaction(async (tx) => {
           await tx
             .update(heartbeatRuns)
@@ -531,15 +747,25 @@ export async function deliverReconciledExecutions(
               )}::jsonb`,
             })
             .where(pendingDecision);
+          await settleCoalescedFreshContinuationHolds(tx as unknown as Db, { companyId: action.companyId, primaryId: action.id,
+            delivery: "delivered", continuationRunId: run.id });
+          if (fresh)
+            await foldWaitingRetriesIntoContinuation(tx as unknown as Db, { companyId: action.companyId, issueId: task.id, runId: run.id,
+              sourceRunId: decision.runId });
         });
-    } catch {
-      logger.warn(
-        { recoveryActionId: action.id },
-        "Reconciled execution continuation remains pending for retry",
-      );
+      } catch {
+        if (continuationAgentId) seenAgents.add(continuationAgentId);
+        await deferRefusedContinuation(action).catch(() => undefined);
+        logger.warn(
+          { recoveryActionId: action.id },
+          "Reconciled execution continuation remains pending for retry",
+        );
+      }
     }
   }
 }
+
+type ContinuationClass = "fresh" | "backlog";
 
 const supersedingWorkspaceHold = alias(issueRecoveryActions, "superseding_workspace_hold");
 
@@ -587,6 +813,8 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
         sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
         inArray(issueRecoveryActions.status, ["active", "escalated"]),
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
+        // A fresh continuation that backed off is checked again when due.
+        freshContinuationCheckDue(new Date()),
         or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), and(
           eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativePhase, "terminal_failure"),
           eq(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.nextAttemptAt),
@@ -594,7 +822,7 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
           sql`${issueRecoveryActions.wakePolicy}->>'runId' = ${heartbeatRuns.id}::text`,
           exists(supersedingNativeWorkspaceHold(db, { companyId: heartbeatRuns.companyId,
             issueId: issueRecoveryActions.sourceIssueId, runId: heartbeatRuns.id })),
-        )),
+        ), nativeInterruptionHold()),
         inArray(heartbeatRuns.status, [
           "failed",
           "timed_out",
@@ -677,6 +905,7 @@ export async function settleUnrecoverableExecutions(
   for (const { action: candidate } of candidates) {
     const runId = candidate.evidence.runId;
     if (typeof runId !== "string") continue;
+    const goneControllerBootId = await provenGoneLegacyControllerBootId(db, candidate.companyId, runId).catch(() => null);
     try {
       await db.transaction(async (tx) => {
         await tx.execute(
@@ -731,15 +960,15 @@ export async function settleUnrecoverableExecutions(
         )
           return;
         if (!EXECUTION_RECONCILIATION_CAUSES.includes(action.cause as (typeof EXECUTION_RECONCILIATION_CAUSES)[number])) {
-          if (run.runtimeMode !== "native" || run.nativePhase !== "terminal_failure"
-            || coordinator?.phase !== "terminal_failure" || coordinator.leaseOwner || coordinator.resultId
-            || coordinator.nextAttemptAt || coordinator.failureDetail?.successorRunId
-            || action.wakePolicy?.kind !== "resume_native_run" || action.wakePolicy.runId !== run.id) return;
-          const [hold] = await supersedingNativeWorkspaceHold(tx as unknown as Db, {
+          const resumeHold = run.runtimeMode === "native" && run.nativePhase === "terminal_failure"
+            && coordinator?.phase === "terminal_failure" && !coordinator.leaseOwner && !coordinator.resultId
+            && !coordinator.nextAttemptAt && !coordinator.failureDetail?.successorRunId
+            && action.wakePolicy?.kind === "resume_native_run" && action.wakePolicy.runId === run.id;
+          const [hold] = resumeHold ? await supersedingNativeWorkspaceHold(tx as unknown as Db, {
             companyId: run.companyId, issueId: task.id, runId: run.id,
-          }).limit(1).for("update");
-          if (!hold) return;
-          await notifyExecutionRunWork(tx, { companyId: run.companyId });
+          }).limit(1).for("update") : [];
+          if (!hold) return void await continueNativeInterruption(tx as unknown as Db, { action, run, coordinator, now });
+          await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
           const note = "Exact session recovery stopped. The recorded workspace recovery holds this execution without replaying its actions.";
           await tx.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled",
             resolvedAt: now, updatedAt: now, wakePolicy: null, monitorPolicy: null,
@@ -754,8 +983,16 @@ export async function settleUnrecoverableExecutions(
           return;
         }
         // A legacy executor still holding its controller lease may be unwinding
-        // a Stop and can prove that no adapter started. Let it settle first.
-        if (run.runtimeMode === "legacy" && run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > now) return;
+        // a Stop and can prove that no adapter started. Let it settle first,
+        // unless its recorded process is proven gone (a drained server): then
+        // expire that exact lease so every later preparation check sees it.
+        if (run.runtimeMode === "legacy" && run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > now) {
+          if (goneControllerBootId === null || run.controllerBootId !== goneControllerBootId) return;
+          await tx.update(heartbeatRuns).set({ controllerLeaseExpiresAt: now }).where(and(
+            eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
+            eq(heartbeatRuns.controllerBootId, goneControllerBootId)));
+          run.controllerLeaseExpiresAt = now;
+        }
         // Adoption transfers maintenance to the retained-workspace owner.
         // This compatibility resolver must not close its hold or relabel it
         // as a user repair merely because old return-owner metadata is absent.
@@ -779,8 +1016,22 @@ export async function settleUnrecoverableExecutions(
           !["done", "cancelled"].includes(task.status) &&
           (!task.executionRunId || task.executionRunId === run.id) &&
           (!task.checkoutRunId || task.checkoutRunId === run.id);
+        // Exact recovery is ruled out. Unless the cause is the person's, the
+        // task continues in a fresh run from its last saved work instead of
+        // waiting for a person.
+        // A preparation that never started provider work keeps its own replay
+        // lane, which takes over the settled hold; the held sweep follows it.
+        if (current && !isInterruptedNativePreparationCandidate(run)) {
+          const fresh = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId: run.id,
+            trigger: "recovery_refused", now });
+          if (["continued", "already_continued", "successor_exists"].includes(fresh.kind)) return;
+          if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending") {
+            await recordFreshContinuationCheck(tx as unknown as Db, { companyId: task.companyId, actionId: action.id }, fresh, now);
+            return;
+          }
+        }
         const note = executionRecoverySettlementNote({ current, cause: action.cause,
-          workspaceRestoreFailed: hasWorkspaceRestoreFailure(run.resultJson) });
+          workspaceRestoreFailed: hasWorkspaceRestoreFailure(run.resultJson), trigger: action.evidence.trigger });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: task.companyId, issueId: task.id });
         let nativeFailureBlock = action.evidence.nativeFailureBlock;
         let nativeBootstrapFailureBlock = action.evidence.nativeBootstrapFailureBlock;
@@ -800,6 +1051,7 @@ export async function settleUnrecoverableExecutions(
               updatedAt: now,
             })
             .where(eq(issues.id, task.id)).returning();
+          await emitSystemTaskBlockedAfterCommit(tx, projected!, task.status);
           // Only a transition owned by this failure grants a recovery receipt.
           // An already-blocked task may have a separate human/dependency hold.
           if (task.status !== "blocked" && run.runtimeMode === "native") {
@@ -852,7 +1104,7 @@ export async function settleUnrecoverableExecutions(
             replay: "not_authorized",
           },
         });
-        await notifyExecutionRunWork(tx, { companyId: run.companyId });
+        await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
         await tx
           .update(heartbeatRuns)
           .set({ executionStatusDeliveryId: randomUUID() })
@@ -882,4 +1134,7 @@ export async function settleUnrecoverableExecutions(
       );
     }
   }
+  // Tasks already held by settled records (including those older releases
+  // saved) continue from their saved work on this worker too.
+  await continueHeldExecutions(db, now);
 }

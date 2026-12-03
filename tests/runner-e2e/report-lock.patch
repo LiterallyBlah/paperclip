@@ -1,8 +1,8 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index d5eb70178..c0082817b 100644
+index 00d8bcd00..6f2922e70 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -8064,6 +8064,7 @@ packages:
+@@ -8285,6 +8285,7 @@ packages:
  
    opencode-ai@1.18.34:
      resolution: {integrity: sha512-9WUS2T0t4HHDVzXvuwTHF0nvhXvZ9mQ0r+ozCvKdJu0LVoQpOzqAW4qWTC3ygNc5Oedcc7j+Oct24JYlQYnySA==}

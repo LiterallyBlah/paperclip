@@ -28,8 +28,12 @@ const pureBuiltins = new Set(["assert", "assert/strict", "path", "path/posix", "
 // following local imports even for these files; helper changes affect all tests.
 const reviewedSetup = new Map([
   ["server/src/__tests__/setup-supertest.ts", {
-    hash: "707f173c137f0433a5310ecef46347fb9c431a198dccd741c80a51fd0303d21b",
+    hash: "0de82844a84693afeffb3a823b84382df691511b67e2b37fb1f97b3a957f4c12",
     external: ["supertest/lib/test.js"],
+  }],
+  ["server/src/services/instance-settings-cache.ts", {
+    hash: "d5535ee52e7a8e2c776534a67912a30632ed79e6adf7a0a6929844244d387ff5",
+    external: ["drizzle-orm", "drizzle-orm/pg-core", "@paperclipai/db/work-signals"],
   }],
   ["server/src/__tests__/helpers/isolated-test-home.ts", {
     hash: "a294b9be3502b32ceca8b7364b033630bf75d9b39895a4deb6df72a5efc09d7c",
