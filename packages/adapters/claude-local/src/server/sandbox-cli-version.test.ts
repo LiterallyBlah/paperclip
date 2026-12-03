@@ -55,7 +55,7 @@ async function fixture(version: string, installer = "success") {
       },
     },
   };
-  return { target, receipt, input: { runId: "version-fixture", command: "claude", target, cwd: root, env, timeoutSec: 10, graceSec: 1, minimumVersion: "2.1.280" } };
+  return { target, receipt, input: { runId: "version-fixture", command: "claude", target, cwd: root, env, timeoutSec: 10, graceSec: 1, retryDelayMs: 0, minimumVersion: "2.1.280" } };
 }
 
 describe("managed sandbox Claude CLI compatibility", () => {

@@ -147,6 +147,7 @@ describe("claude CLI model compatibility check", () => {
     runAdapterExecutionTargetProcess
       .mockResolvedValueOnce({ ...response, exitCode: 0, stdout: "2.1.263 (Claude Code)\n" })
       .mockResolvedValueOnce({ ...response, exitCode: 1, stdout: "" })
+      .mockResolvedValueOnce({ ...response, exitCode: 1, stdout: "" })
       .mockResolvedValueOnce({ ...response, exitCode: 0, stdout: "2.1.280 (Claude Code)\n" });
     maybeRunSandboxInstallCommand.mockResolvedValueOnce(null).mockResolvedValueOnce({
       code: "claude_install_command_run", level: "info", message: "Installed compatible Claude runtime.",
@@ -179,7 +180,8 @@ describe("claude CLI model compatibility check", () => {
       detail: "The package installation could not reach the registry." }));
     expect(result.checks).toContainEqual(expect.objectContaining({ code: "claude_cli_version_incompatible" }));
     expect(JSON.stringify(result)).not.toContain("registry-secret");
-    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(2);
+    // Version probe of the original CLI, then the prepared-path probe and its one retry.
+    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(3);
   });
 
   it.each([
