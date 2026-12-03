@@ -151,6 +151,14 @@ The fork migrations are renumbered after upstream's `0499` with **byte-identical
 
 Locally, `packages/db` `check:migrations` needs `--base v2026.1202.0` (the fork's `origin/master` mirror is stale). In CI, the `policy` job's lockfile rule fails on any vendor merge, because the merge has to carry upstream's lockfiles; that failure is expected for a base move. `tests/runner-e2e/report-lock.{json,patch}` are re-pinned to the merged lock with the opencode-ai `cpu` correction, as in BLA-4810.
 
+## Fork-only fixes on the v2026.1202.0 line
+
+Policy as above: search upstream first, carry the patch until an upstream release that fixes it becomes our base.
+
+| Patch | Problem | Vendor change that replaces it | Retire when |
+| --- | --- | --- | --- |
+| `bla7926-inbox-historical-questions` (BLA-7926 / BLA-7929) | In 2026.1202 the attention feed filters interactions with `activeIssueInteractionCondition()`, which includes `historicalQuestionCondition()`. A pending `ask_user_questions` card leaves every inbox view, the badge and the view counts as soon as any user-authored comment lands on its task, although nobody answered it (relayed "From FirstMate:" comments are stored under the board user). Fix: `attention.ts` uses `inboxActiveInteractionCondition()` (`issue-question-context.ts`): only deferral (`dismissedAt` on a deferrable request) and the optional-proposal kinds remove a pending card. Agent wake, task question context, display status, the closed-issue sweep, the task Mine list (`pendingUserRequestRowCondition`) and the native runtime keep the upstream predicate. Test: `attention-current-cards.test.ts` "keeps a pending question in the inbox after a later board-user comment…"; the upstream "lists only current interactions" test now expects the historical question in the list and not in Mine. | None yet. Upstream issue drafted, not filed: the `inbox-diagnosis` document on BLA-7926. | Upstream keeps unanswered questions in the inbox (or shows them in an explicit "older" section) in a release we take as base. |
+
 ## Carried open upstream PRs
 
 Ported from open upstream PRs ahead of an upstream release. Retire a row when upstream merges the PR and a release that contains it becomes our base; then drop the local commits in favour of the upstream ones.

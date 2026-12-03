@@ -47,6 +47,21 @@ export function historicalQuestionCondition() {
   )))`;
 }
 
+/**
+ * Fork (BLA-7926): the inbox keeps a pending card until it is answered,
+ * deferred (`dismissedAt`), cancelled or expired. A later human comment is not
+ * an answer, so unlike `activeIssueInteractionCondition` this omits
+ * `historicalQuestionCondition`. The optional-proposal kinds that predicate
+ * excludes are excluded here too. Agent wake, question context and status
+ * logic keep using `activeIssueInteractionCondition`.
+ */
+export function inboxActiveInteractionCondition() {
+  return and(
+    sql`not ${deferredInteractionCondition()}`,
+    sql`${issueThreadInteractions.kind} not in ('suggest_routine', 'propose_responsibility_bar', 'propose_automation', 'propose_dashboard_changes')`,
+  )!;
+}
+
 /** One predicate for completion feedback, waiting, and status arbitration. */
 export function activeIssueInteractionCondition(input: {
   runId?: string | null;
