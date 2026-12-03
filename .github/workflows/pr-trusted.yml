@@ -818,7 +818,9 @@ jobs:
       - name: Validate every planned suite result
         env:
           FULL_CI: ${{ needs.gate.outputs.full_ci }}
-          CI_PLAN: ${{ needs.test_selection.outputs.plan || needs.gate.outputs.plan }}
+          # Only what this check reads: the full plan lists every changed file
+          # and exceeds the 128 KB per-variable exec limit on a large merge (fork, BLA-7676).
+          CI_PLAN: ${{ (needs.test_selection.outputs.plan || needs.gate.outputs.plan) && format('{{"version":{0},"testSelection":{1},"jobs":{2}}}', fromJSON(needs.test_selection.outputs.plan || needs.gate.outputs.plan).version, (fromJSON(needs.test_selection.outputs.plan || needs.gate.outputs.plan).testSelection && 'true' || 'false'), toJSON(fromJSON(needs.test_selection.outputs.plan || needs.gate.outputs.plan).jobs)) || '' }}
           # Results only: toJSON(needs) repeats every job output (the CI plan
           # among them) and exceeds the exec limit on a large merge (fork, BLA-7676).
           CI_RESULTS: ${{ format('{{"gate":{{"result":"{0}"}},"test_selection":{{"result":"{1}"}},"policy":{{"result":"{2}"}},"typecheck_release_registry":{{"result":"{3}"}},"general_tests":{{"result":"{4}"}},"verify_paperclip_runner":{{"result":"{5}"}},"build":{{"result":"{6}"}},"docker_context_integrity":{{"result":"{7}"}},"sandbox_provider_tests":{{"result":"{8}"}},"verify_serialized_server":{{"result":"{9}"}},"canary_dry_run":{{"result":"{10}"}},"verify_runner_e2e_support":{{"result":"{11}"}}}}', needs.gate.result, needs.test_selection.result, needs.policy.result, needs.typecheck_release_registry.result, needs.general_tests.result, needs.verify_paperclip_runner.result, needs.build.result, needs.docker_context_integrity.result, needs.sandbox_provider_tests.result, needs.verify_serialized_server.result, needs.canary_dry_run.result, needs.verify_runner_e2e_support.result) }}
@@ -1806,7 +1808,9 @@ jobs:
       - name: Validate every planned suite result
         env:
           FULL_CI: ${{ needs.gate.outputs.full_ci }}
-          CI_PLAN: ${{ needs.gate.outputs.plan }}
+          # Only what this check reads: the full plan lists every changed file
+          # and exceeds the 128 KB per-variable exec limit on a large merge (fork, BLA-7676).
+          CI_PLAN: ${{ (needs.gate.outputs.plan) && format('{{"version":{0},"testSelection":{1},"jobs":{2}}}', fromJSON(needs.gate.outputs.plan).version, 'false', toJSON(fromJSON(needs.gate.outputs.plan).jobs)) || '' }}
           # Results only: toJSON(needs) repeats every job output (the CI plan
           # among them) and exceeds the exec limit on a large merge (fork, BLA-7676).
           CI_RESULTS: ${{ format('{{"gate":{{"result":"{0}"}},"policy":{{"result":"{1}"}},"e2e_shards":{{"result":"{2}"}}}}', needs.gate.result, needs.policy.result, needs.e2e_shards.result) }}
