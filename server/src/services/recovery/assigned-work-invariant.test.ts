@@ -310,6 +310,16 @@ describe("standing event inbox (BLA-7912)", () => {
     }
   });
 
+  it("does not change a live run, a pending intent or the settling grace", () => {
+    expect(evaluateAssignedWork(facts({ issue: marked, latestRun: quiet,
+      activeRuns: [{ id: "r", status: "running", scheduledRetryAt: null, owner: "alive" }] }), now))
+      .toEqual({ kind: "ok", clause: "live_run", runId: "r" });
+    expect(evaluateAssignedWork(facts({ issue: marked, latestRun: quiet, pendingWakes: 1 }), now))
+      .toEqual({ kind: "ok", clause: "pending_intent", intent: "queued_wake" });
+    expect(evaluateAssignedWork(facts({ issue: marked, latestRun: { ...quiet, finishedAt: ago(1_000) } }), now))
+      .toMatchObject({ kind: "settling" });
+  });
+
   it("a marked blocked inbox, or one that never ran, is not exempted", () => {
     expect(evaluateAssignedWork(facts({ issue: { ...marked, status: "blocked", blockedTransitionAt: ago(HOUR) }, latestRun: quiet }), now))
       .toMatchObject({ kind: "violation" });
