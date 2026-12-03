@@ -8,10 +8,13 @@ import {
   classifyPullRequest,
   findDependabotLockCommit,
   findMergedDependabotPull,
+  findVendorMerge,
   isDependabotCommit,
   isGitHubSignedCommit,
   LOCKFILES,
+  parseUpstreamTags,
   PROVIDER_LOCKFILES,
+  REPORT_LOCK_FILES,
 } from '../lockfile-trust.mjs';
 
 const repo = 'paperclipai/paperclip';
@@ -161,7 +164,7 @@ test('trusts only merge commits that GitHub created and signed', () => {
 });
 
 // Run the `pr` command against a real git history, with a stub `gh` that lists the PR commits.
-function runPrCheck(build) {
+function runPrCheck(build, extraEnv = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'lockfile-trust-'));
   try {
     const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
@@ -176,7 +179,7 @@ function runPrCheck(build) {
     };
     git('init', '-q');
     const baseSha = commit('base', { 'pnpm-lock.yaml': 'lock: base\n', 'package.json': '{}\n' });
-    const { author, commits } = build(commit);
+    const { author, commits, env = {} } = build(commit, git);
     const bin = path.join(root, '.bin');
     execFileSync('mkdir', [bin]);
     writeFileSync(path.join(bin, 'gh'), '#!/bin/sh\nprintf "%s\\n" "$GH_STUB_OUTPUT"\n');
@@ -187,7 +190,8 @@ function runPrCheck(build) {
       cwd: root, encoding: 'utf8',
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_OUTPUT: output, GITHUB_REPOSITORY: repo,
         PR_NUMBER: '7', BASE_SHA: baseSha, HEAD_SHA: git('rev-parse', 'HEAD'), PR_AUTHOR: author, HEAD_REPO: repo,
-        HEAD_REF: 'dependabot/npm_and_yarn/zod', GH_STUB_OUTPUT: commits.map((entry) => JSON.stringify(entry)).join('\n') },
+        HEAD_REF: 'dependabot/npm_and_yarn/zod', GH_STUB_OUTPUT: commits.map((entry) => JSON.stringify(entry)).join('\n'),
+        ...extraEnv, ...env },
     });
     return { status: result.status, stdout: result.stdout, output: readFileSync(output, 'utf8') };
   } finally {
@@ -373,4 +377,114 @@ test('the policy step fails when the loaded policy exits without reporting a wri
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// Vendor merges: a fork merging a new upstream release carries upstream's lockfiles.
+const fork = 'LiterallyBlah/paperclip';
+const vendorBase = { author: 'maintainer', headRepo: fork, baseRepo: fork, headRef: 'bla-upstream-merge', dependabotLockCommits: {} };
+const vendorMerge = { mergeSha: 'm1', tagCommit: 't1', tag: 'v2026.1202.0' };
+const vendorPaths = [...LOCKFILES, ...REPORT_LOCK_FILES, 'server/src/index.ts'];
+
+test('allows a collaborator vendor merge of an upstream release to change lock content', () => {
+  for (const authorPermission of ['admin', 'write']) {
+    const result = classifyPullRequest({ ...vendorBase, changedPaths: vendorPaths, authorPermission, vendorMerge });
+    assert.equal(result.allowed, true, authorPermission);
+    assert.equal(result.writer, 'vendor-merge');
+    assert.match(result.reason, /v2026\.1202\.0/);
+  }
+});
+
+test('blocks a hand-edited lockfile on a normal collaborator branch', () => {
+  const result = classifyPullRequest({ ...vendorBase, changedPaths: ['pnpm-lock.yaml'], authorPermission: 'admin', vendorMerge: null });
+  assert.equal(result.allowed, false);
+  assert.equal(result.writer, 'none');
+});
+
+test('blocks a vendor merge from a fork or from an author without write access', () => {
+  const fromFork = classifyPullRequest({ ...vendorBase, headRepo: 'someone/paperclip', changedPaths: vendorPaths,
+    authorPermission: 'admin', vendorMerge });
+  assert.equal(fromFork.allowed, false);
+  for (const authorPermission of [null, 'read', 'triage', 'none']) {
+    const result = classifyPullRequest({ ...vendorBase, changedPaths: vendorPaths, authorPermission, vendorMerge });
+    assert.equal(result.allowed, false, String(authorPermission));
+  }
+});
+
+test('reads upstream release tags from ls-remote, peeling annotated tags to their commit', () => {
+  const tags = parseUpstreamTags([
+    'aaa\trefs/tags/v2026.1202.0',
+    'bbb\trefs/tags/v2026.1117.0',
+    'ccc\trefs/tags/v2026.1117.0^{}',
+    'ddd\trefs/tags/canary-1',
+    'eee\trefs/heads/master',
+  ].join('\n'));
+  assert.deepEqual([...tags.entries()].sort(), [['aaa', 'v2026.1202.0'], ['ccc', 'v2026.1117.0']]);
+});
+
+test('finds a vendor merge only when the second parent is a new upstream release tag', () => {
+  const upstreamTags = new Map([['tag1', 'v2026.1202.0'], ['old', 'v2026.1117.0']]);
+  const inBase = (sha) => sha === 'old';
+  assert.deepEqual(findVendorMerge({ merges: [{ sha: 'm1', parents: ['p', 'tag1'] }], upstreamTags, inBase }),
+    { mergeSha: 'm1', tagCommit: 'tag1', tag: 'v2026.1202.0' });
+  // Second parent is not a tagged upstream commit (a feature branch, or the base branch).
+  assert.equal(findVendorMerge({ merges: [{ sha: 'm1', parents: ['p', 'feature'] }], upstreamTags, inBase }), null);
+  // The tag is the first parent, not the merged-in side.
+  assert.equal(findVendorMerge({ merges: [{ sha: 'm1', parents: ['tag1', 'p'] }], upstreamTags, inBase }), null);
+  // The release is already in the base branch, so the merge brings nothing new from upstream.
+  assert.equal(findVendorMerge({ merges: [{ sha: 'm1', parents: ['p', 'old'] }], upstreamTags, inBase }), null);
+  // Octopus merges are not vendor merges.
+  assert.equal(findVendorMerge({ merges: [{ sha: 'm1', parents: ['p', 'tag1', 'x'] }], upstreamTags, inBase }), null);
+});
+
+// Build an upstream repository with a release tag and an untagged commit, then a fork PR that merges one of them.
+function runVendorMergeCheck({ mergeTagged, permission = 'admin', handEdit = false }) {
+  const upstream = mkdtempSync(path.join(tmpdir(), 'lockfile-upstream-'));
+  try {
+    const ug = (...args) => execFileSync('git', args, { cwd: upstream, encoding: 'utf8' }).trim();
+    ug('init', '-q');
+    return runPrCheck((commit, git) => {
+      const forkBase = git('rev-parse', 'HEAD');
+      // Upstream history starts from the shared base.
+      ug('fetch', '-q', git('rev-parse', '--show-toplevel'), `${forkBase}:refs/heads/main`);
+      ug('checkout', '-q', 'main');
+      const upCommit = (msg, files) => {
+        for (const [file, contents] of Object.entries(files)) {
+          mkdirSync(path.dirname(path.join(upstream, file)), { recursive: true });
+          writeFileSync(path.join(upstream, file), contents);
+        }
+        ug('add', '.');
+        ug('-c', 'user.name=up', '-c', 'user.email=up@example.invalid', 'commit', '-qm', msg);
+        return ug('rev-parse', 'HEAD');
+      };
+      upCommit('release', { 'pnpm-lock.yaml': 'lock: upstream release\n' });
+      ug('-c', 'user.name=up', '-c', 'user.email=up@example.invalid', 'tag', '-a', '-m', 'release', 'v2026.1202.0');
+      const untagged = upCommit('wip', { 'pnpm-lock.yaml': 'lock: upstream wip\n' });
+      git('fetch', '-q', upstream, 'main', '--tags');
+      const second = mergeTagged ? git('rev-parse', 'v2026.1202.0^{commit}') : untagged;
+      git('-c', 'user.name=maintainer', '-c', 'user.email=m@example.invalid', 'merge', '-q', '--no-ff', '-X', 'theirs', '-m', 'vendor merge', second);
+      if (handEdit) commit('maintainer', { 'pnpm-lock.yaml': 'lock: fork fix-up\n' });
+      return { author: 'maintainer', commits: [], env: { UPSTREAM_REMOTE: upstream, GH_STUB_OUTPUT: permission, HEAD_REF: 'bla-upstream-merge' } };
+    });
+  } finally {
+    rmSync(upstream, { recursive: true, force: true });
+  }
+}
+
+test('pr command admits a collaborator merge of an upstream release tag, with later fix-ups', () => {
+  const result = runVendorMergeCheck({ mergeTagged: true, handEdit: true });
+  assert.equal(result.status, 0, result.stdout);
+  assert.match(result.output, /^writer=vendor-merge$/m);
+  assert.match(result.stdout, /upstream release v2026\.1202\.0/);
+});
+
+test('pr command blocks a merge whose second parent is not an upstream release tag', () => {
+  const result = runVendorMergeCheck({ mergeTagged: false });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.output, /^writer=none$/m);
+});
+
+test('pr command blocks an upstream release merge opened by an author without write access', () => {
+  const result = runVendorMergeCheck({ mergeTagged: true, permission: 'read' });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.output, /^writer=none$/m);
 });
