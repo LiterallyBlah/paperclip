@@ -2439,11 +2439,16 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const terminalIds = [...terminalCandidates.keys()];
       // Upstream #21159: a summary-only read does not need the blocked-work graph.
       // Fork BLA-227 F1: the graph is read inside the viewer's read boundary.
+      // The terminal-blocker facts only word the card (whyNow, the unblock
+      // description); the count and the dismissal fingerprint ({ state }) do
+      // not read them, so a summary-only read skips them as well.
       const [blockedWork, terminalFacts] = await Promise.all([
         summaryOnly
           ? Promise.resolve(new Map<string, Set<string>>())
           : blockedWorkMap(db, companyId, terminalIds, readCondition),
-        terminalBlockerFactsMap(db, companyId, terminalIds),
+        summaryOnly
+          ? Promise.resolve(new Map<string, TerminalBlockerFacts>())
+          : terminalBlockerFactsMap(db, companyId, terminalIds),
       ]);
       for (const [terminalIssueId, candidate] of terminalCandidates) {
         const blockedTaskCount = new Set([

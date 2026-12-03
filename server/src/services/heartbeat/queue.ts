@@ -12,7 +12,7 @@ import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, reche
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
-import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
+import { ISSUE_CONTINUATION_NEEDED_WAKE_REASON, QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
@@ -4286,7 +4286,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A settled no-replay hold blocks only replay of its lost run. New
           // input that does not continue that run is admitted normally.
           const admittedWake = { wakeId: executionWaitRequestId ?? null,
-            sourceRunIds: replaySourceRunIds(enrichedContextSnapshot, payload, { failedRunId: opts.failedRunId }) };
+            sourceRunIds: replaySourceRunIds(enrichedContextSnapshot, payload, { failedRunId: opts.failedRunId }),
+            continuesTask: reason === ISSUE_CONTINUATION_NEEDED_WAKE_REASON && opts.requestedByActorType !== "user"
+              && !taskRetryActorId && !wakeCommentId && !durableRequest };
           const recovery = await prepareRecovery({
             replayAdmission: {
               agentId, wake: admittedWake,

@@ -58,7 +58,9 @@ describe("native SSH deliverable output budget", () => {
   });
 
   it("still delivers every byte when SSH consumes the upload", async () => {
-    await writeFile(join(root, "ssh"), `#!${process.execPath}\nconst chunks = [];\nprocess.stdin.on('data', chunk => chunks.push(chunk));\nprocess.stdin.on('end', () => { const wire = Buffer.concat(chunks); const end = wire.indexOf(10); if (end < 0) process.exit(1); process.stdout.write(require('node:crypto').createHash('sha256').update(wire.subarray(end + 1)).digest('hex')); });\n`);
+    // The private SSH launch frame carries the command stdin inside one JSON
+    // line and keeps the channel open afterwards (EOF means transport loss).
+    await writeFile(join(root, "ssh"), `#!${process.execPath}\nlet wire = Buffer.alloc(0);\nprocess.stdin.on('data', chunk => { wire = Buffer.concat([wire, chunk]); const end = wire.indexOf(10); if (end < 0) return; const frame = JSON.parse(wire.subarray(0, end).toString('utf8')); process.stdout.write(require('node:crypto').createHash('sha256').update(frame.stdin, 'utf8').digest('hex'), () => process.exit(0)); });\nprocess.stdin.on('end', () => process.exit(1));\n`);
     const stdin = "synthetic upload bytes\0".repeat(32_768);
     const result = await createRunner().execute({ command: "node", args: ["unused"], stdin, timeoutMs: 5000 });
     expect(result.exitCode).toBe(0);

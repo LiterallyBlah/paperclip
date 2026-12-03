@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { expect, it } from "vitest";
-import { nodeLauncher, sshLaunchFrame } from "./ssh-launch.js";
+import { nodeLauncher, sshLaunchCommand, sshLaunchFrame } from "./ssh-launch.js";
 
 it("Node-only SSH hosts preserve private env and command stdin", async () => {
   const input = "first\n雪\u0000last";
@@ -27,4 +27,23 @@ it.each(["disconnect", "timeout"])("Node-only SSH hosts kill TERM-resistant grou
   expect(code).not.toBe(0);
   const pid = Number(output.split(" ")[0]);
   expect(() => process.kill(pid, 0)).toThrow();
+});
+
+// A command that exits on its own must leave a nohup-detached child (the ACP
+// process-session and sandbox callback bridges launch this way) running, like a
+// plain SSH exec; only timeout, disconnect or a signal stops the whole group.
+it.each(["python3", "node"])("the %s launcher leaves a detached child running after a clean exit", async launcher => {
+  const child = launcher === "node"
+    ? spawn(process.execPath, ["-e", nodeLauncher], { stdio: ["pipe", "pipe", "pipe"] })
+    : spawn("sh", ["-c", sshLaunchCommand()], { stdio: ["pipe", "pipe", "pipe"] });
+  let output = "";
+  child.stdout.on("data", c => { output += c; });
+  child.stdin.write(sshLaunchFrame({ command: "sh", args: ["-c", "nohup sleep 30 >/dev/null 2>&1 </dev/null & echo $!"], env: {}, graceSec: 0.05 }));
+  const [code] = await once(child, "close");
+  expect(code).toBe(0);
+  const pid = Number(output.trim());
+  try {
+    await new Promise(r => setTimeout(r, 200));
+    expect(() => process.kill(pid, 0)).not.toThrow();
+  } finally { try { process.kill(pid, "SIGKILL"); } catch {} }
 });

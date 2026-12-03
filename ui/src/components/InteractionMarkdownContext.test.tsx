@@ -307,7 +307,9 @@ describe("Markdown decision context on the task page (task chat)", () => {
     expect(prompt).toBeTruthy();
     expectRenderedContext(prompt);
     expect(prompt.className).not.toContain("font-medium");
-    const help = prompt.parentElement!.querySelector<HTMLElement>(":scope > div:not([id])");
+    // Upstream v2026.1202.0 wraps the prompt in a focusable line; the help text
+    // is that wrapper's sibling.
+    const help = prompt.parentElement!.parentElement!.querySelector<HTMLElement>(":scope > div:not([id]):not([tabindex])");
     expect(help?.querySelector("strong")?.textContent).toBe("one");
 
     const radio = host.querySelector<HTMLButtonElement>('[role="radio"][id$="-storage-shared"]')!;

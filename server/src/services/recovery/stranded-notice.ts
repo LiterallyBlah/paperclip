@@ -353,7 +353,10 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     presentation: systemNoticePresentation({ tone: seed?.tone ?? "danger", title }),
     metadata: {
       version: 1,
+      // Fork (BLA-7676): an ownerless quota stranding has no monitor to resume
+      // it, so it is the board's decision even when no run carries the code.
       recoveryResponsibility: input.recoveryCause === "configuration_incomplete" ||
+        (input.recoveryCause === "provider_quota" && !input.recoveryOwner) ||
         ["provider_quota", "claude_auth_required", "acpx_auth_required"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,

@@ -1359,7 +1359,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       routingPolicy: "board_escalation_no_takeover_v1" });
     const notices = await db.select().from(issueComments).where(and(
       eq(issueComments.issueId, sourceIssue.id), eq(issueComments.authorType, "system")));
-    expect(JSON.stringify(notices.map((notice) => notice.metadata))).toContain("Board decision required");
+    // Upstream's plain owner wording; the notice must be shown to the board, not filed as system work.
+    expect(JSON.stringify(notices.map((notice) => notice.metadata))).toContain("Waiting for you");
+    expect(notices.map((notice) => (notice.metadata as { recoveryResponsibility?: string } | null)?.recoveryResponsibility))
+      .toEqual(["user"]);
   });
 
   it("schedules another provider-quota monitor after a prior quota monitor fired", async () => {

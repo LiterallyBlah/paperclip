@@ -2831,7 +2831,7 @@ export function recoveryService(
     });
     // Only a quota wait with a return owner is owned by the system monitor.
     // Without one, nobody resumes it automatically: the board owns it, as its
-    // notice ("Board decision required") and recovery event both say.
+    // notice ("Waiting for you", shown to the board) and recovery event both say.
     const isProviderQuotaWait = recoveryCause === "provider_quota" && Boolean(routing.returnOwnerAgentId);
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
     const now = new Date();

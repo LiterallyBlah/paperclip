@@ -461,13 +461,6 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         companyId: claims.company_id,
         agentId: claims.sub,
       });
-      // A run-bound JWT carries the run's authority, so it ends when the run
-      // is gone or finished beyond the grace, on every method.
-      const runRevocation = agentRunAuthenticationRevoked(identityRun);
-      if (runRevocation) {
-        _res.status(401).json(runRevocation);
-        return;
-      }
       if (agentRunWritesRevoked(identityRun)
         && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
         const conversation = identityRun?.contextSnapshot?.conversationMode === true;
@@ -477,6 +470,14 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         }
         _res.status(403).json({ error: conversation ? "This conversation turn was cancelled" : "This run was cancelled",
           code: conversation ? "conversation_turn_cancelled" : "agent_run_cancelled" });
+        return;
+      }
+      // A run-bound JWT carries the run's authority, so it ends when the run
+      // is gone or finished beyond the grace, on every method. Upstream's
+      // cancelled/superseded write refusal above keeps its 403 codes first.
+      const runRevocation = agentRunAuthenticationRevoked(identityRun);
+      if (runRevocation) {
+        _res.status(401).json(runRevocation);
         return;
       }
       if (identityRun) {

@@ -97,15 +97,26 @@ describe("cancelled, never-started run: no legacy-execution hold", () => {
     expect((await f.wakes()).map(w => w.reason)).toEqual(["issue_disposition_repair"]);
   });
 
-  it("regression: a repair run that started and was then cancelled still gets the no-replay hold and block", async () => {
+  // Upstream v2026.1202.0's fresh-continuation fallback (#21336, #21348, #21394)
+  // settles the no-replay hold of an unfinished run in the same pass: the task
+  // continues in one fresh run from saved work and the lost run is never
+  // replayed. The hold is still opened for a run that may have acted; it is no
+  // longer left blocking the task for the board.
+  function expectSettledByFreshContinuation(hold: typeof issueRecoveryActions.$inferSelect, runId: string) {
+    expect(hold).toMatchObject({ kind: "active_run_watchdog", fingerprint: `legacy-execution:${runId}`, status: "resolved",
+      outcome: "restored", ownerType: "system", resolutionNote: "continued_fresh_from_last_saved" });
+    expect((hold.evidence as Record<string, any>).freshContinuation).toMatchObject({ sourceRunId: runId });
+    expect((hold.evidence as Record<string, any>).freshContinuationSettlement).toMatchObject({ sourceRunId: runId, replay: "none" });
+  }
+
+  it("regression: a repair run that started and was then cancelled still gets the no-replay hold, settled without replay", async () => {
     for (const marked of [true, false]) {
       const f = await fixture({ marked, started: true });
       await f.sweep();
       const holds = await f.holds();
       expect(holds).toHaveLength(1);
-      expect(holds[0]).toMatchObject({ kind: "active_run_watchdog", ownerType: "board", fingerprint: `legacy-execution:${f.runId}`, status: "resolved", outcome: "blocked" });
-      expect((holds[0].evidence as Record<string, any>).automaticRecovery).toMatchObject({ policy: "preserve_without_replay_v1", replay: "blocked" });
-      expect((await f.issue()).status).toBe("blocked");
+      expectSettledByFreshContinuation(holds[0]!, f.runId);
+      expect((await f.runs()).filter(run => run.retryOfRunId === f.runId)).toHaveLength(0);
     }
   });
 
@@ -113,8 +124,9 @@ describe("cancelled, never-started run: no legacy-execution hold", () => {
     const f = await fixture({ marked: true });
     await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId, agentId: f.agentId, runId: f.runId, action: "issue.updated", entityType: "issue", entityId: f.issueId, details: {} });
     await f.sweep();
-    expect(await f.holds()).toHaveLength(1);
-    expect((await f.issue()).status).toBe("blocked");
+    const holds = await f.holds();
+    expect(holds).toHaveLength(1);
+    expectSettledByFreshContinuation(holds[0]!, f.runId);
   });
 
   it("regression: a never-started cancelled run with a comment it wrote keeps the hold", async () => {

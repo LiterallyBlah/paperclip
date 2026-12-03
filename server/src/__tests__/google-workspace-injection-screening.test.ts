@@ -232,9 +232,15 @@ const support = await getEmbeddedPostgresTestSupport();
       const action = await askFirst(f);
       await expect(f.gateway.approveActionRequest({ companyId: f.company.id, actionRequestId: action.id, actor: { userId: "alice" } }))
         .resolves.toMatchObject({ status: "executed" });
+      const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, action.invocationId));
+      expect(invocation).toMatchObject({ status: "succeeded" });
       const replayed = await f.call("drive__read_file_content");
       expect(replayed).toMatchObject({ status: "replayed" });
-      expect(JSON.stringify(replayed.result)).toContain("Lunch is moved to Thursday");
+      // Fork LR-2 (privacy overlay, tool-result-delivery-slice-h): a read
+      // tool's result content is never persisted, so the approved read's replay
+      // is the content-free marker rather than the document text.
+      expect(replayed.result).toEqual(expect.stringMatching(/^\[content omitted: \d+ bytes\]$/));
+      expect(JSON.stringify(replayed.result)).not.toContain("Lunch is moved to Thursday");
     });
   });
 

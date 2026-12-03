@@ -13,6 +13,11 @@ const TERMINAL_STATUSES = ["failed", "timed_out", "interrupted", "cancelled"];
 const PRE_ADMISSION_STAGES = ["preparing", "dispatching"];
 
 /**
+ * Upstream's isolated fresh continuation (#21336/#21348) is excluded: its
+ * marker prepares and binds the new workspace, so a generic automatic re-run
+ * would drop that isolation. A lost continuation keeps upstream's hold and the
+ * person's Retry starts a new isolated run (BLA-7676).
+ *
  * The dispatch gate commits `phase=admitted` in its own transaction before the
  * legacy adapter can be entered, and nothing writes `required` back. A terminal
  * automation run that still carries the exact `required` tuple therefore never
@@ -30,6 +35,7 @@ export function preAdmissionLostRunPredicate(sourceIssueId: SQL | string): SQL {
     AND ${contextIssueId} = ${sourceIssueId}
     AND (${heartbeatRuns.issueId} IS NULL OR ${heartbeatRuns.issueId} = ${contextIssueId})
     AND ${heartbeatRuns.nativeIssueId} IS NULL
+    AND NOT (coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) ? 'freshContinuationIsolation')
     AND ${heartbeatRuns.wakeupRequestId} IS NOT NULL
     AND ${heartbeatRuns.runnerProfileJson}->${CHAT_CONTROL_RECOVERY_ADMISSION_KEY} = jsonb_build_object(
       'version', 1, 'phase', 'required',
@@ -64,6 +70,7 @@ export function isPreAdmissionLostRunCandidate(run: Run, sourceIssueId: string):
   return run.runtimeMode === "legacy" && TERMINAL_STATUSES.includes(run.status) && run.finishedAt !== null &&
     run.invocationSource === "automation" && run.contextSnapshot?.issueId === sourceIssueId &&
     (run.issueId === null || run.issueId === sourceIssueId) && run.nativeIssueId === null &&
+    run.contextSnapshot?.freshContinuationIsolation == null &&
     readChatControlRecoveryAdmission(run) === "required" &&
     run.processPid === null && run.processGroupId === null && run.processStartedAt === null &&
     (run.executionStage === null || PRE_ADMISSION_STAGES.includes(run.executionStage)) &&

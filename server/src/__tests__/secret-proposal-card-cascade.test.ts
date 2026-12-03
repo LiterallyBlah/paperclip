@@ -329,10 +329,13 @@ describeEmbeddedPostgres("secret proposal card cascade", () => {
       bindingProposalIds: expect.arrayContaining([first.id, second.id, third.id]),
     });
     expect(history.filter((row) => row.action === "secret.proposal.approved")).toHaveLength(4);
-    // One resolution comment for the whole decision.
+    // No per-proposal resolution comments for the decision: upstream #19614's
+    // bound continuation wake carries the card's result to the agent, so the
+    // card path posts no separate "Secret proposal resolution" comment (the
+    // Secrets page path still does).
     const resolutionComments = (await db.select().from(issueComments))
       .filter((row) => row.body.startsWith("Secret proposal resolution"));
-    expect(resolutionComments).toHaveLength(1);
+    expect(resolutionComments).toHaveLength(0);
   });
 
   it("rejecting the one card rejects the secret proposal and all its bindings", async () => {

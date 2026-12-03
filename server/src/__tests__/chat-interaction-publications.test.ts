@@ -1515,7 +1515,9 @@ describeEmbeddedPostgres(
         const service = issueThreadInteractionService(db);
         const interaction = await service.create(
           { id: fixture.issueId, companyId: fixture.companyId },
-          { kind: "request_confirmation", continuationPolicy: "wake_assignee",
+          // Fork: an unaddressed card inherits human_only (board decisions stay
+          // on-card), so the run asks for it explicitly to relay the reply.
+          { kind: "request_confirmation", continuationPolicy: "wake_assignee", resolverPolicy: "human_only",
             payload: { version: 1, prompt: "May I merge both pull requests?" } },
           { agentId: fixture.agentId, runId },
         );

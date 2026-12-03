@@ -1774,11 +1774,14 @@ export function createFreshIssueRunStore(
         : [];
       const replay = readReplayAdmission();
       const replayHolds: ReplayOnlyHold[] = [];
-      const blocked = candidates.length > 0 && checkExecutionBlocker && await getExecutionBlocker(tx, companyId, issueId,
-        replay ? { admittingAgentId: replay.agentId, onReplayOnlyHold: hold => {
+      // Pass replay options only when a replay admission is in play, so the
+      // plain upstream call shape (tx, companyId, issueId) is unchanged.
+      const blocked = candidates.length > 0 && checkExecutionBlocker && await (replay
+        ? getExecutionBlocker(tx, companyId, issueId, { admittingAgentId: replay.agentId, onReplayOnlyHold: hold => {
           replayHolds.push(hold);
           return wakeClearsReplayOnlyHold(hold, replay.wake);
-        } } : undefined);
+        } })
+        : getExecutionBlocker(tx, companyId, issueId));
       if (blocked) return { handoffAgentId: handoff?.agentId ?? null, candidates: [] };
       // A retry or continuation of a no-replay hold's lost run stays with that hold.
       const exempt = new Set(replay?.exemptWakeIds ?? []);

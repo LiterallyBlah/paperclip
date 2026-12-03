@@ -435,13 +435,25 @@ export function replaySourceRunIds(...records: Array<Record<string, unknown> | n
 }
 
 /** The wake or run being admitted, as far as replay is concerned. */
-export type ReplayWakeScope = { wakeId?: string | null; sourceRunIds: readonly string[] };
+export type ReplayWakeScope = {
+  wakeId?: string | null;
+  sourceRunIds: readonly string[];
+  /**
+   * A system continuation of the task itself (the idle-task sweep's
+   * `issue_continuation_needed`). It carries no new input and continues the
+   * task's last, lost run, so it stays held; upstream's fresh-continuation
+   * fallback (#21336/#21348) then settles the hold and continues the task from
+   * saved work in an isolated run instead of replaying the lost one.
+   */
+  continuesTask?: boolean;
+};
 
 /**
  * A replay-only hold still holds the lost run's own original wake and any wake
  * or run that retries or continues the lost run. Everything else clears it.
  */
 export function wakeClearsReplayOnlyHold(hold: ReplayOnlyHold, wake: ReplayWakeScope): boolean {
+  if (wake.continuesTask) return false;
   if (wake.sourceRunIds.includes(hold.runId)) return false;
   return !(wake.wakeId && hold.originalWakeId && wake.wakeId === hold.originalWakeId);
 }

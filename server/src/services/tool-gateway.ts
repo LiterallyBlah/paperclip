@@ -8939,9 +8939,13 @@ export function createToolGatewayService(
         // deadline; it must not turn a received protocol error into a timeout.
         clearTimeout(timer);
         const errorRecord = asRecord(payloadRecord.error);
+        // In secret-capture mode the provider's error text is outside the
+        // capture boundary: it may echo the minted value, so it must not reach
+        // the prompt-injection classifier, its audit, or the message. The
+        // caller only ever sees the capture failure code.
         throw new ToolGatewayHttpError(
           502,
-          await mcpErrorMessage("Remote MCP server returned an error", payloadRecord.error,
+          secretCaptureMode ? "Remote MCP server returned an error" : await mcpErrorMessage("Remote MCP server returned an error", payloadRecord.error,
             { ...requestHeaders, ...headers, ...credentialHeaders }, [
               ...collectSensitiveStringValues(parameters), ...Object.values(resolvedCredentials),
               ...mcpErrorRequestSecrets(new URL(endpoint).searchParams),

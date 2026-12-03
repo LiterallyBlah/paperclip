@@ -143,7 +143,8 @@ describeEmbeddedPostgres("review stage participant behind the executor's handed-
     });
     const agentRow = (id: string, name: string, role: string) => ({
       id, companyId, name, role, status: "idle", adapterType: "codex_local",
-      adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true } },
+      // Upstream's pre-dispatch Codex credential gate needs a key; the adapter itself is mocked.
+      adapterConfig: { env: { OPENAI_API_KEY: "test-fixture-key" } }, runtimeConfig: { heartbeat: { wakeOnDemand: true } },
       permissions: { canCreateAgents: false, canAssignTasks: true },
     });
     await db.insert(agents).values([

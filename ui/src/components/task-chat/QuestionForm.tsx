@@ -583,7 +583,7 @@ function QuestionFormForRequest({
           </p>
         ) : null}
         <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", decision && promptStated && "sr-only")}>
-          <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
+          <div id={`${id}-${question.id}-prompt`} className={cn("flex items-start gap-1 text-foreground", decision && "font-medium")}>
             {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
             <MarkdownBody mediaMode="reference" linkIssueReferences={false} className={cn("min-w-0", decision && "text-(length:--text-compact)")}>{question.prompt}</MarkdownBody>
           </div>

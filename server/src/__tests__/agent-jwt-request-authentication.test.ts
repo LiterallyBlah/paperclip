@@ -199,10 +199,13 @@ const support = await getEmbeddedPostgresTestSupport();
     const crossCompany = createLocalAgentJwt(other.agentId, f.companyId, "codex_local", other.runId, f.owner)!;
     expect((await get(f, crossCompany)).status).toBe(401);
     const foreignRun = createLocalAgentJwt(f.agentId, f.companyId, "codex_local", other.runId, null)!;
+    // Fork (ebd7d9920): a token naming a run that is not this agent's has no
+    // run behind it, so it no longer authenticates at all (upstream: 200 with
+    // no identity). Either way it never borrows the other run's identity.
     const foreign = await get(f, foreignRun);
-    expect(foreign.status).toBe(200);
-    expect(foreign.body).toMatchObject({ runId: other.runId, identityContextId: null, onBehalfOfUserId: null,
-      onBehalfOfMemberships: [] });
+    expect(foreign.status).toBe(401);
+    expect(foreign.body).toMatchObject({ code: "agent_run_not_found" });
+    expect(foreign.body).not.toHaveProperty("identityContextId");
     await db.update(heartbeatRuns).set({ activeIdentityContextId: other.identity.id }).where(eq(heartbeatRuns.id, f.runId));
     const mismatched = await get(f);
     expect(mismatched.body).toMatchObject({ identityContextId: null, onBehalfOfUserId: "stale-claim-user" });

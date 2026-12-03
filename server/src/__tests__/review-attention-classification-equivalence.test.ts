@@ -173,8 +173,11 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
       return expected ? `${expected.identifier} (variant ${expected.variant})` : `task ${fixture.taskIds.indexOf(id) + 1}`;
     };
     expect(reviewCards.map((item) => label(item.subject.id)).sort()).toEqual(needsPerson.map((review) => label(review.id)).sort());
+    // Fork BLA-180 (591a6b0c3): a pending stage held by a user participant
+    // (variant 7) is itself the decision, so it resolves in-row as well.
+    const userHeldStage = fixture.expectedReviews.filter((review) => review.variant === 7);
     expect(reviewCards.filter((item) => item.inlineResolvable).map((item) => label(item.subject.id)).sort())
-      .toEqual(stalled.map((review) => label(review.id)).sort());
+      .toEqual([...stalled, ...userHeldStage].map((review) => label(review.id)).sort());
 
     // The other company has its own counts, and its requests read none of
     // this company's tasks.
@@ -187,7 +190,8 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
     expect(stable(await read<AttentionSummary>(fixture, "/attention/summary"))).toEqual(stable(summary));
 
     // Dismissed cards leave the count. The reviews stay stalled.
-    const dismissed = reviewCards.filter((item) => item.inlineResolvable).slice(0, 3);
+    const stalledIds = new Set(stalled.map((review) => review.id));
+    const dismissed = reviewCards.filter((item) => stalledIds.has(item.subject.id)).slice(0, 3);
     expect(dismissed).toHaveLength(3);
     await db.insert(inboxDismissals).values(dismissed.map((item) => ({
       companyId: fixture.companyId, userId: fixture.userId, itemKey: item.dismissalKey, kind: "dismiss" as const,

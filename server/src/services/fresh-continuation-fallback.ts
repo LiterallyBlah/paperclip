@@ -403,7 +403,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (!issue || !run) return { kind: "not_applicable", reason: "run_missing" };
   if (!UNFINISHED_STATUSES.includes(run.status) || !run.finishedAt) return { kind: "not_applicable", reason: "run_not_unfinished" };
   if (!issue.assigneeAgentId || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId
-    || ["done", "cancelled"].includes(issue.status)) return { kind: "not_applicable", reason: "task_changed" };
+    || ["done", "cancelled"].includes(issue.status)
+    // Fork (BLA-7676): a run stopped because its task is being handed to
+    // someone else is not continued for the old assignee. The stop can land
+    // before the route writes the new assignee, and superseding the run there
+    // would refuse that agent's own hand-off; its hold stays for the board.
+    || run.errorCode === "issue_reassigned") return { kind: "not_applicable", reason: "task_changed" };
 
   const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
     eq(issueRecoveryActions.sourceIssueId, issue.id),
