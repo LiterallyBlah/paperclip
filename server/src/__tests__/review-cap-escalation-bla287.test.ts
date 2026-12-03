@@ -3,7 +3,7 @@ import {
   applyIssueExecutionPolicyTransition,
   normalizeIssueExecutionPolicy,
 } from "../services/issue-execution-policy.ts";
-import { assertLegacyRunTaskOwnership } from "../legacy-run-task-ownership.ts";
+import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.ts";
 
 // BLA-287 defect D1. Shapes mirror a production review loop:
 // the CTO agent created the issue, the run chain stamped the board user as
@@ -182,7 +182,7 @@ describe("BLA-287 symptom 2: 403 on the reviewer's follow-up card", () => {
     const result = reviewerRequestsChanges(reviewerPassTwoIssue({ createdByAgentId: null }));
     const after = { id: issueId, companyId, assigneeAgentId: null, assigneeUserId: null, ...result.patch };
     expect(after.assigneeUserId).toBe(boardUserId);
-    expect(() => assertLegacyRunTaskOwnership(legacyReviewerRun, after as never)).toThrow(
+    expect(() => assertHandedOffRunTaskOwnership(legacyReviewerRun, after as never)).toThrow(
       "This task is assigned to a human; the outgoing run can no longer change it",
     );
   });
@@ -191,7 +191,7 @@ describe("BLA-287 symptom 2: 403 on the reviewer's follow-up card", () => {
     const result = reviewerRequestsChanges();
     const after = { id: issueId, companyId, assigneeAgentId: null, assigneeUserId: null, ...result.patch };
     expect(after.assigneeAgentId).toBe(ctoAgentId);
-    expect(() => assertLegacyRunTaskOwnership(legacyReviewerRun, after as never)).not.toThrow();
+    expect(() => assertHandedOffRunTaskOwnership(legacyReviewerRun, after as never)).not.toThrow();
   });
 });
 

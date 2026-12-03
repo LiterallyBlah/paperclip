@@ -87,33 +87,24 @@ describe("B1: Paperclip Runner native runtime", () => {
     expect(rm.resolveNativeRuntimeMode({ ...fresh, agent: { status: "active", adapterType: "claude_local" } }).kind).toBe("legacy");
 
     const persistedNative = { runtimeMode: "native", runtimeModeReason: "x", runtimeModeResolvedAt: new Date() };
+    // Upstream v2026.1202.0 (#22055) removed resolveHeartbeatRuntimeMode; the
+    // persisted-run guard now lives only in resolveHeartbeatNativeRuntimeMode.
     let err: unknown = null;
-    try {
-      rm.resolveHeartbeatRuntimeMode({
-        persisted: persistedNative, enabled: true, adapterType: "paperclip_runner", adapterConfig: {},
-        agentStatus: "active", issue: null, executionTarget: null,
-      });
-    } catch (e) { err = e; }
-    expect(isIsolationRefusal(err)).toBe(true);
-    err = null;
     try {
       rm.resolveHeartbeatNativeRuntimeMode({ ...fresh, persisted: persistedNative });
     } catch (e) { err = e; }
     expect(isIsolationRefusal(err)).toBe(true);
 
     // persisted legacy runs are untouched
-    expect(rm.resolveHeartbeatRuntimeMode({
-      persisted: { ...persistedNative, runtimeMode: "legacy" }, enabled: true, adapterType: "claude_local", adapterConfig: {},
-      agentStatus: "active", issue: null, executionTarget: null,
+    expect(rm.resolveHeartbeatNativeRuntimeMode({
+      ...fresh, agent: { status: "active", adapterType: "claude_local" },
+      persisted: { ...persistedNative, runtimeMode: "legacy" },
     }).kind).toBe("legacy");
 
     // isolation disabled: the persisted native selection is unchanged
     writeConfig(false);
     try {
-      expect(rm.resolveHeartbeatRuntimeMode({
-        persisted: persistedNative, enabled: true, adapterType: "paperclip_runner", adapterConfig: {},
-        agentStatus: "active", issue: null, executionTarget: null,
-      }).kind).toBe("native");
+      expect(rm.resolveHeartbeatNativeRuntimeMode({ ...fresh, persisted: persistedNative }).kind).toBe("native");
     } finally {
       writeConfig(true);
     }

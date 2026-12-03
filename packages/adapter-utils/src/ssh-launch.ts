@@ -36,9 +36,11 @@ def feed():
     except (BrokenPipeError, OSError): pass
 threading.Thread(target=feed, daemon=True).start()
 code = child.wait()
-# Descendants must not outlive the invocation, including after a clean exit.
-stop()
-stopped.wait()
+# A command that exits on its own leaves deliberately detached descendants
+# (e.g. a nohup-launched bridge) running, exactly like a plain SSH exec; taking
+# the lock blocks a later stop. A stop already under way (timeout, disconnect,
+# signal) still finishes its TERM/KILL escalation of the whole group.
+if not lock.acquire(False): stopped.wait()
 sys.exit(code if code >= 0 else 128 - code)
 `;
 
@@ -63,7 +65,9 @@ process.stdin.on('data', chunk => {
   child.stdin.on('error', () => {});
   child.stdin.end(payload.stdin);
   child.on('error', () => { console.error('SSH remote command could not start'); process.exitCode = 127; process.stdin.destroy(); });
-  child.on('exit', (code, signal) => { stop(); process.exitCode = code ?? (signal ? 128 : 1); process.stdin.destroy(); });
+  // A self-exit leaves detached descendants running (like a plain SSH exec);
+  // a stop already under way keeps its KILL escalation timer.
+  child.on('exit', (code, signal) => { stopping = true; process.exitCode = code ?? (signal ? 128 : 1); process.stdin.destroy(); });
   if (payload.timeoutSec > 0) setTimeout(stop, payload.timeoutSec * 1000).unref();
 });
 process.stdin.on('end', stop);

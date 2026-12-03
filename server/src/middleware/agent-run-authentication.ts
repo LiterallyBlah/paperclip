@@ -1,6 +1,40 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, type Placeholder } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { requestRunIdentityFields } from "../services/run-identity.js";
+import { preparedStatement } from "../services/prepared-statements.js";
+
+type Bound<Value> = Value | Placeholder;
+export type AgentRunAuthenticationBinding = { runId: Bound<string>; companyId: Bound<string>; agentId: Bound<string> };
+
+export function agentRunAuthenticationQuery(db: Db, input: AgentRunAuthenticationBinding) {
+  return db.select({
+    activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
+    responsibleUserId: heartbeatRuns.responsibleUserId,
+    status: heartbeatRuns.status,
+    finishedAt: heartbeatRuns.finishedAt,
+    resultJson: sql<Record<string, unknown>>`jsonb_build_object(
+      'executionCancellation', jsonb_build_object(
+        'state', ${heartbeatRuns.resultJson}->'executionCancellation'->'state'
+      ),
+      'freshContinuationSupersededAt', ${heartbeatRuns.resultJson}->'freshContinuationSupersededAt'
+    )`,
+    contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object(
+      'conversationMode', ${heartbeatRuns.contextSnapshot}->'conversationMode'
+    )`,
+    ...requestRunIdentityFields,
+  }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, input.runId),
+    eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId),
+  ));
+}
+
+const agentRunAuthenticationStatement = preparedStatement(db => agentRunAuthenticationQuery(db, {
+  runId: sql.placeholder("runId"),
+  companyId: sql.placeholder("companyId"),
+  agentId: sql.placeholder("agentId"),
+}).prepare("agent_run_authentication"));
 
 export async function loadAgentRunAuthentication(db: Db, input: {
   runId: string;
@@ -10,24 +44,7 @@ export async function loadAgentRunAuthentication(db: Db, input: {
   // A run id that is not a UUID can never match a heartbeat_runs row; skip the
   // query rather than let the uuid cast fail inside the database.
   if (!isUuidLike(input.runId)) return [];
-  return await db.select({
-    activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
-    responsibleUserId: heartbeatRuns.responsibleUserId,
-    status: heartbeatRuns.status,
-    finishedAt: heartbeatRuns.finishedAt,
-    resultJson: sql<Record<string, unknown>>`jsonb_build_object(
-      'executionCancellation', jsonb_build_object(
-        'state', ${heartbeatRuns.resultJson}->'executionCancellation'->'state'
-      )
-    )`,
-    contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object(
-      'conversationMode', ${heartbeatRuns.contextSnapshot}->'conversationMode'
-    )`,
-  }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.id, input.runId),
-    eq(heartbeatRuns.companyId, input.companyId),
-    eq(heartbeatRuns.agentId, input.agentId),
-  ));
+  return await agentRunAuthenticationStatement(db).execute(input);
 }
 
 /** Terminal heartbeat run statuses: the run will not execute again. */

@@ -214,7 +214,15 @@ describeEmbeddedPostgres("interaction resolution applies issue read access (LR-4
     for (const a of [s.actors.outsiderUser, s.actors.outsiderAgent]) {
       const res = await request(app(a)).get(`/api/issues/${s.privateIssueId}`);
       expect(res.status).toBe(404);
-      expect(res.body).toEqual({ error: "Issue not found" });
+      // Upstream #20208 (issueNotFoundBody) adds a fixed code and remediation
+      // for agent callers only. It is the same body for a deleted, private or
+      // other-company task, so it still says nothing about this issue.
+      expect(res.body).toEqual(a === s.actors.outsiderAgent
+        ? { error: "Issue not found", code: "issue_not_visible", remediation: expect.any(String) }
+        : { error: "Issue not found" });
+      const control = await request(app(a)).get(`/api/issues/${randomUUID()}`);
+      expect(control.status).toBe(404);
+      expect(control.body).toEqual(res.body);
     }
     for (const a of [s.actors.memberUser, s.actors.memberAgent]) {
       expect((await request(app(a)).get(`/api/issues/${s.privateIssueId}`)).status).toBe(200);

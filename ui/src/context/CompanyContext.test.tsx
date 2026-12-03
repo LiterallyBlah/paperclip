@@ -56,6 +56,8 @@ function makeCompany(id: string): Company {
     spentMonthlyCents: 0,
     defaultResponsibleUserId: null,
     recoveryCoordinatorAgentId: null,
+    defaultDecisionOwnerUserId: null,
+    budgetOwnerUserId: null,
     requireBoardApprovalForNewAgents: false,
     interactionResolverGovernance: {},
     feedbackDataSharingEnabled: false,

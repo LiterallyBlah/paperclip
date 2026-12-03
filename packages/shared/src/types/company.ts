@@ -28,6 +28,22 @@ export interface Company {
   defaultResponsibleUserId: string | null;
   /** Agent that owns routine recovery actions; null uses the root CEO agent. */
   recoveryCoordinatorAgentId: string | null;
+  /**
+   * PAP-749 task 1d-lite: the company's default decision owner. When set,
+   * ownerless attention cards route to this user's "For you" list; when null
+   * they stay in the claimable Unassigned pool. Placement only — it never
+   * grants authority, which the resolver policy still gates. Distinct from
+   * {@link defaultResponsibleUserId}, which is attribution and is never used
+   * to route cards.
+   */
+  defaultDecisionOwnerUserId: string | null;
+  /**
+   * PAP-749 task 1d: the budget owner. A budget hard stop also goes to this
+   * user's "For you" list, with Raise limit / Keep paused, while the Company
+   * view still shows it. `null` leaves the hard stop in Company only.
+   * Placement only, like {@link defaultDecisionOwnerUserId}.
+   */
+  budgetOwnerUserId: string | null;
   requireBoardApprovalForNewAgents: boolean;
   interactionResolverGovernance: InteractionResolverGovernance;
   feedbackDataSharingEnabled: boolean;

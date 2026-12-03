@@ -214,9 +214,10 @@ export function statusCardRoutes(db: Db, opts: { heartbeat?: IssueAssignmentWake
     assertCompanyAccess(req, companyId);
     await assertStatusCardsEnabled();
     const query = listStatusCardsQuerySchema.parse(req.query);
+    const issuePrefix = await companyIssuePrefix(companyId);
     res.json((await service.list(companyId, query.archived, {
       issueReadCondition: await issueReadSqlCondition(db, req.actor),
-    })).map(publicCard));
+    })).map((card) => withHref(publicCard(card), issuePrefix)));
   });
 
   router.post("/companies/:companyId/status-cards", validate(createStatusCardSchema), async (req, res) => {
@@ -327,7 +328,10 @@ export function statusCardRoutes(db: Db, opts: { heartbeat?: IssueAssignmentWake
       enqueued: result.enqueued,
     });
     const scoped = await scopeMutationResult(req, result);
-    res.status(result.enqueued && !result.alreadyGenerating ? 202 : 200).json({ ...scoped, card: publicCard(scoped.card) });
+    res.status(result.enqueued && !result.alreadyGenerating ? 202 : 200).json({
+      ...scoped,
+      card: withHref(publicCard(scoped.card), await companyIssuePrefix(card.companyId)),
+    });
   });
 
   router.get("/status-cards/:id/dry-run", async (req, res) => {

@@ -1751,10 +1751,10 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
       const f = await fixture();
       // Session leases are written from the (faked) JS clock but fenced against
       // Postgres clock_timestamp(), so the faked rollover must not be in the past:
-      // use the next real UTC month boundary rather than a fixed date.
-      const real = new Date();
-      const boundary = Date.UTC(real.getUTCFullYear(), real.getUTCMonth() + 1, 1);
-      const before = new Date(boundary - 100), after = new Date(boundary + 100);
+      // use the next real UTC month boundary (at least a day ahead) rather than a fixed date.
+      const ahead = new Date(Date.now() + 86_400_000);
+      const rollover = Date.UTC(ahead.getUTCFullYear(), ahead.getUTCMonth() + 1, 1);
+      const before = new Date(rollover - 100), after = new Date(rollover + 100);
       vi.useFakeTimers({ toFake: ["Date"] });
       try {
         vi.setSystemTime(before);
@@ -1771,7 +1771,7 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
         expect(captured).toMatchObject({ eventsDrained: 0, result: { paperclipBudgetHold: {
           accountedCentsExact: "15.0000000", receipt: { totalCentsExact: "20.0000000", occurredAt: after.toISOString() },
         } } });
-        vi.setSystemTime(new Date(boundary + 5_100));
+        vi.setSystemTime(new Date(rollover + 5_100));
         f.usage("0.99");
         await f.tick(); await f.tick();
         const events = await db.select({ cents: sql<string>`${costEvents.costCents}::text`, occurredAt: costEvents.occurredAt })

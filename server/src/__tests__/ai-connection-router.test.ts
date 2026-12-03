@@ -28,6 +28,8 @@ import { getServerAdapter, registerServerAdapter, unregisterServerAdapter } from
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { agentService } from "../services/agents.js";
+import { environmentService } from "../services/environments.js";
+import * as executionConfiguration from "../services/heartbeat/execution-configuration.js";
 
 const captureRunFailure = vi.hoisted(() => vi.fn());
 vi.mock("../sentry.js", async (importOriginal) => ({
@@ -617,6 +619,52 @@ describe("durable, authorized connection routing", () => {
       expect(resolveTaskSessionConfigFreshness({ hasTaskSession: true, configuredModel: String(selected.runtimeConfig.model), taskSessionParams: { __paperclipConfiguredModel: selected.runtimeConfig.model, __paperclipConfigFingerprint: previous.fingerprint, __paperclipConfigFingerprintVersion: previous.version, __paperclipConfigCategoryFingerprints: previous.categoryFingerprints }, configMetadata: current, compatibleConfigMetadata }).reset).toBe(false);
     } finally { await before.cleanup(); await after.cleanup(); }
   });
+  it.each([
+    { useHostAuth: undefined, nativeHomeMode: undefined }, { useHostAuth: true, nativeHomeMode: undefined },
+    { useHostAuth: false, nativeHomeMode: undefined }, { useHostAuth: false, nativeHomeMode: "preconfigured" },
+  ])("applies SSH authentication before selecting a busy pool (%j)", async ({ useHostAuth, nativeHomeMode }) => {
+    const original = await instanceSettingsService(db).getExperimental();
+    await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true, enableNativeRunner: true, enableEnvironments: true, enableWorktreeRunExecution: true });
+    const pool = await makePool({ members: [members[0]!] });
+    const environment = await environmentService(db).create(companyId, { name: `SSH routing fixture ${useHostAuth} ${nativeHomeMode}`, driver: "ssh", status: "active", envVars: {}, config: {
+      host: "ssh.example.test", username: "fixture", remoteWorkspacePath: "/workspace", ...(useHostAuth === undefined ? {} : { useHostAuth }),
+    } });
+    const configured = { provider: "acpx", acpxAgent: "claude", model: "fixture-host-model", ...(nativeHomeMode ? { homeMode: nativeHomeMode } : {}) };
+    const [agent] = await db.insert(agents).values({ companyId, name: "SSH routing fixture", status: "idle", adapterType: "paperclip_runner",
+      adapterConfig: configured, defaultEnvironmentId: environment.id,
+      runtimeConfig: { aiConnection: { mode: "router", connectionId: pool.id }, heartbeat: { enabled: false, wakeOnDemand: true } } }).returning();
+    const [issue] = await db.insert(issues).values({ companyId, title: "SSH pool routing fixture", status: "todo", assigneeAgentId: agent.id, responsibleUserId: "alice", createdByUserId: "alice" }).returning();
+    proposal.mockClear();
+    proposal.mockImplementation(async () => ({ kind: "exhausted", retryAt: new Date(Date.now() + 60_000).toISOString(), skipped: {} }));
+    const preparation = vi.spyOn(executionConfiguration, "prepareHeartbeatExecutionConfiguration").mockRejectedValue(new Error("fixture stopped before provider configuration"));
+    const heartbeat = heartbeatService(db, { pluginWorkerManager: worker, runtimeEnv: {} });
+    try {
+      const run = await heartbeat.wakeup(agent.id, { source: "assignment", reason: "issue_assigned", triggerDetail: "system",
+        payload: { issueId: issue.id }, contextSnapshot: { issueId: issue.id, responsibleUserId: "alice" } });
+      expect(run).not.toBeNull();
+      await heartbeat.drainActiveRunExecutions();
+      const saved = await heartbeat.getRun(run!.id);
+      if (useHostAuth === false) {
+        expect(proposal).toHaveBeenCalled();
+        expect(preparation).not.toHaveBeenCalled();
+        expect(saved?.errorCode).toBe("ai_connection_pool_exhausted");
+      } else {
+        expect(proposal).not.toHaveBeenCalled();
+        expect(saved?.contextSnapshot?.aiRouterSelection).toBeUndefined();
+        expect(saved?.error).toContain("fixture stopped before provider configuration");
+        expect(preparation).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ config: expect.objectContaining({
+          aiBinding: undefined, sourceWorkspaceConfig: expect.objectContaining(configured),
+        }) }));
+      }
+    } finally {
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agent.id));
+      await heartbeat.drainActiveRunExecutions();
+      preparation.mockRestore();
+      proposal.mockImplementation(defaultProposal);
+      await instanceSettingsService(db).updateExperimental(original);
+    }
+  }, 30_000);
+
   it("admits a healthy pool member when the saved Grok connection is held", async () => {
     const original = await instanceSettingsService(db).getExperimental();
     await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true,
@@ -666,7 +714,7 @@ describe("durable, authorized connection routing", () => {
   }, 30_000);
 
   describe("static binding to a pool that selects the same account", () => {
-    const sameAccountCase = async (options: { profile?: Record<string, unknown>; routerPatch?: Record<string, unknown> } = {}) => {
+    const sameAccountCase = async (options: { profile?: Record<string, unknown>; routerPatch?: Record<string, unknown>; adapterPatch?: Record<string, unknown> } = {}) => {
       await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true });
       const member = { ...members[1]!, id: randomUUID(), profile: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-5", effort: "high", ...options.profile } } as AiConnectionPoolMember;
       const pool = await makePool({ members: [member] });
@@ -696,7 +744,8 @@ describe("durable, authorized connection routing", () => {
         await revise({ runtimeConfig: { ...agent!.runtimeConfig, aiConnection: staticBinding } });
         const baseline = await wake();
         expect(baseline.runtime.sessionId).toBeNull();
-        await revise({ ...options.routerPatch, runtimeConfig: { ...agent!.runtimeConfig, aiConnection: { mode: "router", connectionId: pool.id } } });
+        await revise({ ...options.routerPatch, ...(options.adapterPatch ? { adapterConfig: { ...agent!.adapterConfig, ...options.adapterPatch } } : {}),
+          runtimeConfig: { ...agent!.runtimeConfig, aiConnection: { mode: "router", connectionId: pool.id } } });
         const routed = await wake();
         expect((routed.finished?.contextSnapshot?.aiRouterSelection as { memberId?: string })?.memberId).toBe(member.id);
         return { savedSession, routed };
@@ -710,11 +759,18 @@ describe("durable, authorized connection routing", () => {
     it.each([
       ["a different model", { profile: { model: "claude-opus-5" } }],
       ["a different effort", { profile: { effort: "low" } }],
-      ["an unrelated setting in the same revision", { routerPatch: { name: "Renamed fixture" } }],
+      ["an unrelated adapter setting in the same revision", { adapterPatch: { extraArgs: ["--verbose"] } }],
     ])("still starts a new session for %s", async (_label, options) => {
       const { routed } = await sameAccountCase(options);
       expect(routed.freshness).toMatchObject({ reset: true, taskSessionReused: false });
       expect(routed.runtime.sessionId).toBeNull();
+    }, 60_000);
+    // Upstream #21862: the session fingerprint no longer hashes the config
+    // revision, so a rename in the same revision is invisible to the thread.
+    it("resumes the saved session when the same revision also renames the agent", async () => {
+      const { savedSession, routed } = await sameAccountCase({ routerPatch: { name: "Renamed fixture" } });
+      expect(routed.freshness).toMatchObject({ reset: false, taskSessionReused: true });
+      expect(routed.runtime.sessionId).toBe(savedSession);
     }, 60_000);
   });
   it("keeps session identity and fingerprints stable on authenticated refresh, but changes them on manual replacement", async () => {

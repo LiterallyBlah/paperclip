@@ -24,9 +24,10 @@ vi.mock("node:child_process", async importOriginal => {
     spawn: (file: string, args: string[], options: Parameters<typeof actual.spawn>[2]) => {
       if (file !== "ssh") return actual.spawn(file, args, options);
       mocks.wire.push({ file, args, stdin: true });
-      // Fork SSH transport (5c88ea00c): stdin carries one private launch frame and stays open; emulate the
+      // Fork SSH transport (5c88ea00c): stdin carries one private JSON launch frame and stays open; emulate the
       // remote launcher by reading that frame and delivering its command stdin, instead of waiting for EOF.
-      return actual.spawn(process.execPath, ["-e", 'let b="";process.stdin.on("data",c=>{b+=c;const i=b.indexOf("\\n");if(i<0)return;process.stdout.write(JSON.parse(b.slice(0,i)).stdin);process.exit(0);});'], options);
+      // Upstream's wire (one launch line, then raw command stdin until EOF) is still accepted on stdin end.
+      return actual.spawn(process.execPath, ["-e", 'let b="";const raw=()=>b.slice(b.indexOf("\\n")+1);process.stdin.on("data",c=>{b+=c;const i=b.indexOf("\\n");if(i<0)return;let f;try{f=JSON.parse(b.slice(0,i));}catch{return;}if(!f||typeof f.stdin!=="string")return;process.stdout.write(f.stdin);process.exit(0);});process.stdin.on("end",()=>{process.stdout.write(raw());process.exit(0);});'], options);
     },
   };
 });

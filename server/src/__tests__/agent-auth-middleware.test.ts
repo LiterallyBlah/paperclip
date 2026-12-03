@@ -24,7 +24,9 @@ function createSelectChain(rowsForTable: (table: unknown) => unknown[]) {
     from(table: unknown) {
       return {
         where() {
-          return Promise.resolve(rowsForTable(table));
+          return Object.assign(Promise.resolve(rowsForTable(table)), {
+            prepare: () => ({ execute: async () => rowsForTable(table) }),
+          });
         },
       };
     },
@@ -647,19 +649,31 @@ describe("run-bound agent JWT revocation after the run finishes", () => {
 
   it.each(terminalStatuses)("rejects reads and writes for a %s run finished beyond the grace", async status => {
     const f = fixture({ status, finishedAt: pastGrace() });
-    for (const res of [await f.read(), await f.write()]) {
-      expect(res.status).toBe(401);
-      expect(res.body).toEqual({ code: "agent_run_finished", error: "This run has finished; its credentials no longer authenticate" });
-    }
+    const read = await f.read();
+    expect(read.status).toBe(401);
+    expect(read.body).toEqual({ code: "agent_run_finished", error: "This run has finished; its credentials no longer authenticate" });
+    expectWriteRefused(status, await f.write());
   });
 
   it.each(terminalStatuses)("fails closed for a %s run without finishedAt", async status => {
     const f = fixture({ status, finishedAt: null });
-    for (const res of [await f.read(), await f.write()]) {
+    const read = await f.read();
+    expect(read.status).toBe(401);
+    expect(read.body.code).toBe("agent_run_finished");
+    expectWriteRefused(status, await f.write());
+  });
+
+  // Upstream's cancelled-run write refusal (403 agent_run_cancelled) runs
+  // first; every other terminal run is refused by the finished-run check.
+  function expectWriteRefused(status: string, res: { status: number; body: { code?: string } }) {
+    if (status === "cancelled") {
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe("agent_run_cancelled");
+    } else {
       expect(res.status).toBe(401);
       expect(res.body.code).toBe("agent_run_finished");
     }
-  });
+  }
 
   it("rejects reads and writes when the run row is missing", async () => {
     const f = fixture(null);
