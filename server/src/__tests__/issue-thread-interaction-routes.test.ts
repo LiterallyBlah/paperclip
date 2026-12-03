@@ -51,7 +51,7 @@ const mockInteractionService = vi.hoisted(() => ({
   recordSecretProposalExecutionResult: vi.fn(),
 }));
 
-const mockSecretProposals = vi.hoisted(() => ({ getById: vi.fn(), approve: vi.fn() }));
+const mockSecretProposals = vi.hoisted(() => ({ getById: vi.fn(), approve: vi.fn(), approveFromCard: vi.fn() }));
 vi.mock("../services/secret-proposals.js", () => ({ createSecretProposalsService: () => mockSecretProposals }));
 
 const mockHeartbeatService = vi.hoisted(() => ({
@@ -1763,7 +1763,9 @@ describe("issue thread interaction routes", () => {
     const proposalId = "44444444-4444-4444-8444-444444444444";
     mockSecretProposals.getById.mockResolvedValue({ id: proposalId, kind: "binding", originIssueId: ISSUE_ID,
       interactionId: "interaction-secret-fallback", configPath: "env.DEPLOYMENT_API_KEY" });
-    mockSecretProposals.approve.mockResolvedValue({ status: "approved" });
+    // Fork #53: one card decision approves the proposal and its bindings (cascade).
+    mockSecretProposals.approveFromCard.mockResolvedValue({ anchor: { originIssueId: ISSUE_ID, proposedName: null },
+      bindings: [{ originIssueId: ISSUE_ID, configPath: "env.DEPLOYMENT_API_KEY" }], secretProposal: null });
     mockInteractionService.acceptInteraction.mockResolvedValueOnce({ interaction: {
       id: "interaction-secret-fallback", companyId: "company-1", issueId: ISSUE_ID,
       kind: "request_confirmation", status: "accepted", continuationPolicy: "wake_assignee",
@@ -1774,8 +1776,8 @@ describe("issue thread interaction routes", () => {
     const app = await createApp();
     const res = await request(app).post(`/api/issues/${ISSUE_ID}/interactions/interaction-secret-fallback/accept`).send({});
     expect(res.status).toBe(200);
-    expect(mockSecretProposals.approve).toHaveBeenCalledWith("company-1", proposalId,
-      expect.objectContaining({ resolvedByUserId: "local-board" }));
+    expect(mockSecretProposals.approveFromCard).toHaveBeenCalledWith("company-1",
+      expect.objectContaining({ proposalId, interactionId: "interaction-secret-fallback", resolvedByUserId: "local-board" }));
     expect(res.body.result.secretProposal.status).toBe("executed");
     expect.soft(mockIssueService.addComment).not.toHaveBeenCalled();
     expect.soft(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(1);

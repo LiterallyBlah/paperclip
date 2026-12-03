@@ -347,7 +347,6 @@ import { retainBacklogHumanAssignment } from "../services/human-directed-work.js
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
-import { notifySecretProposalResolution } from "../services/secret-proposal-notifications.js";
 import {
   renderOnboardingGreeting,
   ONBOARDING_GREETING_AUTHORIZATION_REASON,
@@ -19668,7 +19667,7 @@ export function issueRoutes(
             // One decision: a pending secret proposal behind this card is
             // approved together with every binding on it (cascade). Each
             // proposal passes the same checks as Secrets › Proposals.
-            const approved = await secretProposals.approveFromCard(issue.companyId, {
+            await secretProposals.approveFromCard(issue.companyId, {
               interactionId: interaction.id,
               proposalId: proposal.id,
               resolvedByUserId,
@@ -19685,21 +19684,8 @@ export function issueRoutes(
                   },
                 }),
             });
-            const configPaths = approved.bindings
-              .map((binding) => binding.configPath)
-              .filter((value): value is string => Boolean(value));
-            await notifySecretProposalResolution({
-              proposal: {
-                originIssueId: approved.bindings[0]?.originIssueId ?? approved.anchor.originIssueId,
-                kind: configPaths.length > 0 ? "binding" : "secret",
-                proposedName: approved.secretProposal?.proposedName ?? approved.anchor.proposedName,
-                configPath: configPaths.join(", ") || null,
-              },
-              status: "approved",
-              userId: resolvedByUserId,
-              issues: svc,
-              heartbeat,
-            });
+            // The bound continuation wake below carries the execution result
+            // (upstream #19614), so no separate resolution comment or wake here.
           }
           continuationInteraction =
             await interactionSvc.recordSecretProposalExecutionResult(

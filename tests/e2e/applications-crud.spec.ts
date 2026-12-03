@@ -57,6 +57,9 @@ async function createConnection(
 async function gotoApps(page: Page, prefix: string) {
   await page.goto(`/${prefix}/apps/connections`);
   await expect(page.getByRole("heading", { name: "Connectors" })).toBeVisible({ timeout: 30_000 });
+  // The catalog pages at 50 rows, so a QA app can land on page 2 as the
+  // catalog grows. Search narrows the list to this run's apps.
+  await page.getByRole("searchbox", { name: "Search connectors" }).fill(APP_PREFIX);
 }
 
 test.describe.serial("applications lifecycle", () => {
