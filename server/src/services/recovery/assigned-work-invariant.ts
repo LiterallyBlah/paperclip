@@ -1,4 +1,5 @@
 import { SERVER_RESTART_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_WINDOW_MS } from "../execution-recovery-attempt.js";
+import { isStandingEventInboxQuietWait } from "./standing-event-inbox.js";
 
 /**
  * The assigned-work invariant. Every open task assigned to an agent (`todo`,
@@ -46,6 +47,8 @@ export const WAITING_REASONS = [
   "conversation",
   "awaiting_first_message",
   "board_confirmation",
+  /** An opted-in standing event inbox after a quiet run: its next run is a delivered event. */
+  "standing_event_inbox",
 ] as const;
 export type WaitingReason = (typeof WAITING_REASONS)[number];
 
@@ -141,6 +144,8 @@ export type AssignedWorkFacts = {
     monitorNextCheckAt: Date | null;
     isConversation: boolean;
     awaitingFirstMessage: boolean;
+    /** Raw execution policy; read only for the explicit `standingEventInbox` opt-in. */
+    executionPolicy?: unknown;
   };
   /** Non-terminal runs (queued, running, scheduled_retry) for this task. */
   activeRuns: Array<{ id: string; status: string; scheduledRetryAt: Date | null; owner: RunOwnerVerdict;
@@ -347,6 +352,8 @@ function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | nul
   }
   if (issue.isConversation) return "conversation";
   if (issue.awaitingFirstMessage) return "awaiting_first_message";
+  // A failed, timed-out or errored latest run is not quiet and keeps its recovery.
+  if (isStandingEventInboxQuietWait(issue, facts.latestRun)) return "standing_event_inbox";
   if (issue.status === "blocked") {
     if (facts.blockedBy === "user") return "user_stop";
     const owner = issue.unblockOwner;

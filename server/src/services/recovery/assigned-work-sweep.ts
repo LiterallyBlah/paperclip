@@ -86,7 +86,7 @@ const PROVIDER_LIMIT_CAUSES = ["provider_quota", "native_provider_usage_limit"];
 
 type IssueRow = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "assigneeUserId" | "hiddenAt"
   | "blockedTransitionAt" | "updatedAt" | "unblockDescriptor" | "monitorNextCheckAt" | "conversationAgentId" | "originKind"
-  | "projectId" | "statusVersion" | "executionState" | "identifier" | "createdAt" | "blockedOwnerNotifiedAt">;
+  | "projectId" | "statusVersion" | "executionState" | "executionPolicy" | "identifier" | "createdAt" | "blockedOwnerNotifiedAt">;
 
 type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "finishedAt"
   | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string };
@@ -436,6 +436,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           monitorNextCheckAt: issue.monitorNextCheckAt,
           isConversation: Boolean(issue.conversationAgentId) || issue.originKind === "chat_channel",
           awaitingFirstMessage: onboardingIds.has(issue.id),
+          executionPolicy: issue.executionPolicy,
         },
         activeRuns: ownedRuns,
         latestRun: latest ? {
@@ -480,7 +481,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     assigneeUserId: issues.assigneeUserId, hiddenAt: issues.hiddenAt, blockedTransitionAt: issues.blockedTransitionAt,
     updatedAt: issues.updatedAt, unblockDescriptor: issues.unblockDescriptor, monitorNextCheckAt: issues.monitorNextCheckAt,
     conversationAgentId: issues.conversationAgentId, originKind: issues.originKind, projectId: issues.projectId,
-    statusVersion: issues.statusVersion, executionState: issues.executionState, identifier: issues.identifier,
+    statusVersion: issues.statusVersion, executionState: issues.executionState, executionPolicy: issues.executionPolicy,
+    identifier: issues.identifier,
     createdAt: issues.createdAt, blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt,
   };
 
