@@ -169,6 +169,15 @@ export interface DatabaseClientOptions {
    * parameter (no extra round trip). For dedicated single-purpose pools only.
    */
   statementTimeoutMs?: number;
+  /**
+   * Connection-level `idle_in_transaction_session_timeout` in milliseconds,
+   * sent as a startup parameter. PostgreSQL ends a session that sits idle
+   * inside an open transaction for longer, which rolls the transaction back
+   * and releases its locks. `0` disables it for this client.
+   */
+  idleInTransactionSessionTimeoutMs?: number;
+  /** Connection-level `lock_timeout` in milliseconds, sent as a startup parameter. `0` disables it. */
+  lockTimeoutMs?: number;
   dedicatedConnectionMax?: number;
   dedicatedConnectionWaitMs?: number;
 }
@@ -243,6 +252,13 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   if (dedicatedConnectionMax !== undefined) options.dedicatedConnectionMax = dedicatedConnectionMax;
   const dedicatedConnectionWaitMs = envPositiveInteger(env, "DATABASE_DEDICATED_CONNECTION_WAIT_MS");
   if (dedicatedConnectionWaitMs !== undefined) options.dedicatedConnectionWaitMs = dedicatedConnectionWaitMs;
+  // Session guards; `0` turns one off.
+  const idleInTransaction = envNonNegativeInteger(env, "DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS");
+  if (idleInTransaction !== undefined) options.idleInTransactionSessionTimeoutMs = idleInTransaction;
+  const lockTimeoutMs = envNonNegativeInteger(env, "DATABASE_LOCK_TIMEOUT_MS");
+  if (lockTimeoutMs !== undefined) options.lockTimeoutMs = lockTimeoutMs;
+  const statementTimeoutMs = envNonNegativeInteger(env, "DATABASE_STATEMENT_TIMEOUT_MS");
+  if (statementTimeoutMs !== undefined) options.statementTimeoutMs = statementTimeoutMs;
   return options;
 }
 
@@ -271,8 +287,38 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
   const connection: Record<string, string> = {};
   if (options.applicationName !== undefined) connection.application_name = options.applicationName;
   if (options.statementTimeoutMs !== undefined) connection.statement_timeout = String(options.statementTimeoutMs);
+  if (options.idleInTransactionSessionTimeoutMs !== undefined) {
+    connection.idle_in_transaction_session_timeout = String(options.idleInTransactionSessionTimeoutMs);
+  }
+  if (options.lockTimeoutMs !== undefined) connection.lock_timeout = String(options.lockTimeoutMs);
   if (Object.keys(connection).length) driverOptions.connection = connection;
   return driverOptions;
+}
+
+/**
+ * Session guards for the server's own pools on embedded PostgreSQL (BLA-8017).
+ * A transaction that holds row locks and then stops issuing statements is
+ * ended after five minutes instead of freezing every writer behind it; a lock
+ * wait and a single statement are bounded too, so waiters cannot hold the
+ * whole pool. They travel as startup parameters, so they need no superuser,
+ * no extra round trip, and survive a PostgreSQL restart.
+ *
+ * Exempt: migrations and backups (their own clients), the long advisory-lock
+ * connections of `withDedicatedDbConnection` and the LISTEN connection (no
+ * lock or statement timeout; lock-holding dedicated transactions keep their
+ * session alive with `withWorkspaceLockKeepalive`), and plugin migrations
+ * (transaction-local overrides in `applyMigrations`).
+ */
+export const SERVER_DATABASE_SESSION_GUARDS = Object.freeze({
+  idleInTransactionSessionTimeoutMs: 5 * 60_000,
+  lockTimeoutMs: 2 * 60_000,
+  statementTimeoutMs: 10 * 60_000,
+}) satisfies Readonly<DatabaseClientOptions>;
+
+/** Options for a connection that may wait on, or hold, a lock for longer than the guards allow. */
+function withoutWaitGuards(options: DatabaseClientOptions): DatabaseClientOptions {
+  const { lockTimeoutMs: _lock, statementTimeoutMs: _statement, ...rest } = options;
+  return rest;
 }
 
 // A long advisory-lock transaction must not borrow the normal pool that its
@@ -645,13 +691,13 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
     dedicatedConnectionSets.set(db, ownerSet);
   } else {
     const set: DedicatedConnectionSet = dedicatedConnectionSet(() => createDbClient(url, {
-      ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
+      ...withoutWaitGuards(resolved), maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
     }, db, set), resolved);
     dedicatedConnectionSets.set(db, set);
     trackClientEnd(db, timeoutSeconds => closeDedicatedDbConnections(db, timeoutSeconds ?? 1));
   }
   ownedDatabaseListenerFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: 1,
+    ...withoutWaitGuards(resolved), maxConnections: 1,
   }, db));
   livenessDbFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.liveness, applicationName: "paperclip-controller-lease",
@@ -661,7 +707,8 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   }, db));
   controllerInstanceLeaseDbFactories.set(db, statementTimeoutMs => createDbClient(url, {
     ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.controllerInstanceLease, applicationName: "paperclip-controller-instance-lease",
-    ...(statementTimeoutMs !== null ? { statementTimeoutMs } : {}),
+    // `null` is the variant for a pooler that refuses the startup parameter.
+    statementTimeoutMs: statementTimeoutMs ?? undefined,
   }, db));
   checkpointDbFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.checkpoint, applicationName: "paperclip-runner-checkpoint",

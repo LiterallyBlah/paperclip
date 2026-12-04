@@ -1,6 +1,7 @@
 export {
   createDb,
   databaseClientOptionsFromEnv,
+  SERVER_DATABASE_SESSION_GUARDS,
   type DatabaseClientOptions,
   withDedicatedDbConnection,
   closeDedicatedDbConnections,

@@ -477,6 +477,9 @@ export function pluginDatabaseService(db: PluginDatabaseRootClient) {
       const persistFailure = options.persistFailure ?? true;
 
       const applyWithClient = async (client: PluginDatabaseClient) => {
+        // Migrations are exempt from the server's session guards (BLA-8017):
+        // a DDL step may wait for, or run, longer than an app statement.
+        await client.execute(sql`SELECT set_config('lock_timeout', '0', true), set_config('statement_timeout', '0', true)`);
         await client.execute(sql`SELECT pg_advisory_xact_lock(${lockKey})`);
         for (const migrationKey of migrationFiles) {
           const content = await readFile(path.join(migrationDir, migrationKey), "utf8");

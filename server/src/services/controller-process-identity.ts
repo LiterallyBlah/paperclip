@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import { hostname } from "node:os";
-import { databaseClientOptionsFromEnv, type DatabaseClientOptions } from "@paperclipai/db";
+import { databaseClientOptionsFromEnv, SERVER_DATABASE_SESSION_GUARDS, type DatabaseClientOptions } from "@paperclipai/db";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { currentWorkspaceWorker, type WorkspaceWorker } from "./native-runtime/native-workspace-platform-proof.js";
 
@@ -128,8 +128,17 @@ export function currentControllerBootId(): string {
   return bootId;
 }
 
-export function serverDatabaseClientOptions(env: NodeJS.ProcessEnv = process.env): DatabaseClientOptions {
-  return { applicationName: `paperclip:${bootId}`, ...databaseClientOptionsFromEnv(env) };
+/**
+ * The main pool's options. On embedded PostgreSQL the server's sessions carry
+ * the `SERVER_DATABASE_SESSION_GUARDS` timeouts (BLA-8017); an external
+ * database gets them only from the `DATABASE_*_TIMEOUT_MS` variables, because
+ * a connection pooler may refuse unknown startup parameters. An environment
+ * value always wins, and `0` turns a guard off.
+ */
+export function serverDatabaseClientOptions(env: NodeJS.ProcessEnv = process.env,
+  options: { embeddedPostgres?: boolean } = {}): DatabaseClientOptions {
+  return { applicationName: `paperclip:${bootId}`, ...(options.embeddedPostgres ? SERVER_DATABASE_SESSION_GUARDS : {}),
+    ...databaseClientOptionsFromEnv(env) };
 }
 
 const stampListeners = new Set<() => void>();

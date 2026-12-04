@@ -759,7 +759,7 @@ async function startServerWithDatabaseTeardown(
       autoApply: shouldAutoApplyFirstRunMigrations,
     });
   
-    db = createDb(embeddedConnectionString, serverDatabaseClientOptions());
+    db = createDb(embeddedConnectionString, serverDatabaseClientOptions(process.env, { embeddedPostgres: true }));
     pluginMigrationDb = db;
     logger.info("Embedded PostgreSQL ready");
     activeDatabaseConnectionString = embeddedConnectionString;
