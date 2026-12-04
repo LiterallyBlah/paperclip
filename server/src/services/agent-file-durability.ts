@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import { Transform } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { and, eq } from "drizzle-orm";
 import { agentFileRoots, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
 import { HttpError } from "../errors.js";
@@ -105,9 +105,10 @@ export async function restoreDurableAgentFiles(tx: Tx, owner: Owner, root: strin
     throw error;
   });
   if (generation === head.generation && await fs.stat(root).then(s => s.isDirectory()).catch(() => false)) return true;
+  // Inside a lock scope, the download always runs after the row is released
+  // (see `withAgentFilesRestoredBeforeLock`). Only unscoped maintenance
+  // callers download under the lock.
   const scope = restoreScope.getStore();
-  const deferrable = scope?.deferring === true && !scope.used;
-  if (scope) scope.used = true;
   const stageKey = `${owner.companyId}:${owner.id}:${root}`;
   const staged = scope?.staged.get(stageKey);
   if (staged?.generation === head.generation) {
@@ -120,7 +121,7 @@ export async function restoreDurableAgentFiles(tx: Tx, owner: Owner, root: strin
       return true;
     } finally { await fs.rm(staged.directory, { recursive: true, force: true }); }
   }
-  if (deferrable) throw new AgentFilesRestoreDeferred(owner, root, head);
+  if (scope) throw new AgentFilesRestoreDeferred(owner, root, head);
   const temporary = path.join(path.dirname(root), `.agent-files-${randomUUID()}`);
   try {
     await downloadAgentFiles(service, owner, head.entries, temporary);
@@ -180,21 +181,54 @@ async function downloadAgentFiles(service: ReturnType<typeof storage>, owner: Pi
 class AgentFilesRestoreDeferred extends Error {
   constructor(readonly owner: Owner, readonly root: string, readonly head: Head) { super("agent_files_restore_deferred"); }
 }
+/** Bytes a locked commit needs but no stored object has yet. They were copied
+ * out of the projection under the lock; the upload runs after it is released. */
+class AgentFilesUploadDeferred extends Error {
+  constructor(readonly owner: { companyId: string; id: string }, readonly directory: string,
+    readonly files: ReadonlyArray<{ filename: string; size: number; sha256: string }>) { super("agent_files_upload_deferred"); }
+}
 type StagedAgentFiles = { generation: string; directory: string };
-type RestoreScope = { staged: Map<string, StagedAgentFiles>; deferring: boolean; used: boolean };
+/** `uploaded` maps `companyId:agentId:sha256:size` to an object uploaded by
+ * this scope outside the row lock. */
+type RestoreScope = { staged: Map<string, StagedAgentFiles>; uploaded: Map<string, string> };
 const restoreScope = new AsyncLocalStorage<RestoreScope>();
-const RESTORE_DEFERRALS = 2;
+/** Each round releases the row, then downloads or uploads. A round repeats
+ * only when another writer changed the files meanwhile. */
+const LOCK_SCOPE_ROUNDS = 6;
+const scopedContentKey = (owner: { companyId: string; id: string }, sha256: string, size: number) =>
+  `${owner.companyId}:${owner.id}:${contentKey(sha256, size)}`;
 
+/**
+ * Run a transaction that takes an agent row lock and may restore or persist
+ * durable agent files. Object storage is never awaited while the row is held:
+ * a restore or upload the transaction needs throws, the transaction rolls
+ * back (releasing the row), the transfer runs, and the work is retried. Work
+ * passed here must therefore be safe to run again from the start.
+ */
 export async function withAgentFilesRestoredBeforeLock<T>(work: () => Promise<T>): Promise<T> {
-  const scope: RestoreScope = { staged: new Map(), deferring: true, used: false };
+  // A nested scope may run inside an outer transaction that already holds a
+  // row lock. Let the outermost scope release everything before transferring.
+  if (restoreScope.getStore()) return work();
+  const scope: RestoreScope = { staged: new Map(), uploaded: new Map() };
   try {
-    for (let attempt = 0; ; attempt++) {
-      scope.deferring = attempt < RESTORE_DEFERRALS;
-      scope.used = false;
+    for (let round = 0; ; round++) {
       try {
         return await restoreScope.run(scope, work);
       } catch (error) {
-        if (!(error instanceof AgentFilesRestoreDeferred)) throw error;
+        if (!(error instanceof AgentFilesRestoreDeferred || error instanceof AgentFilesUploadDeferred)) throw error;
+        if (error instanceof AgentFilesUploadDeferred) {
+          try {
+            if (round >= LOCK_SCOPE_ROUNDS) throw agentFilesBusy();
+            const service = storage();
+            const signal = AbortSignal.timeout(30_000);
+            for (const file of error.files) {
+              scope.uploaded.set(scopedContentKey(error.owner, file.sha256, file.size),
+                await uploadAgentFile(service, error.owner, file.filename, file.size, file.sha256, signal));
+            }
+          } finally { await fs.rm(error.directory, { recursive: true, force: true }); }
+          continue;
+        }
+        if (round >= LOCK_SCOPE_ROUNDS) throw agentFilesBusy();
         const stageKey = `${error.owner.companyId}:${error.owner.id}:${error.root}`;
         const previous = scope.staged.get(stageKey);
         scope.staged.delete(stageKey);
@@ -220,6 +254,10 @@ const contentKey = (sha256: string, size: number) => `${sha256}:${size}`;
 
 /** Stream one file to object storage. The upload fails unless the bytes match
  * the expected size and digest, so a stored object always has that content. */
+function agentFilesBusy() {
+  return new HttpError(503, "Agent files kept changing while this save was retried; try again", { code: "AGENT_FILES_BUSY" });
+}
+
 async function uploadAgentFile(service: ReturnType<typeof storage>, owner: { companyId: string; id: string },
   filename: string, size: number, sha256: string, signal: AbortSignal): Promise<string> {
   const handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -247,8 +285,9 @@ async function uploadAgentFile(service: ReturnType<typeof storage>, owner: { com
  * verified by digest; the commit uses one only for a file with the same digest
  * and size. An object that no commit uses (a refused save, or a crash before
  * the commit) is never authoritative and is removed by the object collector
- * after its grace period. This step is an optimization: a file it could not
- * upload is uploaded by the locked commit as before.
+ * after its grace period. This step is an optimization: if it could not
+ * upload a file, the locked commit stages those bytes, releases the row and
+ * uploads them before it retries (see `withAgentFilesRestoredBeforeLock`).
  */
 export async function uploadAgentFilesBeforeCommit(db: Db, owner: { companyId: string; id: string }, sourceDir: string,
   files: ReadonlyArray<{ path: string; size: number; sha256: string }>): Promise<PreparedAgentFileObjects> {
@@ -268,13 +307,41 @@ export async function uploadAgentFilesBeforeCommit(db: Db, owner: { companyId: s
       prepared.set(key, await uploadAgentFile(service, owner, filename, file.size, file.sha256, signal));
     }
   } catch {
-    // The locked commit uploads whatever is missing and reports its own errors.
+    // The locked commit defers whatever is missing and reports its own errors.
+  }
+  return prepared;
+}
+
+/** The in-memory counterpart of `uploadAgentFilesBeforeCommit`, for an editor
+ * save. `authorize` runs only when an upload is needed, before any bytes are
+ * sent; a refused or failed preparation uploads nothing and the locked commit
+ * reports its own errors. */
+export async function uploadAgentBytesBeforeCommit(db: Db, owner: { companyId: string; id: string }, bytes: Buffer,
+  authorize: () => Promise<void>): Promise<PreparedAgentFileObjects> {
+  const prepared = new Map<string, string>();
+  if (bytes.length === 0) return prepared;
+  try {
+    const [head] = await db.select({ entries: agentFileRoots.entries }).from(agentFileRoots).where(where(owner));
+    if (!head && !durableAgentFilesEnabled()) return prepared;
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    if (head?.entries.some(entry => entry.kind === "file" && entry.sha256 === sha256 && entry.size === bytes.length)) return prepared;
+    const service = storage();
+    await authorize();
+    const { objectKey } = await service.putFile({ companyId: owner.companyId, namespace: `agent-files/${owner.id}`,
+      originalFilename: null, contentType: "application/octet-stream", body: Readable.from([bytes]),
+      byteSize: bytes.length, sha256, signal: AbortSignal.timeout(30_000) });
+    prepared.set(contentKey(sha256, bytes.length), objectKey);
+  } catch {
+    // The locked commit defers whatever is missing and reports its own errors.
   }
   return prepared;
 }
 
 /** Publish immutable bytes before the database head. A failed/uncertain database
- * commit never removes uploaded bytes that may have become authoritative. */
+ * commit never removes uploaded bytes that may have become authoritative.
+ * Under `withAgentFilesRestoredBeforeLock`, bytes without a stored object are
+ * copied out and uploaded after the row lock is released, then the work is
+ * retried; only unscoped maintenance callers upload under the lock. */
 export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: string, importingLegacy = false,
   prepared: PreparedAgentFileObjects = new Map()) {
   const [previous] = await tx.select().from(agentFileRoots).where(where(owner));
@@ -291,6 +358,12 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
     if (total > MAX_AGENT_DIRECTORY_BYTES) throw new AgentFileLimitError("Agent directory exceeds the 2 GiB total storage limit");
   }
   const before = new Map(previous?.entries.map(entry => [entry.path, entry]));
+  // Committed objects are immutable and keyed by content, so a renamed or
+  // copied file reuses its object instead of uploading the same bytes again.
+  const stored = new Map<string, string>();
+  for (const entry of previous?.entries ?? []) if (entry.kind === "file" && entry.objectKey) stored.set(contentKey(entry.sha256, entry.size), entry.objectKey);
+  const scope = restoreScope.getStore();
+  const missing = new Map<string, { relative: string; size: number; sha256: string }>();
   const entries: DurableAgentFileEntry[] = [];
   const signal = AbortSignal.timeout(30_000);
   for (const [relative, entry] of manifest.entries) {
@@ -299,13 +372,16 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
     if (entry.kind !== "file") throw new Error("Agent files cannot contain symbolic links");
     if (entry.size === undefined || entry.mode === undefined || !entry.hash) throw new Error("Agent file metadata is incomplete");
     const old = before.get(relative);
+    const key = contentKey(entry.hash, entry.size);
     let objectKey = old?.kind === "file" && old.sha256 === entry.hash && old.size === entry.size ? old.objectKey
-      : prepared.get(contentKey(entry.hash, entry.size)) ?? null;
+      : prepared.get(key) ?? scope?.uploaded.get(scopedContentKey(owner, entry.hash, entry.size)) ?? stored.get(key) ?? null;
     if (!objectKey && entry.size !== 0) {
-      objectKey = await uploadAgentFile(service, owner, await assertInstructionPathSafe(root, relative), entry.size, entry.hash, signal);
+      if (scope) { if (!missing.has(key)) missing.set(key, { relative, size: entry.size, sha256: entry.hash }); }
+      else objectKey = await uploadAgentFile(service, owner, await assertInstructionPathSafe(root, relative), entry.size, entry.hash, signal);
     }
     entries.push({ path: relative, kind: "file", mode: entry.mode, size: entry.size, sha256: entry.hash, objectKey });
   }
+  if (missing.size) await deferUploads(owner, root, [...missing.values()]);
   if (previous && JSON.stringify(previous.entries) === JSON.stringify(entries)) {
     await mark(root, previous.generation);
     return;
@@ -320,4 +396,26 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
   await tx.insert(agentFileRoots).values({ companyId: owner.companyId, agentId: owner.id, generation, entries })
     .onConflictDoUpdate({ target: [agentFileRoots.companyId, agentFileRoots.agentId], set: { generation, entries, updatedAt: new Date() } });
   await mark(root, generation);
+}
+
+/** Under the row lock: copy the bytes that still need an object out of the
+ * projection (local and bounded by the file limits), then abandon this attempt
+ * so the transaction releases the row before the upload. A reflink copy is
+ * used where the filesystem supports it. The upload verifies the digest. */
+async function deferUploads(owner: { companyId: string; id: string }, root: string,
+  files: ReadonlyArray<{ relative: string; size: number; sha256: string }>): Promise<never> {
+  const directory = path.join(path.dirname(root), `.agent-files-upload-${randomUUID()}`);
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  try {
+    const staged = [];
+    for (const [index, file] of files.entries()) {
+      const filename = path.join(directory, String(index));
+      await fs.copyFile(await assertInstructionPathSafe(root, file.relative), filename, constants.COPYFILE_FICLONE);
+      staged.push({ filename, size: file.size, sha256: file.sha256 });
+    }
+    throw new AgentFilesUploadDeferred(owner, directory, staged);
+  } catch (error) {
+    if (!(error instanceof AgentFilesUploadDeferred)) await fs.rm(directory, { recursive: true, force: true });
+    throw error;
+  }
 }
