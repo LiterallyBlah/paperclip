@@ -11,6 +11,7 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { agentFileStore, fileHash } from "../services/agent-file-store.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
+import { withDirectoryPublicationLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
 
 /** Object storage fixture. Each upload records whether the agent row was locked while it ran. */
 const objects = vi.hoisted(() => ({
@@ -254,6 +255,38 @@ describe("agent file checkpoint locking", () => {
     expect(paths).toEqual(expect.arrayContaining(["first.md", "second.md", entryFile]));
     expect(await fs.readFile(path.join(root, "first.md"), "utf8")).toBe("from the first run");
     expect(await fs.readFile(path.join(root, "second.md"), "utf8")).toBe("from the second run");
+    await expectHeadRestorable();
+  });
+
+  // BLA-8017: a save that waits for another merge of the agent folder must not
+  // hold the agent row meanwhile, or budget fences and edits stall behind it.
+  it("waits for the folder merge lock before it takes the agent row lock", async () => {
+    const copy = await warmRun();
+    await fs.writeFile(path.join(copy.localRoot, "late.md"), "after the folder lock");
+    let releaseFolder!: () => void;
+    const folderHeld = new Promise<void>(resolve => { releaseFolder = resolve; });
+    let folderTaken!: () => void;
+    const folderLocked = new Promise<void>(resolve => { folderTaken = resolve; });
+    // Another merge of the same folder (another save, or another controller).
+    const holder = withDirectoryPublicationLock(root, async () => { folderTaken(); await folderHeld; });
+    await folderLocked;
+    const checkpoint = copies.checkpointWarm({ companyId, runId: copy.runId });
+    try {
+      // The save is now waiting for the folder lock. A second session must be
+      // able to lock the agent row throughout that wait.
+      for (let probe = 0; probe < 10; probe++) {
+        expect(await agentRowLocked()).toBe(false);
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      const generation = (await head()).generation;
+      expect((await head()).entries.map(entry => entry.path)).not.toContain("late.md");
+      releaseFolder();
+      await holder;
+      expect((await checkpoint)?.state).toBe("warm_saved");
+      expect((await head()).generation).not.toBe(generation);
+    } finally { releaseFolder(); await holder; }
+    expect(await fs.readFile(path.join(root, "late.md"), "utf8")).toBe("after the folder lock");
+    expect((await head()).entries.map(entry => entry.path)).toContain("late.md");
     await expectHeadRestorable();
   });
 

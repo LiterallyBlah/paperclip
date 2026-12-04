@@ -257,6 +257,36 @@ describeEmbeddedPostgres("isolated task directory retention", () => {
     expect(await f.ledger()).toMatchObject([{ status: "superseded" }]);
   });
 
+  // BLA-8017: the server's sessions end an idle transaction after a timeout.
+  // The lifecycle lock transaction idles while the directory is captured and
+  // removed, so it must keep its session, and its lock, alive throughout.
+  it("keeps the lifecycle lock through a step longer than the idle-in-transaction timeout", async () => {
+    const f = await fixture();
+    const guarded = createDb(database.connectionString, { idleInTransactionSessionTimeoutMs: 1_000 });
+    const lifecycleKey = `execution_workspace_lifecycle:${f.workspaceId}`;
+    const lifecycleFree = async () => {
+      const [row] = await db.execute<{ acquired: boolean }>(sql`select pg_try_advisory_lock(hashtextextended(${lifecycleKey}, 0)) as acquired`);
+      if (row?.acquired) await db.execute(sql`select pg_advisory_unlock(hashtextextended(${lifecycleKey}, 0))`);
+      return row?.acquired === true;
+    };
+    const probes: boolean[] = [];
+    try {
+      const result = await expireIsolatedTaskDirectory(guarded, await f.row(), {
+        dryRun: false, now: new Date(), notBefore: new Date(Date.now() - DAY_MS), restorePoint: { storage: getStorageService(), keyDurable: true },
+        beforeDelete: async () => {
+          // Three times the session's idle limit, with no statement of its own.
+          for (let probe = 0; probe < 6; probe++) {
+            await new Promise(resolve => setTimeout(resolve, 500));
+            probes.push(await lifecycleFree());
+          }
+        },
+      });
+      expect(probes).toEqual([false, false, false, false, false, false]);
+      expect(result).toMatchObject({ expired: true, skipReason: null });
+      expect(await exists(f.cwd)).toBe(false);
+    } finally { await guarded.$client.end({ timeout: 1 }); }
+  });
+
   it("finishes an interrupted removal on the next sweep", async () => {
     const f = await fixture();
     await expect(f.expire({ beforeDelete: async () => { throw new Error("simulated_crash"); } }))

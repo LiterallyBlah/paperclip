@@ -306,8 +306,9 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
  * Exempt: migrations and backups (their own clients), the long advisory-lock
  * connections of `withDedicatedDbConnection` and the LISTEN connection (no
  * lock or statement timeout; lock-holding dedicated transactions keep their
- * session alive with `withWorkspaceLockKeepalive`), and plugin migrations
- * (transaction-local overrides in `applyMigrations`).
+ * session alive with `withWorkspaceLockKeepalive` or `withTransactionKeepalive`),
+ * and plugin migrations and installs (their own client, created without these
+ * guards at server startup).
  */
 export const SERVER_DATABASE_SESSION_GUARDS = Object.freeze({
   idleInTransactionSessionTimeoutMs: 5 * 60_000,

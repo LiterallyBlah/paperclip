@@ -151,6 +151,34 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     expect(git(f.cwd, "rev-parse", "HEAD")).toBe(f.commitA);
   });
 
+  // BLA-8017: the server's sessions end an idle transaction after a timeout.
+  // The lifecycle lock transaction idles while the worktree is captured and
+  // removed, so it must keep its session, and its lock, alive throughout.
+  it("keeps the lifecycle lock through a step longer than the idle-in-transaction timeout", async () => {
+    const f = await fixture();
+    const guarded = createDb(external ?? database.connectionString, { idleInTransactionSessionTimeoutMs: 1_000 });
+    const lifecycleKey = `execution_workspace_lifecycle:${f.workspaceId}`;
+    const lifecycleFree = async () => {
+      const [lock] = await db.execute<{ acquired: boolean }>(sql`select pg_try_advisory_lock(hashtextextended(${lifecycleKey}, 0)) as acquired`);
+      if (lock?.acquired) await db.execute(sql`select pg_advisory_unlock(hashtextextended(${lifecycleKey}, 0))`);
+      return lock?.acquired === true;
+    };
+    const probes: boolean[] = [];
+    try {
+      const result = await expireReconstructableGitWorkspace(guarded, await f.row(), { dryRun: false, expireBase: false, now: new Date(),
+        beforeDelete: async () => {
+          // Three times the session's idle limit, with no statement of its own.
+          for (let probe = 0; probe < 6; probe++) {
+            await new Promise(resolve => setTimeout(resolve, 500));
+            probes.push(await lifecycleFree());
+          }
+        } });
+      expect(probes).toEqual([false, false, false, false, false, false]);
+      expect(result).toMatchObject({ expired: true });
+      expect(await exists(f.cwd)).toBe(false);
+    } finally { await guarded.$client.end({ timeout: 1 }); }
+  });
+
   it("preserves the contents checkpoint through normal runtime metadata persistence", async () => {
     const f = await fixture();
     const settingsPath = path.join(f.cwd, ".claude/settings.local.json");

@@ -36,7 +36,7 @@ describe.skipIf(!support.supported)("delivery reconciliation survives a terminat
       let backendPid = 0;
       let resume!: () => void;
       const resumed = new Promise<void>(resolve => { resume = resolve; });
-      const worker = coordinator.register(DELIVERY_QUEUES.agentTimers, {
+      coordinator.register(DELIVERY_QUEUES.agentTimers, {
         retryMs: 25,
         hasPending: async () => false,
         run: async () => {
@@ -60,8 +60,7 @@ describe.skipIf(!support.supported)("delivery reconciliation survives a terminat
       expect(errors[0]).toMatchObject({ queue: DELIVERY_QUEUES.agentTimers });
       expect(String((errors[0]!.error as { code?: string }).code ?? errors[0]!.error)).toMatch(/CONNECTION_|57P01/);
 
-      // The failed pass reschedules itself; the next one commits on a fresh connection.
-      worker.wake();
+      // The failed pass reschedules itself (no manual wake); the next one commits on a fresh connection.
       await expect.poll(async () => (await control.execute<{ runs: number }>(sql`select runs from delivery_probe where id = 1`))[0]!.runs, { timeout: 5_000 })
         .toBeGreaterThanOrEqual(1);
       await new Promise(resolve => setTimeout(resolve, 100));

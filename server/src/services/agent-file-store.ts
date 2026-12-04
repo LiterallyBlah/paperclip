@@ -10,7 +10,7 @@ import { Readable } from "node:stream";
 import path from "node:path";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { agents, activityLog, agentInstructionHeads, agentInstructionRevisions, resourceLifecycleEvents, fileStorageDb, type Db } from "@paperclipai/db";
-import { captureDirectorySnapshot, mergeDirectoryWithBaseline, type DirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import { captureDirectorySnapshot, mergeDirectoryWithBaseline, withDirectoryPublicationLock, type DirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { HttpError, conflict, notFound, unprocessable } from "../errors.js";
 import { authorizeInstructionCommit, authorizeInstructionRead } from "./agent-instruction-authorization.js";
 import { assertInstructionPathSafe, instructionPath, instructionBytes, materializeInstructionBytes, readInstructionBytes, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
@@ -190,6 +190,10 @@ export async function isAgentFileSaveRecorded(tx: Tx, agent: Agent, relative: st
   return Boolean(recorded);
 }
 
+/** How long a save waits for another save of the same agent folder. It waits
+ * before the row lock, so this matches the row-lock wait it replaces. */
+const AGENT_FILE_MERGE_LOCK_WAIT_MS = 2 * 60_000;
+
 export function agentFileStore(db: Db) {
   db = fileStorageDb(db);
   async function locked<T>(companyId: string, agentId: string, actor: AuthorizationActor, write: boolean,
@@ -367,7 +371,14 @@ export function agentFileStore(db: Db) {
       const prepared = input.checkpoint ? await uploadAgentFilesBeforeCommit(db, target, input.sourceDir, input.checkpoint.entries
         .filter(([name, entry]) => entry.kind === "file" && JSON.stringify(incoming.entries.get(name)) !== JSON.stringify(input.baseline.entries.get(name)))
         .map(([name, entry]) => ({ path: name, size: entry.size!, sha256: entry.hash! }))) : undefined;
-      return locked(input.companyId, input.agentId, actor, true, async (tx, agent, root, bound) => {
+      // Take the folder's merge lock before the agent row lock (BLA-8017).
+      // Waiting for another merge of this folder then holds no row, so budget
+      // fences and other writers of the agent row are not stalled behind it.
+      // The lock is held through the commit, so saves still apply one at a time.
+      const lockedRoot = resolveManagedInstructionsRoot(target);
+      await fs.mkdir(path.dirname(lockedRoot), { recursive: true, mode: 0o700 });
+      return withDirectoryPublicationLock(lockedRoot, () => locked(input.companyId, input.agentId, actor, true, async (tx, agent, root, bound) => {
+        if (root !== lockedRoot) throw conflict("Agent files folder changed; retry the file synchronization");
         if (deriveBundleState(agent).entryFile !== requestedEntry) throw conflict("Agent instructions entry changed; retry the file synchronization");
         const entryPath = deriveBundleState(agent).entryFile;
         if (incoming.entries.get(entryPath)?.kind !== "file") throw unprocessable("The configured instruction entry cannot be deleted");
@@ -432,7 +443,7 @@ export function agentFileStore(db: Db) {
         }
         assertDirectorySize(total, finalEntries.size);
         const entryBefore = changed.includes(entryPath) ? await readInstructionBytes(root, entryPath) : null;
-        await mergeDirectoryWithBaseline({ ...input, baseline: applyBaseline, targetDir: root,
+        await mergeDirectoryWithBaseline({ ...input, baseline: applyBaseline, targetDir: root, targetLockHeld: true,
           ...(input.checkpoint ? { snapshots: { source: incoming, current } } : {}) });
         // A run that changed the saved instruction entry saved it: name the entry
         // and its resulting bytes so instruction history can show this save.
@@ -442,7 +453,7 @@ export function agentFileStore(db: Db) {
         await audit(tx, agent, bound, { sourceRunId: currentPluginInteractionOrigin()?.runId ?? actor.runId, contract: AGENT_FILES_CONTRACT,
           ...(entry ? { path: entryPath, contentHash: fileHash(entry), byteLength: entry.length } : {}) });
         return { storageWarning: storageWarning(total, finalEntries.size, fullFile) };
-      }, [...changedMentions.values()].map(value => value.text), prepared);
+      }, [...changedMentions.values()].map(value => value.text), prepared), process.env, AGENT_FILE_MERGE_LOCK_WAIT_MS);
     },
   };
 }
