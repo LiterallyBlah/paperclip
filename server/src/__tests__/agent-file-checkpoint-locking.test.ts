@@ -17,6 +17,9 @@ import { withDirectoryPublicationLock } from "@paperclipai/adapter-utils/workspa
 const objects = vi.hoisted(() => ({
   bytes: new Map<string, Buffer>(),
   uploads: [] as Array<{ objectKey: string; sha256: string; agentRowLocked: boolean | null }>,
+  /** Every upload attempt, including failed ones, with the probe result taken while it ran. */
+  attempts: [] as Array<{ sha256: string; agentRowLocked: boolean | null; failed: boolean }>,
+  failNext: 0,
   probe: null as null | (() => Promise<boolean>),
   gate: null as null | Promise<void>,
   started: null as null | (() => void),
@@ -31,6 +34,10 @@ vi.mock("../storage/index.js", () => ({ getStorageService: () => ({
     expect(body.length).toBe(input.byteSize);
     expect(fileHash(body)).toBe(input.sha256);
     const agentRowLocked = objects.probe ? await objects.probe() : null;
+    const failed = objects.failNext > 0;
+    if (failed) objects.failNext--;
+    objects.attempts.push({ sha256: input.sha256, agentRowLocked, failed });
+    if (failed) throw new Error("fixture upload failed once");
     objects.started?.();
     if (objects.gate) await objects.gate;
     if (objects.delayMs) await new Promise(resolve => setTimeout(resolve, objects.delayMs));
@@ -108,7 +115,7 @@ describe("agent file checkpoint locking", () => {
     home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "agent-file-checkpoint-locking-")));
     vi.stubEnv("PAPERCLIP_HOME", home);
     vi.stubEnv("PAPERCLIP_DURABLE_AGENT_FILES", "true");
-    objects.bytes.clear(); objects.uploads.length = 0; objects.probe = null; objects.gate = null; objects.started = null; objects.delayMs = 0;
+    objects.bytes.clear(); objects.uploads.length = 0; objects.attempts.length = 0; objects.failNext = 0; objects.probe = null; objects.gate = null; objects.started = null; objects.delayMs = 0;
     companyId = randomUUID(); agentId = randomUUID(); userId = randomUUID();
     root = resolveManagedInstructionsRoot({ id: agentId, companyId, name: "Owner", adapterConfig: {} });
     await db.insert(companies).values({ id: companyId, name: "Checkpoint locking", issuePrefix: randomUUID().slice(0, 8) });
@@ -191,6 +198,64 @@ describe("agent file checkpoint locking", () => {
     const entry = (await head()).entries.find(candidate => candidate.path === "notes.md");
     expect(entry).toMatchObject({ kind: "file", sha256: fileHash(Buffer.from("turn one")), objectKey: objects.uploads[0]!.objectKey });
     await expectHeadRestorable();
+  });
+
+  /** The committed head must rebuild the folder from object storage alone. */
+  async function expectRestoredFromHead(expected: Record<string, string>) {
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(path.join(path.dirname(root), "file-sync", "durable-generation"), { force: true });
+    for (const [name, contents] of Object.entries(expected)) {
+      const bytes = await agentFileStore(db).read(companyId, agentId, name, board());
+      expect(bytes?.toString("utf8"), name).toBe(contents);
+    }
+  }
+
+  // BLA-8055: when the upload before the commit fails, the commit must not
+  // upload the missing bytes while it holds the agent row.
+  it("retries a failed checkpoint upload after releasing the agent row lock", async () => {
+    const copy = await warmRun();
+    objects.attempts.length = 0;
+    objects.probe = agentRowLocked;
+    objects.failNext = 1;
+    await fs.writeFile(path.join(copy.localRoot, "notes.md"), "survives a failed upload");
+    const saved = (await copies.checkpointWarm({ companyId, runId: copy.runId }))!;
+    expect(saved).toMatchObject({ state: "warm_saved", errorCode: null });
+    const sha256 = fileHash(Buffer.from("survives a failed upload"));
+    expect(objects.attempts.map(attempt => attempt.failed)).toEqual([true, false]);
+    expect(objects.attempts).toEqual(objects.attempts.map(() => ({ sha256, agentRowLocked: false, failed: expect.any(Boolean) })));
+    expect((await head()).entries.find(entry => entry.path === "notes.md")).toMatchObject({ sha256, objectKey: objects.uploads.at(-1)!.objectKey });
+    await expectHeadRestorable();
+    await expectRestoredFromHead({ "notes.md": "survives a failed upload", [entryFile]: "# Policy\n" });
+  });
+
+  it("uploads a stopped save's bytes outside the agent row lock, also after a failed upload", async () => {
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", responsibleUserId: userId });
+    const copy = (await copies.prepare({ companyId, agentId, runId, cwd: home }))!;
+    objects.attempts.length = 0;
+    objects.probe = agentRowLocked;
+    objects.failNext = 1;
+    await fs.writeFile(path.join(copy.localRoot, "stopped.md"), "saved after the process stopped");
+    expect((await copies.collectStopped({ companyId, runId }))?.state).toBe("saved");
+    const sha256 = fileHash(Buffer.from("saved after the process stopped"));
+    expect(objects.attempts.filter(attempt => attempt.failed)).toHaveLength(1);
+    expect(objects.attempts.filter(attempt => !attempt.failed)).toHaveLength(1);
+    expect(objects.attempts).toEqual(objects.attempts.map(() => ({ sha256, agentRowLocked: false, failed: expect.any(Boolean) })));
+    expect((await head()).entries.find(entry => entry.path === "stopped.md")).toMatchObject({ sha256, objectKey: objects.uploads.at(-1)!.objectKey });
+    await expectHeadRestorable();
+    await expectRestoredFromHead({ "stopped.md": "saved after the process stopped", [entryFile]: "# Policy\n" });
+  });
+
+  it("uploads an editor save's bytes outside the agent row lock", async () => {
+    await warmRun();
+    objects.attempts.length = 0;
+    objects.probe = agentRowLocked;
+    const edited = await agentFileStore(db).write({ companyId, agentId, path: entryFile, bytes: Buffer.from("# Edited outside the lock\n"),
+      baseHash: fileHash(Buffer.from("# Policy\n")) }, board());
+    expect(edited.changed).toBe(true);
+    expect(objects.attempts).toEqual([{ sha256: fileHash(Buffer.from("# Edited outside the lock\n")), agentRowLocked: false, failed: false }]);
+    await expectHeadRestorable();
+    await expectRestoredFromHead({ [entryFile]: "# Edited outside the lock\n" });
   });
 
   it("uploads nothing when the run lost its save permission before the checkpoint", async () => {

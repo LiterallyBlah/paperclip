@@ -13,7 +13,7 @@ import type { Agent, Approval, CompanySkill, PermissionKey, Routine, RoutineTrig
 import { conflict, HttpError, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import { adoptAgentFiles, agentFilePath, fileHash, readAgentFile, snapshotAgentFiles } from "./agent-file-store.js";
-import { invalidateAgentFileProjection, persistDurableAgentFiles } from "./agent-file-durability.js";
+import { invalidateAgentFileProjection, persistDurableAgentFiles, withAgentFilesRestoredBeforeLock } from "./agent-file-durability.js";
 import { assertInstructionPathSafe, instructionBytes, materializeInstructionBytes } from "./agent-instruction-files.js";
 import { agentInstructionRevisionService } from "./agent-instruction-revisions.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -1086,7 +1086,7 @@ export function builtInAgentService(db: Db) {
       // Persist only the pending operation's baseline hashes before touching
       // files. If a write or DB commit fails, the next reconciliation can accept
       // already-applied bytes and retry. This is not instruction revision history.
-      const prepared = await fileStorageDb(db).transaction(async (tx) => {
+      const prepared = await withAgentFilesRestoredBeforeLock(() => fileStorageDb(db).transaction(async (tx) => {
         const [current] = await tx.select().from(agents).where(and(eq(agents.companyId, agent.companyId), eq(agents.id, agent.id))).for("update");
         if (!current) throw notFound("Built-in agent not found");
         if (agentInstructionsBundleMode(current) !== "managed") return false;
@@ -1134,9 +1134,9 @@ export function builtInAgentService(db: Db) {
         await tx.update(builtInManagedResources).set({ defaultsJson: { ...latest.defaultsJson,
           pendingInstructionsUpdate: { stockHash: stock, baseHashes, nextHashes } }, updatedAt: new Date() }).where(bindingWhere);
         return true;
-      });
+      }));
       if (!prepared) return currentState;
-      return fileStorageDb(db).transaction(async (tx) => {
+      return withAgentFilesRestoredBeforeLock(() => fileStorageDb(db).transaction(async (tx) => {
         const [current] = await tx.select().from(agents).where(and(eq(agents.companyId, agent.companyId), eq(agents.id, agent.id))).for("update");
         if (!current) throw notFound("Built-in agent not found");
         if (agentInstructionsBundleMode(current) !== "managed") return currentState;
@@ -1169,7 +1169,7 @@ export function builtInAgentService(db: Db) {
           details: { source: "built-in-stock-update", bundleKey: definition.key, stockHash: stock } });
         return stockState({ resourceKind: "instructions", resourceKey: "AGENTS.md", resourceId: agent.id,
           stockVersion: bundle.stockVersion, latestStockHash: stock, currentHash: stock, bindingStockHash: stock });
-      });
+      }));
     }
 
     const shouldWrite =

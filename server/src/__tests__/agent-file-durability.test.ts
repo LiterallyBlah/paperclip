@@ -113,6 +113,11 @@ describe("durable agent file authority", () => {
 
   it("rejects a rename that waits behind a concurrent source edit", async () => {
     await store().write({ companyId, agentId, path: "AGENTS.md", bytes: Buffer.from("Original"), baseHash: null }, actor());
+    // Real writers upload their bytes before the row lock (BLA-8055). This raw
+    // writer reuses a stored object instead, so its commit needs no upload and
+    // keeps its place ahead of the rename. A commit that needs an upload
+    // releases the row first and then runs again from the start.
+    await store().write({ companyId, agentId, path: "SPARE.md", bytes: Buffer.from("Concurrent edit"), baseHash: null }, actor());
     let enter!: () => void, release!: () => void;
     const entered = new Promise<void>(resolve => { enter = resolve; });
     const released = new Promise<void>(resolve => { release = resolve; });

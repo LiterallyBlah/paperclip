@@ -1,5 +1,5 @@
 import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
-import { invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles } from "./agent-file-durability.js";
+import { invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
@@ -786,7 +786,8 @@ export function agentInstructionsService(db?: Db) {
   // may have become the configured entry since the route loaded its agent.
   async function withCurrentAgent<T>(agent: AgentLike, relativePath: string, operation: (current: AgentLike) => Promise<T>) {
     if (!db) return operation(agent);
-    return db.transaction(async (tx) => {
+    const database = db;
+    return withAgentFilesRestoredBeforeLock(() => database.transaction(async (tx) => {
       const [current] = await tx.select().from(agents)
         .where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
       if (!current) throw notFound("Agent not found");
@@ -800,7 +801,7 @@ export function agentInstructionsService(db?: Db) {
       const result = await operation(current);
       if (root) await persistDurableAgentFiles(tx, current, root);
       return result;
-    });
+    }));
   }
   async function writeFile(...args: Parameters<typeof writeFileUnversioned>) {
     return withCurrentAgent(args[0], args[1], (current) => writeFileUnversioned(current, args[1], args[2], args[3]));
@@ -890,7 +891,8 @@ export function agentInstructionsService(db?: Db) {
     ...args: Parameters<typeof materializeManagedBundleUnversioned>
   ) {
     if (!db) throw unprocessable("Bundle initialization requires the database-backed instructions service");
-    return db.transaction(async (tx) => {
+    const database = db;
+    return withAgentFilesRestoredBeforeLock(() => database.transaction(async (tx) => {
       const agent = args[0];
       const [owner] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
       if (!owner) throw notFound("Agent not found");
@@ -907,14 +909,15 @@ export function agentInstructionsService(db?: Db) {
       const result = await materializeManagedBundleUnversioned(...args);
       await persistDurableAgentFiles(tx, owner, root);
       return result;
-    });
+    }));
   }
 
   // Public managed reads and configuration changes share the same row lock as
   // editor/runtime writes. Internal helpers operate on the already-loaded tree.
   async function withProjection<T>(agent: AgentLike, write: boolean, operation: (current: AgentLike, connection?: Pick<Db, "select">) => Promise<T>, managedDestination = false) {
     if (!db) return operation(agent);
-    return db.transaction(async tx => {
+    const database = db;
+    return withAgentFilesRestoredBeforeLock(() => database.transaction(async tx => {
       const [current] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
       if (!current) throw notFound("Agent not found");
       const managed = agentInstructionsBundleMode(current) !== "external";
@@ -924,7 +927,7 @@ export function agentInstructionsService(db?: Db) {
       const result = await operation(current, tx);
       if (write && root) await persistDurableAgentFiles(tx, current, root);
       return result;
-    });
+    }));
   }
 
   return {
