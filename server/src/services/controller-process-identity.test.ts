@@ -13,6 +13,16 @@ describe("server database client options", () => {
     expect(options.applicationName!.length).toBeLessThanOrEqual(63);
   });
 
+  it("adds the session guards on embedded PostgreSQL only, and lets the environment override or disable them (BLA-8017)", () => {
+    expect(serverDatabaseClientOptions({}, { embeddedPostgres: true })).toEqual({
+      applicationName: `paperclip:${currentControllerBootId()}`,
+      idleInTransactionSessionTimeoutMs: 300_000, lockTimeoutMs: 120_000, statementTimeoutMs: 600_000,
+    });
+    expect(serverDatabaseClientOptions({ DATABASE_LOCK_TIMEOUT_MS: "0", DATABASE_STATEMENT_TIMEOUT_MS: "30000" }, { embeddedPostgres: true }))
+      .toMatchObject({ idleInTransactionSessionTimeoutMs: 300_000, lockTimeoutMs: 0, statementTimeoutMs: 30_000 });
+    expect(serverDatabaseClientOptions({})).not.toHaveProperty("idleInTransactionSessionTimeoutMs");
+  });
+
   it("keeps an operator's DATABASE_APPLICATION_NAME", () => {
     expect(serverDatabaseClientOptions({ DATABASE_APPLICATION_NAME: "paperclip-web" }).applicationName).toBe("paperclip-web");
   });

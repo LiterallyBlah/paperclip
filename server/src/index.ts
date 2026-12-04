@@ -759,8 +759,11 @@ async function startServerWithDatabaseTeardown(
       autoApply: shouldAutoApplyFirstRunMigrations,
     });
   
-    db = createDb(embeddedConnectionString, serverDatabaseClientOptions());
-    pluginMigrationDb = db;
+    db = createDb(embeddedConnectionString, serverDatabaseClientOptions(process.env, { embeddedPostgres: true }));
+    // Plugin migrations and installs get their own client without the session
+    // guards (BLA-8017): a DDL step may wait for, or run, longer than an app
+    // statement. As with an external migration URL, only DATABASE_* settings apply.
+    pluginMigrationDb = createDb(embeddedConnectionString, serverDatabaseClientOptions());
     logger.info("Embedded PostgreSQL ready");
     activeDatabaseConnectionString = embeddedConnectionString;
     resolvedEmbeddedPostgresPort = port;

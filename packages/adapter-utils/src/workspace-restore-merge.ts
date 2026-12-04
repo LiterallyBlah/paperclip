@@ -551,6 +551,7 @@ export async function withDirectoryPublicationLock<T>(
   targetDir: string,
   fn: (canonicalTargetDir: string) => Promise<T>,
   env: NodeJS.ProcessEnv = process.env,
+  waitMs: number = LOCK_WAIT_MS,
 ): Promise<T> {
   const absoluteTarget = path.resolve(targetDir);
   const parent = await fs.realpath(path.dirname(absoluteTarget));
@@ -568,7 +569,7 @@ export async function withDirectoryPublicationLock<T>(
   return withCanonicalDirectoryMergeLock(canonicalTargetDir, async () => {
     await assertSafeLeaf();
     return fn(canonicalTargetDir);
-  }, env);
+  }, env, undefined, waitMs);
 }
 
 export async function tryWithDirectoryMergeLock<T>(targetDir: string, fn: () => Promise<T>): Promise<T | undefined> {
@@ -764,12 +765,19 @@ export async function mergeDirectoryWithBaseline(input: {
   /** Caller holds the target's writer lock and validated an immutable sparse
    * source. Unchanged entries need no payload and are never copied. */
   snapshots?: { source: DirectorySnapshot; current?: DirectorySnapshot };
+  /** The caller already holds the target's directory merge lock (for example
+   * taken before a database row lock, so the lock wait holds no row). The
+   * merge then runs without acquiring it again. */
+  targetLockHeld?: boolean;
 }): Promise<void> {
   const capture = input.workspaceSnapshotIsolation === "worker" ? captureDirectorySnapshotOffThread : captureDirectorySnapshot;
   const options = { exclude: input.baseline.exclude, ignoredPaths: input.baseline.ignoredPaths, diskBacked: true };
   const source = input.snapshots?.source ?? await capture(input.sourceDir, options);
+  const underLock = input.targetLockHeld
+    ? async (fn: (canonicalTargetDir: string) => Promise<void>) => fn(await fs.realpath(input.targetDir))
+    : (fn: (canonicalTargetDir: string) => Promise<void>) => withDirectoryMergeLock(input.targetDir, fn);
   try {
-    await withDirectoryMergeLock(input.targetDir, async (canonicalTargetDir) => {
+    await underLock(async (canonicalTargetDir) => {
       await input.beforeApply?.();
       if (!input.snapshots?.current && directorySnapshotsMatch(input.baseline, source)) {
         await input.afterApply?.();

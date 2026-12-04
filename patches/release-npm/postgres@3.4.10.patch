@@ -1,0 +1,258 @@
+diff -ru pg3410.orig/cjs/src/connection.js pg3410/cjs/src/connection.js
+--- a/cjs/src/connection.js
++++ b/cjs/src/connection.js
+@@ -181,8 +181,8 @@
+     return write(buffer)
+       && !q.describeFirst
+       && !q.cursorFn
+-      && sent.length < max_pipeline
+       && (!q.options.onexecute || q.options.onexecute(connection))
++      && sent.length < max_pipeline
+   }
+ 
+   function toBuffer(q) {
+@@ -333,6 +333,8 @@
+       remaining = 0
+       incomings = null
+     }
++
++    incoming.length === 0 && (incoming = Buffer.alloc(0))
+   }
+ 
+   async function connect() {
+@@ -441,6 +443,7 @@
+     remaining = 0
+     incomings = null
+     clearImmediate(nextWriteTimer)
++    chunk = nextWriteTimer = null
+     socket.removeListener('data', data)
+     socket.removeListener('connect', connected)
+     idleTimer.cancel()
+@@ -454,6 +457,9 @@
+       return reconnect()
+ 
+     !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
++    query = results = errorResponse = null
++    result = new Result()
++    rows = 0
+     closedTime = performance.now()
+     hadError && options.shared.retries++
+     delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
+diff -ru pg3410.orig/cjs/src/index.js pg3410/cjs/src/index.js
+--- a/cjs/src/index.js
++++ b/cjs/src/index.js
+@@ -216,8 +216,19 @@
+       : move(c, reserved)
+     c.reserved.release = true
+ 
++    let closedError
++    c.onclose = error => {
++      closedError = error
++      while (queue.length)
++        queue.shift().reject(error)
++    }
++
+     const sql = Sql(handler)
+     sql.release = () => {
++      if (closedError)
++        return
++      closedError = Errors.connection('CONNECTION_RELEASED', options)
++      c.onclose = null
+       c.reserved = null
+       onopen(c)
+     }
+@@ -225,6 +236,8 @@
+     return sql
+ 
+     function handler(q) {
++      if (closedError)
++        return q.reject(closedError)
+       c.queue === full
+         ? queue.push(q)
+         : c.execute(q) || move(c, full)
+@@ -236,13 +249,19 @@
+     const queries = Queue()
+     let savepoints = 0
+       , connection
++      , closedError
+       , prepare = null
+ 
+     try {
+       await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
+       return await Promise.race([
+         scope(connection, fn),
+-        new Promise((_, reject) => connection.onclose = reject)
++        new Promise((_, reject) => connection.onclose = error => {
++          closedError = error
++          while (queries.length)
++            queries.shift().reject(error)
++          reject(error)
++        })
+       ])
+     } catch (error) {
+       throw error
+@@ -290,6 +309,8 @@
+ 
+       function handler(q) {
+         q.catch(e => uncaughtError || (uncaughtError = e))
++        if (closedError)
++          return q.reject(closedError)
+         c.queue === full
+           ? queries.push(q)
+           : c.execute(q) || move(c, full)
+diff -ru pg3410.orig/cjs/src/queue.js pg3410/cjs/src/queue.js
+--- a/cjs/src/queue.js
++++ b/cjs/src/queue.js
+@@ -9,10 +9,10 @@
+       return xs.length - index
+     },
+     remove: (x) => {
+-      const index = xs.indexOf(x)
+-      return index === -1
++      const at = xs.indexOf(x, index)
++      return at === -1
+         ? null
+-        : (xs.splice(index, 1), x)
++        : (xs.splice(at, 1), x)
+     },
+     push: (x) => (xs.push(x), x),
+     shift: () => {
+@@ -21,6 +21,9 @@
+       if (index === xs.length) {
+         index = 0
+         xs = []
++      } else if (index > 1024 && index * 2 > xs.length) {
++        xs = xs.slice(index)
++        index = 0
+       } else {
+         xs[index - 1] = undefined
+       }
+diff -ru pg3410.orig/src/connection.js pg3410/src/connection.js
+--- a/src/connection.js
++++ b/src/connection.js
+@@ -181,8 +181,8 @@
+     return write(buffer)
+       && !q.describeFirst
+       && !q.cursorFn
+-      && sent.length < max_pipeline
+       && (!q.options.onexecute || q.options.onexecute(connection))
++      && sent.length < max_pipeline
+   }
+ 
+   function toBuffer(q) {
+@@ -333,6 +333,8 @@
+       remaining = 0
+       incomings = null
+     }
++
++    incoming.length === 0 && (incoming = Buffer.alloc(0))
+   }
+ 
+   async function connect() {
+@@ -441,6 +443,7 @@
+     remaining = 0
+     incomings = null
+     clearImmediate(nextWriteTimer)
++    chunk = nextWriteTimer = null
+     socket.removeListener('data', data)
+     socket.removeListener('connect', connected)
+     idleTimer.cancel()
+@@ -454,6 +457,9 @@
+       return reconnect()
+ 
+     !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
++    query = results = errorResponse = null
++    result = new Result()
++    rows = 0
+     closedTime = performance.now()
+     hadError && options.shared.retries++
+     delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
+diff -ru pg3410.orig/src/index.js pg3410/src/index.js
+--- a/src/index.js
++++ b/src/index.js
+@@ -216,8 +216,19 @@
+       : move(c, reserved)
+     c.reserved.release = true
+ 
++    let closedError
++    c.onclose = error => {
++      closedError = error
++      while (queue.length)
++        queue.shift().reject(error)
++    }
++
+     const sql = Sql(handler)
+     sql.release = () => {
++      if (closedError)
++        return
++      closedError = Errors.connection('CONNECTION_RELEASED', options)
++      c.onclose = null
+       c.reserved = null
+       onopen(c)
+     }
+@@ -225,6 +236,8 @@
+     return sql
+ 
+     function handler(q) {
++      if (closedError)
++        return q.reject(closedError)
+       c.queue === full
+         ? queue.push(q)
+         : c.execute(q) || move(c, full)
+@@ -236,13 +249,19 @@
+     const queries = Queue()
+     let savepoints = 0
+       , connection
++      , closedError
+       , prepare = null
+ 
+     try {
+       await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
+       return await Promise.race([
+         scope(connection, fn),
+-        new Promise((_, reject) => connection.onclose = reject)
++        new Promise((_, reject) => connection.onclose = error => {
++          closedError = error
++          while (queries.length)
++            queries.shift().reject(error)
++          reject(error)
++        })
+       ])
+     } catch (error) {
+       throw error
+@@ -290,6 +309,8 @@
+ 
+       function handler(q) {
+         q.catch(e => uncaughtError || (uncaughtError = e))
++        if (closedError)
++          return q.reject(closedError)
+         c.queue === full
+           ? queries.push(q)
+           : c.execute(q) || move(c, full)
+diff -ru pg3410.orig/src/queue.js pg3410/src/queue.js
+--- a/src/queue.js
++++ b/src/queue.js
+@@ -9,10 +9,10 @@
+       return xs.length - index
+     },
+     remove: (x) => {
+-      const index = xs.indexOf(x)
+-      return index === -1
++      const at = xs.indexOf(x, index)
++      return at === -1
+         ? null
+-        : (xs.splice(index, 1), x)
++        : (xs.splice(at, 1), x)
+     },
+     push: (x) => (xs.push(x), x),
+     shift: () => {
+@@ -21,6 +21,9 @@
+       if (index === xs.length) {
+         index = 0
+         xs = []
++      } else if (index > 1024 && index * 2 > xs.length) {
++        xs = xs.slice(index)
++        index = 0
+       } else {
+         xs[index - 1] = undefined
+       }
