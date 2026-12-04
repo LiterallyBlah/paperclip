@@ -1889,10 +1889,12 @@ export function routineService(
       await assertAgentInteraction(tx, { companyId: input.routine.companyId, actorAgentId: interactionActorAgentId,
         actorCompanyId: interactionActorCompanyId,
         operation: "assign", targetAgentId: assigneeAgentId, parentIssueId: input.routine.parentIssueId,
-        // A manual agent run creates its issue as that agent, and issueService.create re-checks
-        // assign + parent under its own row locks on another connection. Locking the parent
-        // here too would make that check wait on this transaction forever (BLA-7676).
-        texts: [title, description ?? ""], lock: !(input.source === "manual" && input.actor?.agentId) });
+        // No row locks here. The issue insert (parent FK) and the assignee wakeup run on other
+        // pooled connections while this transaction holds the routine lock, so a parent or agent
+        // lock taken here makes them wait on this transaction. Postgres cannot see that as a
+        // deadlock; it ends only at lock_timeout (BLA-7676 manual runs, BLA-8227 scheduled runs).
+        // issueService.create re-checks an agent creator's assign + parent under its own locks.
+        texts: [title, description ?? ""], lock: false });
 
       if (input.trigger && (input.source === "webhook" || input.source === "schedule")) {
         const currentTrigger = await txDb.select().from(routineTriggers).where(eq(routineTriggers.id, input.trigger.id)).then((rows) => rows[0]);
