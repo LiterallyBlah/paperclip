@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
-import { compactHostedEntries, comparisonPaths, HOSTED_SHARD_COUNTS, planSummary, planTasks } from "../ci-plan.mjs";
+import { boundedPlan, compactHostedEntries, comparisonPaths, HOSTED_SHARD_COUNTS, planSummary, planTasks } from "../ci-plan.mjs";
 import { mergeDiff } from "../ci-diff.mjs";
 import { planLane } from "../../../scripts/ci-typecheck-lane.mjs";
 
@@ -647,4 +647,17 @@ test("complete merge trees handle more than 300 files, base advancement, renames
   assert.throws(() => mergeDiff(head, base, directory), /expected PR head/);
   assert.throws(() => mergeDiff(prHead, prHead, directory), /merge commit/);
   assert.throws(() => mergeDiff("f".repeat(40), prHead, directory));
+});
+
+test("a plan too large for a step environment becomes a forced full plan without file lists", () => {
+  const paths = Array.from({ length: 3000 }, (_, index) => `server/src/services/generated-${index}-${"x".repeat(40)}.ts`);
+  const large = plan(paths);
+  assert.ok(Buffer.byteLength(JSON.stringify(large)) > 60_000);
+  const bounded = boundedPlan(large, (reason) => plan([], { forceReason: reason }));
+  assert.ok(Buffer.byteLength(JSON.stringify(bounded)) <= 60_000);
+  assert.deepEqual(bounded.changed, []);
+  assert.match(bounded.forceReason, /^Diff too large for an incremental plan \(3000 files\)/);
+  assert.ok(Object.values(bounded.jobs).every((lane) => lane.run));
+  const small = plan(["server/src/index.ts"]);
+  assert.equal(boundedPlan(small, () => assert.fail("must not replan")), small);
 });

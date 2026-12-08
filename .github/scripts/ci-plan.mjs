@@ -175,6 +175,16 @@ export function planTasks({ config, lanes, paths, mode = "enabled", forceReason 
   return { version: 1, mode, forceReason, changed, documentation: changed.filter(documentationInput), reasons, jobs };
 }
 
+// GitHub passes the plan to later steps as an environment variable. One
+// variable over the kernel's per-string limit (128 KiB) fails every consuming
+// step with "Argument list too long" (seen on a 688-file vendor merge). Such a
+// diff runs full CI anyway, so drop the file lists and force it.
+export const MAX_CI_PLAN_BYTES = 60_000;
+export function boundedPlan(plan, replan, maxBytes = MAX_CI_PLAN_BYTES) {
+  if (Buffer.byteLength(JSON.stringify(plan)) <= maxBytes) return plan;
+  return replan(`Diff too large for an incremental plan (${plan.changed.length} files); full CI`);
+}
+
 export function planSummary(plan) {
   const rows = Object.entries(plan.jobs).map(([job, lane]) => {
     const scheduled = lane.hosted_total !== undefined
@@ -209,7 +219,9 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
           { encoding: "utf8" }).split("\0").filter(Boolean);
       }
     } catch (error) { forceReason ??= `Diff unavailable: ${error.message}`; }
-    const plan = planTasks({ config, lanes, paths, mode: process.env.CI_INCREMENTAL_MODE || "enabled", forceReason });
+    const mode = process.env.CI_INCREMENTAL_MODE || "enabled";
+    const plan = boundedPlan(planTasks({ config, lanes, paths, mode, forceReason }),
+      (reason) => planTasks({ config, lanes, paths: [], mode, forceReason: reason }));
     if (diff) plan.diff = diff;
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `plan=${JSON.stringify(plan)}\n`);
     else console.log(JSON.stringify(plan, null, 2));
