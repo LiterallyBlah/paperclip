@@ -11,7 +11,12 @@ import {
   resolveServerParallelWorkers,
   resolveWorkspaceParallelWorkers,
 } from "../ci/vitest-workers.mjs";
-import { partitionWorkspaceProjects, selectWorkspaceProjectsShard } from "../ci/workspaces-b-shard.mjs";
+import {
+  DEFAULT_WORKSPACE_PROJECT_WEIGHT_MS,
+  WORKSPACES_B_PROJECT_DURATIONS_MS,
+  partitionWorkspaceProjects,
+  selectWorkspaceProjectsShard,
+} from "../ci/workspaces-b-shard.mjs";
 import { discoverWorkspacePackagePaths, ensureAllWorkspaceLinksCurrent } from "../ensure-workspace-package-links.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -307,8 +312,30 @@ test("general-workspaces-b 2-shard split partitions projects cleanly without Vit
 
   assert.equal(shard0.workspacesVitestShard, null);
   assert.equal(shard1.workspacesVitestShard, null);
-  assert.deepEqual(shard0.workspaceProjects, ["@paperclipai/adapter-utils"]);
-  assert.ok(shard1.workspaceProjects.length === unsharded.workspaceProjects.length - 1);
+  // adapter-utils (~135s) is weighed against the other projects together; the LPT
+  // split tops its shard up with the smallest projects once the rest outweigh it.
+  assert.deepEqual(shard0.workspaceProjects, [
+    "@paperclipai/skills-catalog",
+    "@paperclipai/adapter-utils",
+    "@paperclipai/adapter-cursor-cloud",
+  ]);
+  assert.ok(!shard1.workspaceProjects.includes("@paperclipai/adapter-utils"));
+  assert.equal(shard0.workspaceProjects.length + shard1.workspaceProjects.length, unsharded.workspaceProjects.length);
+
+  // Balanced: the weighted totals differ by no more than the smallest project moved
+  // onto the adapter-utils shard.
+  const [weighted0, weighted1] = partitionWorkspaceProjects(unsharded.workspaceProjects, 2);
+  assert.deepEqual(weighted0.projects, shard0.workspaceProjects);
+  assert.deepEqual(weighted1.projects, shard1.workspaceProjects);
+  const smallestTopUp = Math.min(
+    ...shard0.workspaceProjects
+      .filter((project) => project !== "@paperclipai/adapter-utils")
+      .map((project) => WORKSPACES_B_PROJECT_DURATIONS_MS[project] ?? DEFAULT_WORKSPACE_PROJECT_WEIGHT_MS),
+  );
+  assert.ok(
+    Math.abs(weighted0.totalWeight - weighted1.totalWeight) <= smallestTopUp,
+    `workspaces-b shards unbalanced: ${weighted0.totalWeight}ms vs ${weighted1.totalWeight}ms`,
+  );
 
   const combined = [...shard0.workspaceProjects, ...shard1.workspaceProjects].sort();
   assert.deepEqual(combined, [...unsharded.workspaceProjects].sort(), "2-shard partition must cover every project exactly once");
