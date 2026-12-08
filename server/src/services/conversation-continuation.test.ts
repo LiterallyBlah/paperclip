@@ -213,6 +213,9 @@ describePostgres("execution identity query contracts", () => {
       runtimeMode: "legacy",
       processPid: null,
       processGroupId: null,
+      // The remote run started (hermes-remote-2). The fork treats a gate-cancelled
+      // run with no start evidence as never started and keeps no hold for it.
+      startedAt: new Date("2026-09-11T09:55:00Z"),
       finishedAt,
       contextSnapshot: { issueId: cancelledIssueId },
       runnerProfileJson: { adapterDispatch: { adapterType: "hermes_gateway" } },
