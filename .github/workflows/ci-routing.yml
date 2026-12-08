@@ -413,4 +413,10 @@ jobs:
           export CI_TASK_CONFIG="$directory/turbo.json"
           export CI_TASK_MATRIX="$directory/ci-task-matrix.json"
           export CI_DIFF_REPOSITORY="$directory/repository.git"
-          node "$directory/ci-plan.mjs" || fallback
+          # The planner comes from the base branch, so bound its output here too:
+          # a plan over the kernel's per-string limit fails every consuming step
+          # with "Argument list too long". An empty plan runs full CI.
+          planned="$directory/plan.out"
+          GITHUB_OUTPUT="$planned" node "$directory/ci-plan.mjs" || fallback
+          (( $(wc -c < "$planned") <= 60000 )) || fallback
+          cat "$planned" >> "$GITHUB_OUTPUT"
