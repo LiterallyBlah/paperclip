@@ -138,6 +138,8 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "PATCH", path: /^\/api\/agents\/[^/]+\/instructions-path$/ },
   // Self-rotate of a bound secret; the controller enforces live-run auth, the exact-secret/direct-binding grant, the strict value-only body and log suppression.
   { method: "POST", path: /^\/api\/agents\/me\/secrets\/[^/]+\/rotate$/ },
+  // Metadata-only self list of bound secrets; the controller enforces live-run self identity. The value route stays denied.
+  { method: "GET", path: /^\/api\/agents\/me\/secrets$/ },
 
   // Read-only schema discovery for validated control-plane requests.
   { method: "GET", path: /^\/api\/openapi\.json$/ },
