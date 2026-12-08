@@ -1,6 +1,6 @@
 {
-  "inputSha256": "3f3ab505517cf125f3c445f784883c022ec26c894ebfeffa436c874ac2d72e61",
-  "outputSha256": "f15ec0f2b06d20a25b5ac72155f07d720266ed4a4021cbda43863f33aae42acc",
-  "patchSha256": "965dceff2fcb415035c5d17b88801a4d66cd45d52e24a6712e68165ad6264ca5",
-  "basis": "Re-pinned for BLA-7676 to the merged lock (upstream v2026.1202.0 reviewed lock plus the fork's reviewed Muse Code workspace links). As in BLA-4810, the correction restores upstream's opencode-ai cpu metadata dropped by the merge's lock resolution."
+  "inputSha256": "b3a1154d5351e73c0ddadeb692fe0d4ec0126bca8bd21784e422d25ea0c6f9af",
+  "outputSha256": "0272b2651d71c776c514bcd02d1d4bce5d0dc38a015b5fe53fe8ef2ecfc9ff5f",
+  "patchSha256": "af8a897788017c42c2f39f771d08dd3f8b274908a5f8266584d5f0fc1d830b5c",
+  "basis": "Re-pinned for BLA-9064 to the merged lock (upstream v2026.1207.0 reviewed lock plus the fork's reviewed Muse Code and ai-connection-router workspace links). As in BLA-4810 and BLA-7676, the correction restores upstream's opencode-ai cpu metadata dropped by the merge's lock resolution."
 }

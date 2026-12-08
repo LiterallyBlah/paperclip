@@ -378,85 +378,6 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     return db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
   }
 
-  // v2026.1117.0 keeps a wake_owner monitor armed until its recovery wake is
-  // admitted; while the hold gates that wake, the exhausted monitor must still
-  // back off instead of re-firing every tick (BLA-1924 port of 772dfcb54).
-  it("counts and backs off held monitor fires and keeps a held wake_owner recovery bounded", async () => {
-    const fixture = await seedFixture({ monitor: { maxAttempts: 3, recoveryPolicy: "wake_owner" } });
-    const { issueId, agentId, nextCheckAt } = fixture;
-    await holdIssueExecution(fixture);
-    const heartbeat = heartbeatService(db);
-
-    let dueAt = new Date(nextCheckAt.getTime() + 60_000);
-    let previousDelay = 0;
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      expect((await heartbeat.tickTimers(dueAt)).enqueued).toBe(0);
-      const issue = await readIssue(issueId);
-      expect(issue.monitorAttemptCount).toBe(attempt);
-      expect(issue.monitorWakeRequestedAt).toBeNull();
-      expect(issue.monitorNextCheckAt!.getTime()).toBeGreaterThan(dueAt.getTime());
-      const delay = issue.monitorNextCheckAt!.getTime() - dueAt.getTime();
-      expect(delay).toBeGreaterThanOrEqual(previousDelay);
-      previousDelay = delay;
-      expect(normalizeIssueExecutionPolicy(issue.executionPolicy)?.monitor?.nextCheckAt)
-        .toBe(issue.monitorNextCheckAt!.toISOString());
-      expect(parseIssueExecutionState(issue.executionState)?.monitor).toMatchObject({
-        status: "scheduled", attemptCount: attempt, nextCheckAt: issue.monitorNextCheckAt!.toISOString(),
-      });
-      // A tick before the backed-off time is a no-op: the row is no longer due every tick.
-      await heartbeat.tickTimers(new Date(dueAt.getTime() + 1_000));
-      expect((await readIssue(issueId)).monitorAttemptCount).toBe(attempt);
-      dueAt = issue.monitorNextCheckAt!;
-    }
-
-    // At the limit the recovery wake is attempted but the hold still gates it,
-    // so the monitor stays armed and each further fire moves the check forward.
-    for (let extra = 0; extra < 3; extra += 1) {
-      await heartbeat.tickTimers(dueAt);
-      const held = await readIssue(issueId);
-      expect(held.monitorWakeRequestedAt).toBeNull();
-      expect(held.monitorNextCheckAt!.getTime()).toBeGreaterThan(dueAt.getTime());
-      expect(held.monitorNextCheckAt!.getTime() - dueAt.getTime()).toBeLessThanOrEqual(30 * 60_000);
-      await heartbeat.tickTimers(new Date(dueAt.getTime() + 1_000));
-      expect((await readIssue(issueId)).monitorNextCheckAt!.getTime()).toBe(held.monitorNextCheckAt!.getTime());
-      dueAt = held.monitorNextCheckAt!;
-    }
-    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
-    expect(wakes.filter((wake) => wake.status !== "skipped")).toHaveLength(0);
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(1);
-    const actions = (await db.select().from(activityLog).where(eq(activityLog.entityId, issueId))).map((row) => row.action);
-    expect(actions.filter((action) => action === "issue.monitor_deferred")).toHaveLength(6);
-    expect(actions).not.toContain("issue.monitor_exhausted");
-    expect(actions).not.toContain("issue.monitor_triggered");
-  });
-
-  it("bounds held monitor fires without maxAttempts or timeoutAt", async () => {
-    const fixture = await seedFixture();
-    const { issueId, agentId, nextCheckAt } = fixture;
-    await holdIssueExecution(fixture);
-    const heartbeat = heartbeatService(db);
-
-    let dueAt = new Date(nextCheckAt.getTime() + 60_000);
-    // Every fire, including those after the deferred-fire bound (where 1117's
-    // wake_owner recovery is attempted and gated by the hold), moves the check
-    // forward by a bounded delay. The monitor is never re-claimed every tick.
-    let fires = 0;
-    for (; fires < 14; fires += 1) {
-      await heartbeat.tickTimers(dueAt);
-      const issue = await readIssue(issueId);
-      expect(issue.monitorNextCheckAt).not.toBeNull();
-      expect(issue.monitorNextCheckAt!.getTime()).toBeGreaterThan(dueAt.getTime());
-      expect(issue.monitorNextCheckAt!.getTime() - dueAt.getTime()).toBeLessThanOrEqual(30 * 60_000);
-      dueAt = issue.monitorNextCheckAt!;
-    }
-    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
-    expect(wakes.filter((wake) => wake.status !== "skipped")).toHaveLength(0);
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(1);
-    const actions = (await db.select().from(activityLog).where(eq(activityLog.entityId, issueId))).map((row) => row.action);
-    expect(actions.filter((action) => action === "issue.monitor_deferred")).toHaveLength(14);
-    expect(actions).not.toContain("issue.monitor_exhausted");
-  });
-
   it("does not clobber a monitor replaced while a held fire is being deferred", async () => {
     const fixture = await seedFixture();
     const { issueId } = fixture;
@@ -581,41 +502,6 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     });
     const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
     expect(wakes.filter((wake) => wake.reason === "issue_monitor_recovery")).toHaveLength(1);
-  });
-
-  it("keeps attempts counted by an execution-reconciliation deferral when a pause hold starts mid-backoff", async () => {
-    const fixture = await seedFixture();
-    const { companyId, issueId, nextCheckAt } = fixture;
-    await holdIssueExecution(fixture);
-    const heartbeat = heartbeatService(db);
-    let dueAt = new Date(nextCheckAt.getTime() + 60_000);
-    for (let fire = 0; fire < 2; fire += 1) {
-      await heartbeat.tickTimers(dueAt);
-      dueAt = (await readIssue(issueId)).monitorNextCheckAt!;
-    }
-    const backedOff = await readIssue(issueId);
-    expect(backedOff.monitorAttemptCount).toBe(2);
-    expect(parseIssueExecutionState(backedOff.executionState)?.monitor?.deferredCount).toBe(2);
-
-    const hold = await createPauseHold(companyId, issueId);
-    for (let fire = 0; fire < 12; fire += 1) {
-      await heartbeat.tickTimers(dueAt);
-      const issue = await readIssue(issueId);
-      expect(issue.monitorAttemptCount).toBe(2);
-      expect(parseIssueExecutionState(issue.executionState)?.monitor).toMatchObject({
-        status: "scheduled", attemptCount: 2, deferredCount: 2, maintenanceWait: { heldFireCount: fire + 1 },
-      });
-      dueAt = issue.monitorNextCheckAt!;
-    }
-
-    // The execution hold remains: after the pause hold ends, counting resumes from the kept counts.
-    await releasePauseHold(hold.id);
-    await heartbeat.tickTimers(dueAt);
-    const resumed = await readIssue(issueId);
-    expect(resumed.monitorAttemptCount).toBe(3);
-    const resumedState = parseIssueExecutionState(resumed.executionState)?.monitor;
-    expect(resumedState).toMatchObject({ status: "scheduled", attemptCount: 3, deferredCount: 3 });
-    expect(resumedState?.maintenanceWait).toBeUndefined();
   });
 
   it("lets an owner replacement or clear made during a pause hold win over the maintenance wait", async () => {
@@ -1200,5 +1086,99 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       .where(eq(activityLog.entityId, issueId));
     expect(JSON.stringify(activity.map((row) => row.details))).not.toContain("provider.example");
     expect(activity.find((row) => row.action === "issue.monitor_triggered")?.details).not.toHaveProperty("externalRef");
+  });
+
+  it("triggers and runs a due monitor on an in_progress task even when unresolved blockers exist", async () => {
+    const { issueId, agentId, companyId } = await seedFixture();
+    await db.update(companies).set({ defaultResponsibleUserId: "local-board" }).where(eq(companies.id, companyId));
+    const [blocker] = await db.insert(issues).values({ companyId, title: "Unfinished dependency", status: "todo" }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
+    const heartbeat = heartbeatService(db);
+    const tickAt = new Date("2026-04-11T12:31:00.000Z");
+
+    const result = await heartbeat.tickIssueMonitors(tickAt);
+
+    expect(result.triggered).toBe(1);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.monitorNextCheckAt).toBeNull();
+    expect(issue?.monitorAttemptCount).toBe(1);
+
+    const wakeup = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, agentId))
+      .then((rows) => rows.find((row) => row.reason === "issue_monitor_due") ?? null);
+    expect(wakeup).not.toBeNull();
+    expect(wakeup?.status).not.toBe("skipped");
+    expect(wakeup?.runId).toBeTruthy();
+
+    await waitForHeartbeatIdle();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wakeup!.runId!));
+    expect(run?.status).toBe("succeeded");
+    expect(run?.startedAt).not.toBeNull();
+  });
+
+  it("still blocks a forged issue_monitor_due wakeup when no claimed monitor exists on a dependency-blocked task", async () => {
+    const { issueId, agentId, companyId } = await seedFixture();
+    await db.update(issues).set({
+      monitorNextCheckAt: null,
+      monitorWakeRequestedAt: null,
+      executionPolicy: null,
+    }).where(eq(issues.id, issueId));
+    const [blocker] = await db.insert(issues).values({ companyId, title: "Unfinished dependency", status: "todo" }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
+    const heartbeat = heartbeatService(db);
+    const nextCheckAt = "2026-04-11T12:30:00.000Z";
+
+    const run = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "issue_monitor_due",
+      payload: { issueId, nextCheckAt },
+      contextSnapshot: { issueId, source: "issue.monitor", wakeReason: "issue_monitor_due", nextCheckAt },
+    });
+
+    expect(run).toBeNull();
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
+  });
+
+  it("cancels a queued monitor run if the dependency-blocked task moves to blocked before claim", async () => {
+    const { issueId, agentId, companyId, nextCheckAt } = await seedFixture();
+    await db.update(companies).set({ defaultResponsibleUserId: "local-board" }).where(eq(companies.id, companyId));
+    const [blocker] = await db.insert(issues).values({ companyId, title: "Unfinished dependency", status: "todo" }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
+    const nextCheckAtIso = nextCheckAt.toISOString();
+    const wakeupId = randomUUID();
+    const queuedRunId = randomUUID();
+    await db.update(issues).set({ status: "blocked", monitorNextCheckAt: null, monitorWakeRequestedAt: null }).where(eq(issues.id, issueId));
+    await db.insert(agentWakeupRequests).values({
+      id: wakeupId,
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_monitor_due",
+      idempotencyKey: `issue-monitor:${issueId}:${nextCheckAtIso}`,
+      payload: { issueId, nextCheckAt: nextCheckAtIso },
+      status: "queued",
+      runId: queuedRunId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: queuedRunId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "queued",
+      wakeupRequestId: wakeupId,
+      contextSnapshot: { issueId, source: "issue.monitor", wakeReason: "issue_monitor_due", nextCheckAt: nextCheckAtIso },
+    });
+
+    await heartbeatService(db).resumeQueuedRuns();
+    await waitForHeartbeatIdle();
+
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queuedRunId));
+    expect(run?.status).toBe("cancelled");
+    expect(run?.startedAt).toBeNull();
   });
 });

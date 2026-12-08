@@ -86,6 +86,7 @@ export const NATIVE_STALL_MS = 5 * 60_000;
 /** Interruption presentation `userAction`s that are a person's move. */
 const PERSON_ACTIONS: Readonly<Record<string, WaitingReason>> = {
   approval: "approval",
+  question: "question",
   reconnect: "credential",
   choose_model: "credential",
   project_access: "credential",
@@ -183,6 +184,7 @@ export type AssignedWorkFacts = {
   /** A saved-work recovery the recovery queue still owes this task: the
    * task's saved files must be recovered before any run can start. */
   savedWorkRecovery?: SavedWorkRecoveryFact | null;
+  workspaceWriterRefused?: boolean;
   agent: { status: string; invokable: boolean; updatedAt?: Date } | null;
   companyPaused: boolean;
   pauseHold: boolean;

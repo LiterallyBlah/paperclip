@@ -7,7 +7,8 @@
 //   tsx scripts/migration-compatibility.ts <file.sql>...   classify the named files
 //   tsx scripts/migration-compatibility.ts --check [--base <ref>]
 //       fail when a migration added since the merge base with <ref>
-//       (default origin/master, then master) is `unknown` without an override
+//       (default origin/master, then master) is `unknown` or `requires_staging`
+//       without an override
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -54,8 +55,15 @@ function migrationsAddedSince(requestedBase: string | null): { base: string; pri
     const listed = git(["ls-tree", "--name-only", base]);
     if (!listed?.includes(".sql")) continue;
     const existing = new Set(listed.split("\n"));
+    // A migration renamed with byte-identical content (fork renumbering after a
+    // vendor merge) is already applied wherever the base ran it: the migrator
+    // matches applied migrations by content hash. Treat it as prior, not new.
+    const baseBlobs = new Set((git(["ls-tree", base]) ?? "").split("\n")
+      .map((line) => line.split(/\s+/)[2]).filter((blob): blob is string => Boolean(blob)));
+    const isPrior = (file: string) => existing.has(file)
+      || baseBlobs.has(git(["hash-object", file])?.trim() ?? "");
     const journal = journalFiles();
-    return { base, prior: journal.filter((file) => existing.has(file)), files: journal.filter((file) => !existing.has(file)) };
+    return { base, prior: journal.filter(isPrior), files: journal.filter((file) => !isPrior(file)) };
   }
   return null;
 }
@@ -80,7 +88,7 @@ function check(requestedBase: string | null): number {
   for (const notice of result.notices) console.log(`notice: ${notice}`);
   for (const error of result.errors) console.error(`error: ${error}`);
   if (result.passed) {
-    console.log(`migration compatibility: ${added.files.length} new migration(s) since ${added.base.slice(0, 12)}, none unclassified.`);
+    console.log(`migration compatibility: ${added.files.length} new migration(s) since ${added.base.slice(0, 12)}, none blocked.`);
   }
   return result.passed ? 0 : 1;
 }

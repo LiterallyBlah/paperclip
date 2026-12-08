@@ -60,8 +60,8 @@ import type { LoginPtyWorkerManagerLike } from "./setup-token-transport-binding.
 // The service keeps the one-time login prompt in memory and returns it only
 // through the owner read path.
 
-/** The host timeout for the sandbox login command. It is exactly five minutes. */
-export const DEVICE_LOGIN_TIMEOUT_MS = 300_000;
+/** The host timeout for the sandbox login command (15 minutes, matching provider device-code TTLs). */
+export const DEVICE_LOGIN_TIMEOUT_MS = 15 * 60_000;
 
 // The fixed error for a sandbox provider that does not advertise the login
 // pseudo-terminal capability. The Codex device login runs the login command on a
@@ -220,6 +220,7 @@ export interface LoginSessionActivityEvent {
 export type LoginSessionActivityRecorder = (event: LoginSessionActivityEvent) => void;
 
 export interface StartDeviceLoginInput {
+  environmentDriver?: string;
   agentId?: string;
   managementContext?: ConnectionManagementContext;
   aiConnection?: import("@paperclipai/shared").AiConnectionLoginIntent;
@@ -951,7 +952,7 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
     const publicSessionId = randomUUID();
     const startedAt = now();
     const requestedTtlSeconds = input.ttlSeconds ?? resolveProfile(input.adapterType).timeoutMs / 1000;
-    const ttlSeconds = input.agentId ? Math.min(requestedTtlSeconds, DEVICE_LOGIN_TIMEOUT_MS / 1000) : requestedTtlSeconds;
+    const ttlSeconds = input.environmentDriver === "plugin" || input.agentId ? Math.min(requestedTtlSeconds, DEVICE_LOGIN_TIMEOUT_MS / 1000) : requestedTtlSeconds;
     const expiresAt = new Date(startedAt.getTime() + ttlSeconds * 1000);
     const base = {
       sessionId,
@@ -1044,11 +1045,12 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
       failure: null,
     };
 
-    const completed = runLogin({ input, sessionId, lease, base, activity });
+    const completed = runLogin({ input, sessionId, expiresAt, lease, base, activity });
     return { session, completed };
   }
 
   async function runLogin(ctx: {
+    expiresAt: Date;
     input: StartDeviceLoginInput;
     sessionId: string;
     lease: LoginSessionLease;
@@ -1095,7 +1097,7 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
     try {
       const result = await runDeviceLogin(lease.driver, {
         command: profile.command,
-        timeoutMs: profile.timeoutMs,
+        timeoutMs: Math.max(0, Math.min(profile.timeoutMs, ctx.expiresAt.getTime() - now().getTime())),
         // `RunDeviceLoginOptions.parsePrompt` keeps the runner's own required-code
         // prompt shape. The profile parser returns the wider adapter-neutral
         // shape, so this adapts one call's result without widening the runner's
@@ -1649,7 +1651,7 @@ export interface ProductionLoginSessionRuntimeDeps {
    * unsupported-provider error, so the runtime creates no lease and opens no
    * pseudo-terminal for an unsupported provider.
    */
-  assertProviderSupportsLoginPty: (environmentId: string) => Promise<void>;
+  assertProviderSupportsLoginPty: (environmentId: string, adapterType: string) => Promise<void>;
   /**
    * Opens the live pseudo-terminal for the acquired lease. When a caller omits
    * it, the runtime binds a fail-closed opener: the login run then fails and the
@@ -1685,7 +1687,7 @@ export function createProductionLoginSessionRuntime(
       // capability, not the stale route decision. It throws the fixed
       // unsupported-provider error, so the runtime acquires no lease and opens no
       // pseudo-terminal for an unsupported provider.
-      await deps.assertProviderSupportsLoginPty(input.environmentId);
+      await deps.assertProviderSupportsLoginPty(input.environmentId, input.adapterType);
       const record = await deps.environmentRuntime.acquireRunLease(
         buildLoginLeaseAcquireArgs({
           browserLogin: true,

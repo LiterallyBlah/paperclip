@@ -9,7 +9,7 @@ test("Railway is discoverable and opens its OAuth setup", async ({ page, request
   const company = await response.json();
   await page.goto(`/${company.issuePrefix}/apps`, { waitUntil: "domcontentloaded" });
   // The catalog pages at 50 rows; search keeps Railway findable as it grows.
-  await page.getByRole("searchbox", { name: "Search connectors" }).fill("Railway");
+  await page.getByRole("searchbox", { name: "Search plugins" }).fill("Railway");
   const card = page.getByRole("list", { name: "Connector list" }).getByRole("listitem").filter({ has: page.getByRole("heading", { name: "Railway", exact: true }) });
   await expect(card).toBeVisible({ timeout: 30000 });
   await card.getByRole("button", { name: /Connect/ }).click();

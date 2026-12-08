@@ -44,27 +44,29 @@ export function agentIdentityService(db: Db) {
 
     async ensureAgentIdentity(companyId: string, agentId: string) {
       return db.transaction(async (tx) => {
-        // Lock the parent even when there is no identity row yet. This also
-        // serializes deletion and works inside the agent-creation transaction.
         const [owner] = await tx.select({ id: agents.id }).from(agents)
-          .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
+          .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("key share");
         if (!owner) throw notFound("Agent not found");
-        let [row] = await tx.select().from(agentIdentityKeys).where(ownership(companyId, agentId));
-        if (!row) {
-          const { keyId, publicKeyPem, privateKeyMaterial } = await generateEncryptedKeyPair();
-          [row] = await tx.insert(agentIdentityKeys).values({
-            companyId, agentId, algorithm: "Ed25519", keyId, publicKeyPem, privateKeyMaterial,
-          }).returning();
-          await persistActivity(tx as unknown as Db, {
-            companyId, actorType: "system", actorId: "system",
-            action: "agent.identity.created", entityType: "agent", entityId: agentId,
-            details: { algorithm: "Ed25519", keyId },
-          });
-        }
+        const [existing] = await tx.select().from(agentIdentityKeys).where(ownership(companyId, agentId));
         // Fail closed on corruption or a wrong master key; never replace a key
         // automatically. Only the explicit, audited rotateAgentIdentity path
         // replaces an existing key.
-        return resolveIdentity(row);
+        if (existing) return resolveIdentity(existing);
+        const { keyId, publicKeyPem, privateKeyMaterial } = await generateEncryptedKeyPair();
+        const [created] = await tx.insert(agentIdentityKeys).values({
+          companyId, agentId, algorithm: "Ed25519", keyId, publicKeyPem, privateKeyMaterial,
+        }).onConflictDoNothing({ target: agentIdentityKeys.agentId }).returning();
+        if (!created) {
+          const [winner] = await tx.select().from(agentIdentityKeys).where(ownership(companyId, agentId));
+          if (!winner) throw new Error("Agent identity key belongs to another owner");
+          return resolveIdentity(winner);
+        }
+        await persistActivity(tx as unknown as Db, {
+          companyId, actorType: "system", actorId: "system",
+          action: "agent.identity.created", entityType: "agent", entityId: agentId,
+          details: { algorithm: "Ed25519", keyId },
+        });
+        return resolveIdentity(created);
       });
     },
 
