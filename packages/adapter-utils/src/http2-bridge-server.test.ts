@@ -2049,7 +2049,48 @@ describe("createHttp2BridgeServer + createSandboxHttp2BridgeGateway", () => {
         { method: "POST", path: "/api/agents/me/secrets/a/b/rotate" },
         { method: "POST", path: "/api/secrets/11111111-1111-4111-8111-111111111111/rotate" },
         { method: "POST", path: "/api/companies/11111111-1111-4111-8111-111111111111/me/user-secrets/22222222-2222-4222-8222-222222222222/rotate" },
-        { method: "GET", path: "/api/agents/me/secrets" },
+        { method: "POST", path: "/api/agents/me/secrets/k/value" },
+        { method: "GET", path: "/api/agents/other/secrets" },
+      ]) {
+        const response = await gateway.forwardRequest({
+          ...request, query: "", headers: {},
+          body: request.method === "GET" ? Buffer.alloc(0) : Buffer.from("{}"), receivedToken: BRIDGE_TOKEN,
+        });
+        expect(response.status, `${request.method} ${request.path}`).toBe(403);
+      }
+      expect(seen).toHaveLength(1);
+    } finally {
+      await gateway.close();
+      await handle.close();
+    }
+  });
+
+  it("relays GET /api/agents/me/secrets (metadata list) and denies the value and cross-agent routes before forwarding", async () => {
+    const seen: Http2BridgeForwardRequest[] = [];
+    const { gateway, handle } = createTestPair({
+      routes: HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST,
+      forwardRequest: async (request) => {
+        seen.push(request);
+        return { status: 200, headers: { "content-type": "application/json" }, body: Buffer.from("[]") };
+      },
+    });
+    try {
+      const allowed = await gateway.forwardRequest({
+        method: "GET", path: "/api/agents/me/secrets", query: "", headers: {},
+        body: Buffer.alloc(0), receivedToken: BRIDGE_TOKEN,
+      });
+      expect(allowed.status).toBe(200);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toMatchObject({ method: "GET", pathname: "/api/agents/me/secrets" });
+      expect(seen[0]?.headers.authorization).toBeUndefined();
+      for (const request of [
+        { method: "POST", path: "/api/agents/me/secrets" },
+        { method: "GET", path: "/api/agents/me/secrets/" },
+        { method: "GET", path: "/api/agents/me/secretsx" },
+        { method: "GET", path: "/api/agents/me/secrets/k" },
+        { method: "POST", path: "/api/agents/me/secrets/k/value" },
+        { method: "GET", path: "/api/agents/other/secrets" },
+        { method: "GET", path: "/api/companies/11111111-1111-4111-8111-111111111111/secrets" },
       ]) {
         const response = await gateway.forwardRequest({
           ...request, query: "", headers: {},

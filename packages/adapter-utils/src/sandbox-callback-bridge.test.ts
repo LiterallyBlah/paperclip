@@ -58,7 +58,22 @@ const SELF_ROTATE_DENIED_REQUESTS: ReadonlyArray<{ method: string; path: string 
   { method: "POST", path: "/api/agents/me/secrets/a/b/rotate" },
   { method: "POST", path: "/api/secrets/11111111-1111-4111-8111-111111111111/rotate" },
   { method: "POST", path: "/api/companies/11111111-1111-4111-8111-111111111111/me/user-secrets/22222222-2222-4222-8222-222222222222/rotate" },
-  { method: "GET", path: "/api/agents/me/secrets" },
+];
+
+// Lookalikes of the metadata-only self secrets list that must stay denied on the bridge (BLA-9252).
+const SELF_SECRETS_LIST_DENIED_REQUESTS: ReadonlyArray<{ method: string; path: string }> = [
+  { method: "POST", path: "/api/agents/me/secrets" },
+  { method: "PUT", path: "/api/agents/me/secrets" },
+  { method: "DELETE", path: "/api/agents/me/secrets" },
+  { method: "GET", path: "/api/agents/me/secrets/" },
+  { method: "GET", path: "/api/agents/me/secretsx" },
+  { method: "GET", path: "/api/agents/me/secrets/bla9252.dummy.a" },
+  { method: "GET", path: "/api/agents/me/secrets/bla9252.dummy.a/value" },
+  { method: "POST", path: "/api/agents/me/secrets/bla9252.dummy.a/value" },
+  { method: "GET", path: "/api/agents/11111111-1111-4111-8111-111111111111/secrets" },
+  { method: "GET", path: "/api/agents/other/secrets" },
+  { method: "GET", path: "/api/companies/11111111-1111-4111-8111-111111111111/secrets" },
+  { method: "GET", path: "/api/secrets" },
 ];
 
 describe("sandbox callback bridge", () => {
@@ -573,6 +588,18 @@ describe("sandbox callback bridge", () => {
       )).toBeNull();
       for (const request of SELF_ROTATE_DENIED_REQUESTS) {
         expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request, routes))
+          .toBe(`Route not allowed: ${request.method} ${request.path}`);
+      }
+    }
+  });
+
+  it("admits GET /api/agents/me/secrets (metadata list) and denies its lookalikes on both route lists", () => {
+    for (const routes of [undefined, HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes(
+        { method: "GET", path: "/api/agents/me/secrets" }, routes,
+      )).toBeNull();
+      for (const request of SELF_SECRETS_LIST_DENIED_REQUESTS) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request, routes), `${request.method} ${request.path}`)
           .toBe(`Route not allowed: ${request.method} ${request.path}`);
       }
     }
