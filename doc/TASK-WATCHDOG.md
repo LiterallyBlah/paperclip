@@ -140,6 +140,10 @@ Every watchdog-originated mutation is gated by a server-side scope check derived
 
 The check is wired into the issue update, status change, blocker, assignment, and interaction routes. Any disallowed mutation is rejected at the route layer; the watchdog agent must take a different path (comment, in-subtree follow-up issue, leave a valid waiting state, escalate to a human owner).
 
+Source mutations are also revalidated against the stop fingerprint the run observed: if the subtree has changed, gone live, or is waiting, the write is rejected as stale. A run's own accepted issue update or follow-up creation advances that run's authority to the fingerprint its write produced, so a repair that needs two steps (for example clearing a blocker, then moving the issue to `todo`) can finish in one run. The advance is recorded only when every changed leaf belongs to the issues that write touched, is bound to that run id, replaces the earlier fingerprint, and stops after three fingerprint-changing writes per run. Any external change still leaves the run stale.
+
+Follow-up children a watchdog run creates inherit no blockers from their parent. They queue only behind an earlier open sibling created by a run of the same watchdog (the sibling's `originRunId` is a task-watchdog run of the same agent for the same watched issue). A blocker relation alone is not provenance: an ordinary child of the parent never becomes a follow-up just because the watchdog review issue waits on it.
+
 ---
 
 ## Origin and badges

@@ -22,6 +22,19 @@ const mockIssueService = vi.hoisted(() => ({
   update: vi.fn(),
   addComment: vi.fn(),
   getDependencyReadiness: vi.fn(),
+  // Readiness of a requested blocker set: every requested blocker counts as
+  // unresolved, so only an empty set is ready.
+  getDependencyReadinessForBlockerSet: vi.fn(
+    async (issue: { id: string }, blockerIssueIds: string[]) => ({
+      issueId: issue.id,
+      blockerIssueIds,
+      unresolvedBlockerIssueIds: blockerIssueIds,
+      unresolvedBlockerCount: blockerIssueIds.length,
+      pendingFinalizeBlockerIssueIds: [],
+      allBlockersDone: blockerIssueIds.length === 0,
+      isDependencyReady: blockerIssueIds.length === 0,
+    }),
+  ),
   getCurrentScheduledRetry: vi.fn(),
   findMentionedAgents: vi.fn(),
   listWakeableBlockedDependents: vi.fn(),

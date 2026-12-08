@@ -2823,10 +2823,69 @@ export async function listIssueDependencyReadinessMap(
       ),
     );
 
-
-
   const blockerRows = await (lockSources ? blockerQuery.for("update", { noWait: true }) : blockerQuery);
+  await applyBlockerReadinessRows(dbOrTx, companyId, readinessMap, blockerRows, lockSources);
+  return readinessMap;
+}
 
+type BlockerReadinessRow = {
+  issueId: string;
+  blockerIssueId: string;
+  blockerStatus: string;
+  blockerExecutionWorkspaceId: string | null;
+};
+
+/**
+ * Readiness of an issue as if its blocker set were `blockerIssueIds`, using
+ * the same done/finalize-barrier rules as the persisted readiness. Ids that do
+ * not resolve to an issue in the company count as unresolved, so a guard that
+ * consults this before writing fails closed rather than trusting the write to
+ * reject them.
+ */
+async function getIssueDependencyReadinessForBlockerSet(
+  dbOrTx: Pick<Db, "select">,
+  companyId: string,
+  issueId: string,
+  blockerIssueIds: string[],
+) {
+  const readinessMap = new Map<string, IssueDependencyReadiness>([
+    [issueId, createIssueDependencyReadiness(issueId)],
+  ]);
+  const uniqueBlockerIssueIds = [...new Set(blockerIssueIds.filter(Boolean))];
+  if (uniqueBlockerIssueIds.length === 0) return readinessMap.get(issueId)!;
+  const found = await dbOrTx
+    .select({
+      blockerIssueId: issues.id,
+      blockerStatus: issues.status,
+      blockerExecutionWorkspaceId: issues.executionWorkspaceId,
+    })
+    .from(issues)
+    .where(
+      and(eq(issues.companyId, companyId), inArray(issues.id, uniqueBlockerIssueIds)),
+    );
+  const foundIds = new Set(found.map((row) => row.blockerIssueId));
+  const blockerRows: BlockerReadinessRow[] = [
+    ...found.map((row) => ({ ...row, issueId })),
+    ...uniqueBlockerIssueIds
+      .filter((blockerIssueId) => !foundIds.has(blockerIssueId))
+      .map((blockerIssueId) => ({
+        issueId,
+        blockerIssueId,
+        blockerStatus: "unknown",
+        blockerExecutionWorkspaceId: null,
+      })),
+  ];
+  await applyBlockerReadinessRows(dbOrTx, companyId, readinessMap, blockerRows);
+  return readinessMap.get(issueId)!;
+}
+
+async function applyBlockerReadinessRows(
+  dbOrTx: Pick<Db, "select">,
+  companyId: string,
+  readinessMap: Map<string, IssueDependencyReadiness>,
+  blockerRows: BlockerReadinessRow[],
+  lockSources = false,
+) {
   // Collect issue/workspace pairs of "done" blockers — these are the only ones
   // subject to the workspace-finalize barrier. Blockers that aren't done already
   // mark the dependent as not-ready and don't need a finalize check.
@@ -2880,8 +2939,6 @@ export async function listIssueDependencyReadinessMap(
     }
     readinessMap.set(row.issueId, current);
   }
-
-  return readinessMap;
 }
 
 async function listUnresolvedBlockerDetails(
@@ -10164,6 +10221,18 @@ export function issueService(db: Db) {
       );
       return readiness.get(issueId) ?? createIssueDependencyReadiness(issueId);
     },
+
+    getDependencyReadinessForBlockerSet: async (
+      issue: { id: string; companyId: string },
+      blockerIssueIds: string[],
+      dbOrTx: any = db,
+    ) =>
+      getIssueDependencyReadinessForBlockerSet(
+        dbOrTx,
+        issue.companyId,
+        issue.id,
+        blockerIssueIds,
+      ),
 
     listDependencyReadiness: async (
       companyId: string,

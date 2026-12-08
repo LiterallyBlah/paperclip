@@ -502,5 +502,7 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     if (afterRun.kind === "thread") {
       expect(afterRun.issue.status).toBe("done");
     }
-  }, 90_000);
+    // ~20 sequential cold `tsx` CLI spawns dominate this test (61-75s on hosted
+    // runners), so 90s left too little headroom on slower runners.
+  }, 180_000);
 });

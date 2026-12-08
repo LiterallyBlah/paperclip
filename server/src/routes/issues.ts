@@ -699,6 +699,10 @@ function noopTaskWatchdogService(): TaskWatchdogService {
         pendingInteractionsByIssueId: {},
       },
     }),
+    recordSelfMutation: async () => ({
+      recorded: false,
+      reason: "service_unavailable",
+    }),
   };
 }
 
@@ -6472,7 +6476,21 @@ export function issueRoutes(
       return true;
 
     const revalidated = await taskWatchdogsSvc.revalidateMutationScope(scope);
-    if (revalidated.allowed) return true;
+    if (revalidated.allowed) {
+      // Remember what this request was authorised against so a successful
+      // write can advance the run's authority (recordTaskWatchdogSelfMutation).
+      const classification = revalidated.classification as
+        | Partial<typeof revalidated.classification>
+        | undefined;
+      if (classification?.stopFingerprint && classification.stopSnapshot) {
+        res.locals.taskWatchdogMutationAuthority = {
+          scope,
+          stopFingerprint: classification.stopFingerprint,
+          stopSnapshot: classification.stopSnapshot,
+        };
+      }
+      return true;
+    }
     res.status(409).json({
       error: revalidated.reason,
       details: {
@@ -6488,6 +6506,51 @@ export function issueRoutes(
       },
     });
     return false;
+  }
+
+  /**
+   * Called after a watchdog-run write succeeded, before responding, so the
+   * run's next write is judged against the state its own write produced.
+   * `touchedIssueIds` must name every issue this write changed; any other
+   * change in the subtree keeps the authority where it was (fail closed).
+   */
+  async function recordTaskWatchdogSelfMutation(
+    res: Response,
+    touchedIssueIds: Array<string | null | undefined>,
+    results: Parameters<
+      typeof taskWatchdogsSvc.recordSelfMutation
+    >[1]["results"] = [],
+  ) {
+    const authority = res.locals.taskWatchdogMutationAuthority as
+      | {
+          scope: Extract<
+            Awaited<ReturnType<typeof resolveTaskWatchdogMutationScope>>,
+            { kind: "watchdog" }
+          >;
+          stopFingerprint: string;
+          stopSnapshot: Parameters<
+            typeof taskWatchdogsSvc.recordSelfMutation
+          >[1]["authority"]["stopSnapshot"];
+        }
+      | undefined;
+    if (!authority) return;
+    // Best effort: the write already succeeded. A failure here only means the
+    // run's next write is judged against its older authority (fails closed).
+    try {
+      await taskWatchdogsSvc.recordSelfMutation(authority.scope, {
+        authority: {
+          stopFingerprint: authority.stopFingerprint,
+          stopSnapshot: authority.stopSnapshot,
+        },
+        touchedIssueIds,
+        results,
+      });
+    } catch (err) {
+      logger.warn(
+        { err, watchdogId: authority.scope.watchdogId },
+        "task watchdog self-mutation record failed",
+      );
+    }
   }
 
   async function rejectTaskWatchdogConfigMutation(req: Request, res: Response) {
@@ -7175,6 +7238,7 @@ export function issueRoutes(
       return {
         enabled: true as const,
         watchdogParentIssueId: parent.id,
+        source: "watchdog_issue_parent" as const,
       };
     }
     if (req.actor.type !== "agent") return null;
@@ -7183,6 +7247,9 @@ export function issueRoutes(
     return {
       enabled: true as const,
       watchdogParentIssueId: scope.watchdogIssueId,
+      source: "watchdog_run" as const,
+      watchdogAgentId: req.actor.agentId ?? null,
+      watchedIssueId: scope.watchedIssueId,
     };
   }
 
@@ -7201,10 +7268,38 @@ export function issueRoutes(
       : [...new Set(current)];
   }
 
-  async function findCurrentSerializedWatchdogChild(parent: {
-    id: string;
-    companyId: string;
-  }) {
+  /**
+   * The open follow-up a new watchdog follow-up should queue behind. Under the
+   * watchdog review issue itself every child is a follow-up. Elsewhere in the
+   * watched subtree only siblings with watchdog provenance count: issues whose
+   * persisted `originRunId` is a run of this same watchdog (same agent, same
+   * watched issue in the run's task-watchdog context). An ordinary
+   * pre-existing child (often the parent's own blocker) is not a watchdog
+   * follow-up, even when the watchdog review issue happens to wait on it, and
+   * queueing behind it would block the very task created to resolve it.
+   */
+  async function findCurrentSerializedWatchdogChild(
+    parent: {
+      id: string;
+      companyId: string;
+    },
+    context: {
+      watchdogParentIssueId: string | null;
+      source: "watchdog_issue_parent" | "watchdog_run";
+      watchdogAgentId?: string | null;
+      watchedIssueId?: string | null;
+    },
+  ) {
+    const onlyWatchdogFollowUps =
+      context.source === "watchdog_run" &&
+      parent.id !== context.watchdogParentIssueId;
+    // Without a provenance key no sibling can be proven to be a watchdog
+    // follow-up, so the new child queues behind nothing.
+    if (
+      onlyWatchdogFollowUps &&
+      (!context.watchdogAgentId || !context.watchedIssueId)
+    )
+      return null;
     const children = await db
       .select({
         id: issueRows.id,
@@ -7222,6 +7317,27 @@ export function issueRoutes(
             "blocked",
           ]),
           isNull(issueRows.hiddenAt),
+          onlyWatchdogFollowUps &&
+            context.watchdogAgentId &&
+            context.watchedIssueId
+            ? inArray(
+                issueRows.originRunId,
+                db
+                  .select({ id: sql<string>`${heartbeatRuns.id}::text` })
+                  .from(heartbeatRuns)
+                  .where(
+                    and(
+                      eq(heartbeatRuns.companyId, parent.companyId),
+                      eq(heartbeatRuns.agentId, context.watchdogAgentId),
+                      sql`(${heartbeatRuns.contextSnapshot} -> 'taskWatchdog') is not null`,
+                      sql`coalesce(
+                        ${heartbeatRuns.contextSnapshot} -> 'taskWatchdog' ->> 'watchedIssueId',
+                        ${heartbeatRuns.contextSnapshot} ->> 'watchedIssueId'
+                      ) = ${context.watchedIssueId}`,
+                    ),
+                  ),
+              )
+            : undefined,
         ),
       )
       .orderBy(
@@ -7720,6 +7836,23 @@ export function issueRoutes(
     return false;
   }
 
+  function requestedBlockedByIssueIds(body: unknown) {
+    const value = (body as { blockedByIssueIds?: unknown } | null)
+      ?.blockedByIssueIds;
+    return Array.isArray(value)
+      ? value.filter((id): id is string => typeof id === "string")
+      : undefined;
+  }
+
+  async function dependencyReadinessAfterRequest(
+    issue: { id: string; companyId: string },
+    nextBlockedByIssueIds: string[] | undefined,
+  ) {
+    return nextBlockedByIssueIds === undefined
+      ? svc.getDependencyReadiness(issue.id)
+      : svc.getDependencyReadinessForBlockerSet(issue, nextBlockedByIssueIds);
+  }
+
   async function assertExplicitResumeIntentAllowed(
     req: Request,
     res: Response,
@@ -7736,6 +7869,12 @@ export function issueRoutes(
         requestedAssigneeAgentId: string | null | undefined;
         requestedAssigneeUserId: string | null | undefined;
       };
+      /**
+       * Blocker set the same request will write. When present, readiness is
+       * judged against this resulting set rather than the persisted one, so a
+       * request that clears its last blocker can also leave `blocked`.
+       */
+      nextBlockedByIssueIds?: string[];
     } = {},
   ) {
     if (
@@ -7784,7 +7923,10 @@ export function issueRoutes(
     }
 
     if (issue.status === "blocked") {
-      const readiness = await svc.getDependencyReadiness(issue.id);
+      const readiness = await dependencyReadinessAfterRequest(
+        issue,
+        options.nextBlockedByIssueIds,
+      );
       if (readiness.unresolvedBlockerCount > 0) {
         res.status(409).json({
           error: "Issue follow-up blocked by unresolved blockers",
@@ -14990,7 +15132,7 @@ export function issueRoutes(
       const actor = getActorInfo(req);
       const serializationContext = childSerializationContext;
       const currentSerializedChild = serializationContext
-        ? await findCurrentSerializedWatchdogChild(parent)
+        ? await findCurrentSerializedWatchdogChild(parent, serializationContext)
         : null;
       const executionPolicy = applyActorMonitorScheduledBy(
         await resolveCreatedIssueExecutionPolicy(
@@ -15149,6 +15291,15 @@ export function issueRoutes(
         watchdogParentIssueId: serializationContext?.watchdogParentIssueId,
         currentChildIssueId: currentSerializedChild?.id ?? issue.id,
       });
+      await recordTaskWatchdogSelfMutation(res, [parent.id, issue.id], [{
+        issueId: issue.id,
+        status: issue.status,
+        assigneeAgentId: issue.assigneeAgentId ?? null,
+        assigneeUserId: issue.assigneeUserId ?? null,
+        blockerIssueIds: currentSerializedChild
+          ? mergeIssueBlockerIds(createBody.blockedByIssueIds, currentSerializedChild.id)
+          : (createBody.blockedByIssueIds ?? []),
+      }]);
       await queueTaskWatchdogEvaluation(issue, actor.runId);
 
       res.status(201).json({
@@ -15277,7 +15428,10 @@ export function issueRoutes(
       const serializationContext =
         await resolveWatchdogFollowUpSerializationContext(req, sourceIssue);
       const existingSerializedChild = serializationContext
-        ? await findCurrentSerializedWatchdogChild(sourceIssue)
+        ? await findCurrentSerializedWatchdogChild(
+            sourceIssue,
+            serializationContext,
+          )
         : null;
       const serializedBlockedChildIds = new Set<string>();
       if (serializationContext) {
@@ -16391,6 +16545,7 @@ export function issueRoutes(
         !(await assertExplicitResumeIntentAllowed(req, res, existing, {
           resumeIntent: true,
           decisionTriage: decisionTriageResume,
+          nextBlockedByIssueIds: requestedBlockedByIssueIds(req.body),
         }))
       )
         return;
@@ -16476,6 +16631,7 @@ export function issueRoutes(
         agentStatusTransitionRequiresResumeAuthority &&
         !(await assertExplicitResumeIntentAllowed(req, res, existing, {
           decisionTriage: decisionTriageResume,
+          nextBlockedByIssueIds: requestedBlockedByIssueIds(req.body),
         }))
       ) {
         return;
@@ -16524,8 +16680,12 @@ export function issueRoutes(
         : null;
       const hasUnresolvedFirstClassBlockers =
         isBlocked && effectiveMoveToTodoRequested
-          ? (await svc.getDependencyReadiness(existing.id))
-              .unresolvedBlockerCount > 0
+          ? (
+              await dependencyReadinessAfterRequest(
+                existing,
+                requestedBlockedByIssueIds(req.body),
+              )
+            ).unresolvedBlockerCount > 0
           : false;
       if (
         resumeRequested === true &&
@@ -18771,6 +18931,21 @@ export function issueRoutes(
         }
       })();
 
+      await recordTaskWatchdogSelfMutation(
+        res,
+        [issue.id, existing.parentId, issue.parentId],
+        // Only fields this request wrote (or the server derived from it); an
+        // unwritten field must still hold the run's authority value.
+        [{
+          issueId: issue.id,
+          status: typeof updateFields.status === "string" ? issue.status : undefined,
+          assigneeAgentId: updateFields.assigneeAgentId !== undefined ? issue.assigneeAgentId ?? null : undefined,
+          assigneeUserId: updateFields.assigneeUserId !== undefined ? issue.assigneeUserId ?? null : undefined,
+          blockerIssueIds: Array.isArray(req.body.blockedByIssueIds)
+            ? (req.body.blockedByIssueIds as string[])
+            : null,
+        }],
+      );
       await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
       if (prefersMinimalIssueUpdateResponse(req)) {
