@@ -170,7 +170,7 @@ describeEmbeddedPostgres("blocked status requires a real wait", () => {
       const blockerId = await insertIssue({ status: "todo" });
       await link(blockerId, blockedId);
 
-      const res = await request(app).patch(`/api/issues/${blockedId}`).send({ blockedByIssueIds: [], comment: NARRATIVE });
+      const res = await request(app).patch(`/api/issues/${blockedId}`).send({ status: "blocked", blockedByIssueIds: [], comment: NARRATIVE });
 
       expect(res.status, JSON.stringify(res.body)).toBe(422);
       expect(res.body.error).toMatch(/blocked task must keep/);

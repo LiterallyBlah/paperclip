@@ -467,6 +467,51 @@ export function changedStopSnapshotIssueIds(
   return [...changed].sort();
 }
 
+export type TaskWatchdogSelfMutationResult = {
+  issueId: string;
+  status: string;
+  assigneeAgentId: string | null;
+  assigneeUserId: string | null;
+  blockerIssueIds?: string[] | null;
+};
+
+/**
+ * Whether the change to `issueId` between two stop snapshots is exactly what
+ * a watchdog run's own write produced. A write never adds or removes waiting
+ * paths, so those must be unchanged; a written issue's leaf must match the
+ * written values; an issue the write touched without writing its fields (a
+ * parent gaining a child) may only stop being a leaf.
+ */
+export function selfMutationExplainsChange(
+  issueId: string,
+  before: Pick<TaskWatchdogStopSnapshot, "materialLeaves" | "waitsByIssueId">,
+  after: Pick<TaskWatchdogStopSnapshot, "materialLeaves" | "waitsByIssueId">,
+  result: TaskWatchdogSelfMutationResult | null,
+) {
+  const beforeLeaf = before.materialLeaves.find((leaf) => leaf.issueId === issueId) ?? null;
+  const afterLeaf = after.materialLeaves.find((leaf) => leaf.issueId === issueId) ?? null;
+  const waitsUnchanged =
+    canonicalJson(before.waitsByIssueId[issueId] ?? null) === canonicalJson(after.waitsByIssueId[issueId] ?? null);
+  if (!result) return afterLeaf === null && waitsUnchanged;
+  // Terminal issues leave the snapshot entirely, leaf and waits.
+  if (isTerminalIssueStatus(result.status)) return afterLeaf === null && !(issueId in after.waitsByIssueId);
+  if (!afterLeaf || !waitsUnchanged) return false;
+  const blockerIssueIds = result.blockerIssueIds
+    ? [...new Set(result.blockerIssueIds)].sort()
+    : beforeLeaf?.blockerIssueIds;
+  if (!blockerIssueIds) return false;
+  const expected: TaskWatchdogMaterialLeaf = {
+    issueId,
+    status: result.status,
+    assigneeAgentId: result.assigneeAgentId ?? null,
+    assigneeUserId: result.assigneeUserId ?? null,
+    blockerIssueIds,
+    pendingInteractionIds: beforeLeaf?.pendingInteractionIds ?? [],
+    pendingApprovalIds: beforeLeaf?.pendingApprovalIds ?? [],
+  };
+  return canonicalJson(expected) === canonicalJson(afterLeaf);
+}
+
 function isShrinkOfReviewedSnapshot(
   current: TaskWatchdogStopSnapshot,
   reviewed: TaskWatchdogStopSnapshot | null | undefined,
@@ -1913,6 +1958,12 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
     input: {
       authority: { stopFingerprint: string; stopSnapshot: TaskWatchdogStopSnapshot };
       touchedIssueIds: Array<string | null | undefined>;
+      /**
+       * The material values the accepted write itself produced, per issue it
+       * wrote. `blockerIssueIds` is the blocker set the write set, or omitted
+       * when the write left blockers alone.
+       */
+      results?: TaskWatchdogSelfMutationResult[];
     },
   ): Promise<{ recorded: boolean; reason: string; stopFingerprint?: string }> {
     const runId = scope.runId;
@@ -1938,6 +1989,19 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
     const changed = changedStopSnapshotIssueIds(input.authority.stopSnapshot, classification.stopSnapshot);
     if (changed.some((issueId) => !touched.has(issueId))) {
       return { recorded: false, reason: "change_outside_write" };
+    }
+    // Touching an issue is not proof the write caused its change: an
+    // independent change to the same issue can land between the write's
+    // commit and this read. Each changed entry must equal exactly what the
+    // write produced, otherwise the authority stays put (fail closed).
+    const results = new Map((input.results ?? []).map((result) => [result.issueId, result]));
+    if (changed.some((issueId) => !selfMutationExplainsChange(
+      issueId,
+      input.authority.stopSnapshot,
+      classification.stopSnapshot,
+      results.get(issueId) ?? null,
+    ))) {
+      return { recorded: false, reason: "change_not_produced_by_write" };
     }
 
     return db.transaction(async (tx) => {

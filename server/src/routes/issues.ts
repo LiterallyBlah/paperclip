@@ -6517,6 +6517,9 @@ export function issueRoutes(
   async function recordTaskWatchdogSelfMutation(
     res: Response,
     touchedIssueIds: Array<string | null | undefined>,
+    results: Parameters<
+      typeof taskWatchdogsSvc.recordSelfMutation
+    >[1]["results"] = [],
   ) {
     const authority = res.locals.taskWatchdogMutationAuthority as
       | {
@@ -6540,6 +6543,7 @@ export function issueRoutes(
           stopSnapshot: authority.stopSnapshot,
         },
         touchedIssueIds,
+        results,
       });
     } catch (err) {
       logger.warn(
@@ -15287,7 +15291,15 @@ export function issueRoutes(
         watchdogParentIssueId: serializationContext?.watchdogParentIssueId,
         currentChildIssueId: currentSerializedChild?.id ?? issue.id,
       });
-      await recordTaskWatchdogSelfMutation(res, [parent.id, issue.id]);
+      await recordTaskWatchdogSelfMutation(res, [parent.id, issue.id], [{
+        issueId: issue.id,
+        status: issue.status,
+        assigneeAgentId: issue.assigneeAgentId ?? null,
+        assigneeUserId: issue.assigneeUserId ?? null,
+        blockerIssueIds: currentSerializedChild
+          ? mergeIssueBlockerIds(createBody.blockedByIssueIds, currentSerializedChild.id)
+          : (createBody.blockedByIssueIds ?? []),
+      }]);
       await queueTaskWatchdogEvaluation(issue, actor.runId);
 
       res.status(201).json({
@@ -18919,11 +18931,19 @@ export function issueRoutes(
         }
       })();
 
-      await recordTaskWatchdogSelfMutation(res, [
-        issue.id,
-        existing.parentId,
-        issue.parentId,
-      ]);
+      await recordTaskWatchdogSelfMutation(
+        res,
+        [issue.id, existing.parentId, issue.parentId],
+        [{
+          issueId: issue.id,
+          status: issue.status,
+          assigneeAgentId: issue.assigneeAgentId ?? null,
+          assigneeUserId: issue.assigneeUserId ?? null,
+          blockerIssueIds: Array.isArray(req.body.blockedByIssueIds)
+            ? (req.body.blockedByIssueIds as string[])
+            : null,
+        }],
+      );
       await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
       if (prefersMinimalIssueUpdateResponse(req)) {
