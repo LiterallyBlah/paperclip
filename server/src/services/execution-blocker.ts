@@ -2,6 +2,7 @@ import { isPreDispatchReviewWait, neverStartedDispatchCancellationPredicate } fr
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
 import { preAdmissionLostRunPredicate } from "./pre-admission-lost-run.js";
+import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
 import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-dispatch.js";
 import { and, desc, eq, gt, inArray, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
@@ -146,11 +147,7 @@ export function executionBlockerPredicate() {
         and coalesce(${issueRecoveryActions.evidence}->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'
         and coalesce(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema', '') <> ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
     ))`,
-    or(unreconciledNativeExportPredicate(), and(
-      inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
-      or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
-        sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`),
-    )),
+    or(unreconciledNativeExportPredicate(), effectiveReconciliationHoldPredicate()),
   );
 }
 

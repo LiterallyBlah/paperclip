@@ -1355,6 +1355,13 @@ export type IssueAdmissionRow = Pick<IssueRow, keyof typeof issueAdmissionFields
 export type IssueWakeContinuationInput = Omit<Parameters<typeof admitExplicitNativeContinuation>[0], "db" | "companyId" | "issueId" | "dryRun" | "onBlocked">;
 export type IssueWakeContinuationResult = NonNullable<Awaited<ReturnType<typeof admitExplicitNativeContinuation>>>;
 
+export class FreshIssueAdmissionRollbackError extends Error {
+  constructor() {
+    super("wake-queue: fresh issue admission aborted after continuation write");
+    this.name = "FreshIssueAdmissionRollbackError";
+  }
+}
+
 export function createPostgresIssueWakeAdmission(db: Db) {
   return async function withIssueAdmission(
     { companyId, issueId, durableChatRequest }: IssueAdmissionTarget,
@@ -1448,7 +1455,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
         });
       }));
     } catch (error) {
-      if (isExternalChatWaitAuthorizationContention(error)) return null;
+      if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;
       throw error;
     }
   };
@@ -1750,7 +1757,7 @@ export function createFreshIssueRunStore(
       )).returning();
       return receipt;
     },
-    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker }) {
+    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker, conversationResetCommentId }) {
       const [handoff] = handoffRunId ? await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, handoffRunId), eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_reassigned"),
@@ -1775,13 +1782,16 @@ export function createFreshIssueRunStore(
       const replay = readReplayAdmission();
       const replayHolds: ReplayOnlyHold[] = [];
       // Pass replay options only when a replay admission is in play, so the
-      // plain upstream call shape (tx, companyId, issueId) is unchanged.
+      // plain upstream call shape (tx, companyId, issueId[, reset]) is unchanged.
+      const resetOptions = conversationResetCommentId ? { conversationResetCommentId } : null;
       const blocked = candidates.length > 0 && checkExecutionBlocker && await (replay
-        ? getExecutionBlocker(tx, companyId, issueId, { admittingAgentId: replay.agentId, onReplayOnlyHold: hold => {
+        ? getExecutionBlocker(tx, companyId, issueId, { ...resetOptions, admittingAgentId: replay.agentId, onReplayOnlyHold: hold => {
           replayHolds.push(hold);
           return wakeClearsReplayOnlyHold(hold, replay.wake);
         } })
-        : getExecutionBlocker(tx, companyId, issueId));
+        : resetOptions
+          ? getExecutionBlocker(tx, companyId, issueId, resetOptions)
+          : getExecutionBlocker(tx, companyId, issueId));
       if (blocked) return { handoffAgentId: handoff?.agentId ?? null, candidates: [] };
       // A retry or continuation of a no-replay hold's lost run stays with that hold.
       const exempt = new Set(replay?.exemptWakeIds ?? []);

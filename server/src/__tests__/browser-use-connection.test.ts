@@ -1749,9 +1749,6 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
     });
     it("dates a new cumulative delta in its capture month and keeps that receipt's retry time stable", async () => {
       const f = await fixture();
-      // Session leases are written from the (faked) JS clock but fenced against
-      // Postgres clock_timestamp(), so the faked rollover must not be in the past:
-      // use the next real UTC month boundary (at least a day ahead) rather than a fixed date.
       const ahead = new Date(Date.now() + 86_400_000);
       const rollover = Date.UTC(ahead.getUTCFullYear(), ahead.getUTCMonth() + 1, 1);
       const before = new Date(rollover - 100), after = new Date(rollover + 100);

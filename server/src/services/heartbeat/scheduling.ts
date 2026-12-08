@@ -47,9 +47,7 @@ import {
   buildIssueMonitorClearedPatch,
   parseIssueExecutionState,
   buildIssueMonitorTriggeredPatch,
-  buildIssueMonitorDeferredPatch,
   buildIssueMonitorMaintenanceWaitPatch,
-  issueMonitorDeferredCount,
 } from "../issue-execution-policy.js";
 import { conflict, HttpError, notFound } from "../../errors.js";
 import { EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON } from "./run-state.js";
@@ -70,6 +68,12 @@ import type { createHeartbeatQueue } from "./queue.js";
 import type { createHeartbeatRetries, HeartbeatRetryDependencies } from "./retries.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { NativeSessionGoalControl } from "../../vendor/paperclip-runner/index.js";
+import {
+  eligibleDeferredMonitorCondition,
+  nextIssueMonitorAtSelectSql,
+  nextIssueMonitorWhereCondition,
+  resolveScheduledMonitorDeferralUpdate,
+} from "./issue-monitor-deferral.js";
 
 type HeartbeatQueue = ReturnType<typeof createHeartbeatQueue>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -132,18 +136,6 @@ export function formatIssueIdentifierLink(
 }
 
 /**
- * A scheduled monitor fire that cannot dispatch (execution held, or a non-client
- * dispatch failure) counts an attempt and moves nextCheckAt forward by an
- * exponential backoff (1m, 2m, 4m, ... capped at 30m). maxAttempts/timeoutAt then
- * clear it through the normal recovery path; without them, the check is cleared
- * as dispatch_deferred_exhausted after this many consecutive deferred fires
- * (roughly three hours of held execution).
- */
-export const ISSUE_MONITOR_DEFERRAL_BASE_DELAY_MS = 60_000;
-export const ISSUE_MONITOR_DEFERRAL_MAX_DELAY_MS = 30 * 60_000;
-export const ISSUE_MONITOR_MAX_DEFERRED_FIRES = 10;
-
-/**
  * A due fire deferred because an active subtree pause hold covers the issue is a
  * maintenance wait: it is not counted toward maxAttempts or the deferred-fire
  * bound, and the check is re-armed this far ahead until the hold is released.
@@ -152,10 +144,6 @@ export const ISSUE_MONITOR_MAX_DEFERRED_FIRES = 10;
  */
 export const ISSUE_MONITOR_MAINTENANCE_RECHECK_MS = 5 * 60_000;
 
-export function issueMonitorDeferralDelayMs(deferredCount: number) {
-  const exponent = Math.max(0, Math.min(deferredCount - 1, 30));
-  return Math.min(ISSUE_MONITOR_DEFERRAL_BASE_DELAY_MS * 2 ** exponent, ISSUE_MONITOR_DEFERRAL_MAX_DELAY_MS);
-}
 
 const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON =
   "execution_review_participant_recovery";
@@ -335,6 +323,7 @@ export function createHeartbeatScheduling(
     agentId: string | null;
     runId: string | null;
     activitySource: "manual" | "scheduled";
+    onExecutionDeferred?: (cause: string, recoveryActionId?: string | null) => void;
   }) {
     const reviewPathLost =
       input.claimed.status === "in_review" &&
@@ -456,7 +445,8 @@ export function createHeartbeatScheduling(
     const wake = accepted ?? await enqueueWakeup(input.claimed.assigneeAgentId!, {
       issueStateGuard: { statuses: [input.claimed.status], assigneeAgentId: input.claimed.assigneeAgentId!,
         monitorNextCheckAt: input.scheduledAtIso,
-        monitorWakeRequestedAt: input.claimed.monitorWakeRequestedAt!.toISOString() },
+        monitorWakeRequestedAt: input.claimed.monitorWakeRequestedAt!.toISOString(),
+        onExecutionDeferred: input.onExecutionDeferred },
       source: "automation",
       triggerDetail: "system",
       reason: "issue_monitor_recovery",
@@ -524,31 +514,35 @@ export function createHeartbeatScheduling(
     runId: string | null;
     activitySource: "manual" | "scheduled";
   }) {
-    const recover = () => performIssueMonitorRecovery(input);
+    let recoveryDeferredCause: string | null = null;
+    let recoveryDeferredActionId: string | null = null;
+    const recover = () => performIssueMonitorRecovery({
+      ...input,
+      onExecutionDeferred: (cause, recoveryActionId) => {
+        recoveryDeferredCause = cause;
+        recoveryDeferredActionId = recoveryActionId ?? null;
+      },
+    });
     if (input.recoveryPolicy === "wake_owner") {
       try {
         if (!await recover()) {
-          // Upstream keeps a wake_owner monitor armed until its owner wake is
-          // admitted. A scheduled fire must still move the check forward, or a
-          // held owner re-claims the exhausted monitor on every tick (BLA-1924).
-          const deferredCount = issueMonitorDeferredCount(input.claimed) + 1;
-          const deferral = input.activitySource === "scheduled"
-            ? {
-                patch: buildIssueMonitorDeferredPatch({
-                  issue: input.claimed, policy: input.policy, deferredCount,
-                  nextCheckAt: new Date(input.now.getTime() + issueMonitorDeferralDelayMs(deferredCount)),
-                }),
-                deferredCount,
-              }
-            : undefined;
+          const blockerCause = recoveryDeferredCause &&
+            ([...EXECUTION_RECONCILIATION_CAUSES, "execution_owner_active"] as readonly string[]).includes(recoveryDeferredCause)
+            ? recoveryDeferredCause : undefined;
           await releaseIssueMonitorWithDiagnostic(input.claimed, input, {
-            action: "issue.monitor_deferred", reason: "monitor_recovery_deferred",
-          }, deferral);
+            action: "issue.monitor_deferred",
+            reason: "monitor_recovery_deferred",
+            ...(blockerCause ? { blockerCause } : {}),
+            blockerRecoveryActionId: recoveryDeferredActionId,
+            timeoutAt: parseMonitorDate(input.monitor?.timeoutAt ?? null),
+          });
           return { outcome: "skipped" as const, reason: "monitor_recovery_deferred" };
         }
       } catch (error) {
         await releaseIssueMonitorWithDiagnostic(input.claimed, input, {
-          action: "issue.monitor_dispatch_failed", reason: "monitor_recovery_failed",
+          action: "issue.monitor_dispatch_failed",
+          reason: "monitor_recovery_failed",
+          timeoutAt: parseMonitorDate(input.monitor?.timeoutAt ?? null),
         });
         throw error;
       }
@@ -627,7 +621,7 @@ export function createHeartbeatScheduling(
     return {
       ...patch,
       executionPolicy: sql`nullif(${issues.executionPolicy} - 'monitor', '{}'::jsonb)`,
-      executionState: sql`jsonb_set(coalesce(${issues.executionState}, ${JSON.stringify(patch.executionState)}::jsonb),
+      executionState: sql`jsonb_set(coalesce(${issues.executionState}, ${JSON.stringify(patch.executionState)}::jsonb) - 'monitorDeferral',
         '{monitor}', ${JSON.stringify(patch.executionState?.monitor ?? null)}::jsonb)`,
     };
   }
@@ -644,20 +638,31 @@ export function createHeartbeatScheduling(
     input: Pick<Parameters<typeof dispatchClaimedIssueMonitor>[1],
       "now" | "actorType" | "actorId" | "agentId" | "runId" | "activitySource">,
     diagnostic: { action: "issue.monitor_deferred" | "issue.monitor_dispatch_failed";
-      reason: string; blockerCause?: string; httpStatus?: number },
-    deferral?: { patch: ReturnType<typeof buildIssueMonitorDeferredPatch>; deferredCount: number },
+      reason: string; blockerCause?: string; blockerRecoveryActionId?: string | null;
+      httpStatus?: number; timeoutAt?: Date | null },
   ) {
     const publications: ActivityPublication[] = [];
-    // Without a deferral (manual triggers, or a wake that was already admitted)
-    // only the claim is released. A scheduled deferral also counts the attempt
-    // and moves the check forward so the same row cannot re-fire every tick.
-    const releasePatch = deferral ? monitorDeferredDispatchPatch(deferral.patch) : { monitorWakeRequestedAt: null };
+    const scheduledAtIso = claimed.monitorNextCheckAt!.toISOString();
+    const resolveReleaseUpdate = (tx: Pick<Db, "select">) =>
+      resolveScheduledMonitorDeferralUpdate(tx, {
+        companyId: claimed.companyId,
+        issueId: claimed.id,
+        executionState: claimed.executionState,
+        scheduledAtIso,
+        now: input.now,
+        activitySource: input.activitySource,
+        reason: diagnostic.reason,
+        blockerRecoveryActionId: diagnostic.blockerRecoveryActionId,
+        timeoutAt: diagnostic.timeoutAt,
+      });
+
     try {
       await db.transaction(async (tx) => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         await notifyStatusCardIssueChange(tx, claimed.companyId);
+        const { patch, quietWindowMs } = await resolveReleaseUpdate(tx as unknown as Db);
         const released = await tx.update(issues)
-          .set({ ...releasePatch, updatedAt: input.now })
+          .set(patch)
           .where(issueMonitorClaimCondition(claimed)).returning({ id: issues.id });
         if (released.length === 0) return;
         // The issue lock serializes diagnostics from competing scheduler instances.
@@ -665,8 +670,8 @@ export function createHeartbeatScheduling(
         const [recent] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
           eq(activityLog.companyId, claimed.companyId), eq(activityLog.entityType, "issue"),
           eq(activityLog.entityId, claimed.id), eq(activityLog.action, diagnostic.action),
-          gte(activityLog.createdAt, new Date(Date.now() - 5 * 60_000)),
-          sql`${activityLog.details}->>'nextCheckAt' = ${claimed.monitorNextCheckAt!.toISOString()}`,
+          gte(activityLog.createdAt, new Date(Date.now() - quietWindowMs)),
+          sql`${activityLog.details}->>'nextCheckAt' = ${scheduledAtIso}`,
           sql`${activityLog.details}->>'reason' = ${diagnostic.reason}`,
           sql`coalesce(${activityLog.details}->>'blockerCause', '') = ${diagnostic.blockerCause ?? ""}`,
         )).limit(1);
@@ -675,14 +680,8 @@ export function createHeartbeatScheduling(
           companyId: claimed.companyId, actorType: input.actorType, actorId: input.actorId,
           agentId: input.agentId, runId: input.runId, action: diagnostic.action,
           entityType: "issue", entityId: claimed.id,
-          details: { nextCheckAt: claimed.monitorNextCheckAt!.toISOString(),
-            checkedAt: input.now.toISOString(),
-            attemptCount: deferral ? deferral.patch.monitorAttemptCount : claimed.monitorAttemptCount ?? 0,
-            ...(deferral ? {
-              rescheduledNextCheckAt: deferral.patch.monitorNextCheckAt.toISOString(),
-              deferredCount: deferral.deferredCount,
-              maxDeferredFires: ISSUE_MONITOR_MAX_DEFERRED_FIRES,
-            } : {}),
+          details: { nextCheckAt: scheduledAtIso,
+            checkedAt: input.now.toISOString(), attemptCount: claimed.monitorAttemptCount ?? 0,
             reason: diagnostic.reason, source: input.activitySource,
             ...(diagnostic.blockerCause ? { blockerCause: diagnostic.blockerCause } : {}),
             ...(diagnostic.httpStatus ? { httpStatus: diagnostic.httpStatus } : {}),
@@ -696,7 +695,8 @@ export function createHeartbeatScheduling(
       await db.transaction(async tx => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         await notifyStatusCardIssueChange(tx, claimed.companyId);
-        await tx.update(issues).set({ ...releasePatch, updatedAt: input.now })
+        const { patch } = await resolveReleaseUpdate(tx as unknown as Db);
+        await tx.update(issues).set(patch)
           .where(issueMonitorClaimCondition(claimed));
       });
       logger.warn({ err, issueId: claimed.id }, "issue monitor diagnostic could not be recorded");
@@ -785,59 +785,6 @@ export function createHeartbeatScheduling(
   ) {
     if (input.activitySource !== "scheduled") return null;
     return treeControlSvc.getActivePauseHoldGate(claimed.companyId, claimed.id);
-  }
-
-  /**
-   * Handle a scheduled fire that did not dispatch. Manual triggers keep the plain
-   * release (they are user-paced and cannot loop). Scheduled fires count an
-   * attempt and back off, or clear through recovery once the deferral bound is hit.
-   */
-  async function deferIssueMonitorFire(
-    claimed: IssueMonitorDispatchRow,
-    input: Parameters<typeof dispatchClaimedIssueMonitor>[1],
-    context: {
-      policy: ReturnType<typeof normalizeIssueExecutionPolicy>;
-      monitor: IssueExecutionMonitorPolicy | null;
-      scheduledAtIso: string;
-      nextAttemptCount: number;
-      recoveryPolicy: IssueExecutionMonitorRecoveryPolicy;
-      dispatchAdmitted: boolean;
-    },
-    diagnostic: Parameters<typeof releaseIssueMonitorWithDiagnostic>[2],
-  ) {
-    if (input.activitySource !== "scheduled" || context.dispatchAdmitted) {
-      await releaseIssueMonitorWithDiagnostic(claimed, input, diagnostic);
-      return null;
-    }
-    const deferredCount = issueMonitorDeferredCount(claimed) + 1;
-    if (deferredCount > ISSUE_MONITOR_MAX_DEFERRED_FIRES) {
-      return clearIssueMonitorAndRecover({
-        claimed,
-        policy: context.policy,
-        scheduledAtIso: context.scheduledAtIso,
-        nextAttemptCount: context.nextAttemptCount,
-        clearReason: "dispatch_deferred_exhausted",
-        recoveryPolicy: context.recoveryPolicy,
-        monitor: context.monitor,
-        now: input.now,
-        actorType: input.actorType,
-        actorId: input.actorId,
-        agentId: input.agentId,
-        runId: input.runId,
-        activitySource: input.activitySource,
-      });
-    }
-    let nextCheckAt = new Date(input.now.getTime() + issueMonitorDeferralDelayMs(deferredCount));
-    // Do not sleep past an explicit timeout; the next fire then clears it as timed out.
-    const timeoutAt = parseMonitorDate(context.monitor?.timeoutAt ?? null);
-    if (timeoutAt && timeoutAt.getTime() > input.now.getTime() && timeoutAt.getTime() < nextCheckAt.getTime()) {
-      nextCheckAt = timeoutAt;
-    }
-    await releaseIssueMonitorWithDiagnostic(claimed, input, diagnostic, {
-      patch: buildIssueMonitorDeferredPatch({ issue: claimed, policy: context.policy, nextCheckAt, deferredCount }),
-      deferredCount,
-    });
-    return null;
   }
 
   async function dispatchClaimedIssueMonitor(
@@ -935,7 +882,6 @@ export function createHeartbeatScheduling(
       });
     }
 
-    const deferralContext = { policy, monitor, scheduledAtIso, nextAttemptCount, recoveryPolicy, dispatchAdmitted: false };
     try {
       if (monitor?.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME) {
         // Normalized monitor projections redact externalRef. Read the claimed
@@ -993,13 +939,16 @@ export function createHeartbeatScheduling(
           if (scheduled.outcome === "not_scheduled")
             throw conflict(scheduled.reason);
         }
-        deferralContext.dispatchAdmitted = true;
       } else {
         let executionDeferredCause: string | null = null;
+        let executionDeferredRecoveryActionId: string | null = null;
         const wake = await enqueueWakeup(targetAgentId, {
           issueStateGuard: { statuses: [claimed.status], assigneeAgentId: claimed.assigneeAgentId,
             monitorNextCheckAt: scheduledAtIso, monitorWakeRequestedAt: claimed.monitorWakeRequestedAt!.toISOString(),
-            onExecutionDeferred: cause => { executionDeferredCause = cause; } },
+            onExecutionDeferred: (cause, recoveryActionId) => {
+              executionDeferredCause = cause;
+              executionDeferredRecoveryActionId = recoveryActionId ?? null;
+            } },
           source: input.source,
           triggerDetail: input.triggerDetail,
           reason: wakeReason,
@@ -1037,12 +986,15 @@ export function createHeartbeatScheduling(
             ([...EXECUTION_RECONCILIATION_CAUSES, "execution_owner_active"] as readonly string[]).includes(executionDeferredCause)
             ? executionDeferredCause : undefined;
           const reason = executionDeferredCause ? "execution_reconciliation_required" : "monitor_dispatch_deferred";
-          const cleared = await deferIssueMonitorFire(claimed, input, deferralContext, {
-            action: "issue.monitor_deferred", reason, ...(blockerCause ? { blockerCause } : {}),
+          await releaseIssueMonitorWithDiagnostic(claimed, input, {
+            action: "issue.monitor_deferred",
+            reason,
+            ...(blockerCause ? { blockerCause } : {}),
+            blockerRecoveryActionId: executionDeferredRecoveryActionId,
+            timeoutAt: parseMonitorDate(monitor?.timeoutAt ?? null),
           });
-          return cleared ?? { outcome: "skipped" as const, reason };
+          return { outcome: "skipped" as const, reason };
         }
-        deferralContext.dispatchAdmitted = true;
       }
 
       const consumed = await db.transaction(async tx => {
@@ -1124,9 +1076,11 @@ export function createHeartbeatScheduling(
           return { outcome: "skipped" as const, reason: err.message };
         }
       }
-      await deferIssueMonitorFire(claimed, input, deferralContext, {
-        action: "issue.monitor_dispatch_failed", reason: "monitor_dispatch_failed",
+      await releaseIssueMonitorWithDiagnostic(claimed, input, {
+        action: "issue.monitor_dispatch_failed",
+        reason: "monitor_dispatch_failed",
         ...(err instanceof HttpError ? { httpStatus: err.status } : {}),
+        timeoutAt: parseMonitorDate(monitor?.timeoutAt ?? null),
       });
       throw err;
     }
@@ -1332,7 +1286,6 @@ export function createHeartbeatScheduling(
         .update(issues)
         .set({
           monitorWakeRequestedAt: now,
-          updatedAt: now,
         })
         .where(
           and(
@@ -1382,6 +1335,7 @@ export function createHeartbeatScheduling(
           noActiveNativeMonitorRun(),
           sql`${issues.monitorNextCheckAt} is not null`,
           lte(issues.monitorNextCheckAt, now),
+          eligibleDeferredMonitorCondition(now),
           isNull(issues.assigneeUserId),
           sql`${issues.assigneeAgentId} is not null`,
           inArray(issues.status, ["in_progress", "in_review"]),
@@ -1406,7 +1360,6 @@ export function createHeartbeatScheduling(
           .update(issues)
           .set({
             monitorWakeRequestedAt: now,
-            updatedAt: now,
           })
           .where(
             and(
@@ -1414,6 +1367,7 @@ export function createHeartbeatScheduling(
               noActiveNativeMonitorRun(),
               sql`${issues.monitorNextCheckAt} is not null`,
               lte(issues.monitorNextCheckAt, now),
+              eligibleDeferredMonitorCondition(now),
               isNull(issues.assigneeUserId),
               sql`${issues.assigneeAgentId} is not null`,
               inArray(issues.status, ["in_progress", "in_review"]),
@@ -1472,13 +1426,12 @@ export function createHeartbeatScheduling(
 
   async function nextIssueMonitorAt(): Promise<number | null> {
     if ((await getSchedulingSuppression(true)).suppressed) return null;
-    const [row] = await db.select({ at: sql<string | null>`min(greatest(${issues.monitorNextCheckAt},
-      ${issues.monitorWakeRequestedAt} + interval '5 minutes' + interval '1 millisecond'))` })
+    const [row] = await db.select({ at: nextIssueMonitorAtSelectSql() })
       .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
       .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(),
-        sql`${issues.monitorNextCheckAt} is not null`, isNull(issues.assigneeUserId),
+        sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(),
+        isNull(issues.assigneeUserId),
         sql`${issues.assigneeAgentId} is not null`, inArray(issues.status, ["in_progress", "in_review"])));
-
 
     return row?.at == null ? null : new Date(row.at).getTime();
   }
