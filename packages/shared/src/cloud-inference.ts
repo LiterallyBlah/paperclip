@@ -248,6 +248,13 @@ export function defaultMigrationTargetForProvider(
         model: "gpt-5.6-luna",
       };
       break;
+    case "muse":
+      // Fork provider (Muse Code subscription): migrate to the native adapter.
+      base = {
+        adapterType: "muse_local",
+        model: "muse-wonder-1.0",
+      };
+      break;
   }
 
   const merged: CloudTrialMigrationTarget = {

@@ -242,7 +242,7 @@ describe("Coordinator pinned pages", () => {
     const items = buildPinnedNavigationItems(bounded(pins), bounded(agents), [], bounded(tasks), bounded(projects));
     expect(items.map(item => item.key)).toEqual(pins);
     expect(reads).toBeLessThanOrEqual(4 * pins.length);
-    expect(items.slice(0, 3).map(item => item.to)).toEqual(["/issues/TASK-199", "/projects/project-199/issues", "/chats/agent-199"]);
+    expect(items.slice(0, 3).map(item => item.project ? `project:${item.project.id}` : item.to)).toEqual(["/issues/TASK-199", "project:project-199", "/chats/agent-199"]);
   });
   it("keeps mixed pins above More in stored order and prevents native link dragging", async () => {
     fixture.agents = [{ id: "cto", companyId: "company", name: "CTO", urlKey: "cto", role: "cto", status: "idle" } as Agent];

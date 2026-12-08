@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import { eq } from "drizzle-orm";
 import request from "supertest";
-import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,

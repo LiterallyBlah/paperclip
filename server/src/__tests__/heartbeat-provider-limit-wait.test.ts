@@ -225,7 +225,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
   it("starts work after the agent moves to another provider account, ignoring the old account's limit", async () => {
     const f = await seed([rateLimited(16)]);
     await switchAccount(f, 5);
-    expect(await agentProviderLimitCooldown(db, { companyId: f.companyId, agentId: f.agentId, now: new Date() })).toBeNull();
+    expect(await agentProviderLimitCooldown(db, { companyId: f.companyId, agentId: f.agentId, credential: { kind: "host" }, now: new Date() })).toBeNull();
     const finished = await wake(f);
     expect(finished.errorCode).not.toBe("provider_limit_wait");
     expect(dispatched.has(finished.id)).toBe(true);
@@ -237,7 +237,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
     // A revision that leaves the account unchanged does not clear the limit.
     await db.insert(agentConfigRevisions).values({ companyId: f.companyId, agentId: f.agentId, source: "patch",
       changedKeys: ["title"], beforeConfig: { title: "Old" }, afterConfig: { title: "New" }, createdAt: new Date(Date.now() - 60_000) });
-    expect(await agentProviderLimitCooldown(db, { companyId: f.companyId, agentId: f.agentId, now: new Date() }))
+    expect(await agentProviderLimitCooldown(db, { companyId: f.companyId, agentId: f.agentId, credential: { kind: "host" }, now: new Date() }))
       .toMatchObject({ category: "rate_limit" });
     const finished = await wake(f);
     expect(finished).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
