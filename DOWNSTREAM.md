@@ -172,7 +172,9 @@ The per-change disposition (kept, dropped with the upstream PR and test that cov
 
 **Adapted at merge:** the two-failure sign-in lockout also counts upstream's typed authentication failures (`resultJson.providerFailure.category = 'authentication'`); our "restricted to other agents" tool check sits beside upstream's per-agent connection boundary (#22967); `defaultMigrationTargetForProvider` maps the fork `muse` provider to `muse_local`; Muse is a terminal login in upstream's shared `adapter-login.ts`; the `applications-crud` and `railway-catalog` e2e specs search the renamed Plugins catalog.
 
-**CI on the merge PR:** the `policy` lockfile rule fails on any vendor merge (as at 1202). `check-test-budget` flags four upstream test files that are byte-identical to the tag and predate the gate; they are left as upstream wrote them.
+**CI on the merge PR:** the `policy` lockfile rule fails on any vendor merge (as at 1202). `check-test-budget` flags four upstream test files that are byte-identical to the tag and predate the gate; they are left as upstream wrote them. The `CI_PLAN` for a vendor merge can exceed the kernel's 128 KiB per-string limit ("Argument list too long" in every consuming step); `ci-plan.mjs` falls back to a full-CI plan above 60 KB, and `ci-routing.yml` bounds the step output as well, because the planner is fetched from the base branch (fork change, BLA-9064; keep until upstream bounds the plan itself).
+
+**Tests fitted to fork behaviour at 1207:** four upstream tests seeded states our overlays treat differently, and were adapted without changing either side's code: #22988 retry grant (our finished-run credential refusal: the agent authenticates from a running run), #22899 (run ids hidden from the prompt, so our #51 window test no longer expects `baseRunId`), #22676 reader inventory (the read lives in our `heartbeat/adapter-result-outcome.ts`), #22969 hermes case (d) (a started run needs `startedAt`, since `9ddb6e5e5` treats a gate-cancelled run with no start evidence as never started).
 
 ## Fork-only fixes on the v2026.1202.0 line
 
