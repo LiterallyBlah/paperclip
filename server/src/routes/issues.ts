@@ -18934,11 +18934,13 @@ export function issueRoutes(
       await recordTaskWatchdogSelfMutation(
         res,
         [issue.id, existing.parentId, issue.parentId],
+        // Only fields this request wrote (or the server derived from it); an
+        // unwritten field must still hold the run's authority value.
         [{
           issueId: issue.id,
-          status: issue.status,
-          assigneeAgentId: issue.assigneeAgentId ?? null,
-          assigneeUserId: issue.assigneeUserId ?? null,
+          status: typeof updateFields.status === "string" ? issue.status : undefined,
+          assigneeAgentId: updateFields.assigneeAgentId !== undefined ? issue.assigneeAgentId ?? null : undefined,
+          assigneeUserId: updateFields.assigneeUserId !== undefined ? issue.assigneeUserId ?? null : undefined,
           blockerIssueIds: Array.isArray(req.body.blockedByIssueIds)
             ? (req.body.blockedByIssueIds as string[])
             : null,

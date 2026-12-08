@@ -12,9 +12,13 @@ import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
-// Lets a test commit an independent change after a watchdog-run write has
-// committed but before the run's authority is advanced.
-const interleaving = vi.hoisted(() => ({ beforeRecord: null as null | (() => Promise<void>) }));
+// Lets a test commit an independent change at two points of a watchdog-run
+// write: after its stale check (before the write) and after the write has
+// committed (before the run's authority is advanced).
+const interleaving = vi.hoisted(() => ({
+  afterRevalidate: null as null | (() => Promise<void>),
+  beforeRecord: null as null | (() => Promise<void>),
+}));
 vi.mock("../services/index.ts", async () => {
   const actual = await vi.importActual<typeof import("../services/index.ts")>("../services/index.ts");
   return {
@@ -23,6 +27,13 @@ vi.mock("../services/index.ts", async () => {
       const svc = actual.taskWatchdogService(...args);
       return {
         ...svc,
+        revalidateMutationScope: async (...revalidateArgs: Parameters<typeof svc.revalidateMutationScope>) => {
+          const result = await svc.revalidateMutationScope(...revalidateArgs);
+          const callback = interleaving.afterRevalidate;
+          interleaving.afterRevalidate = null;
+          if (callback) await callback();
+          return result;
+        },
         recordSelfMutation: async (...recordArgs: Parameters<typeof svc.recordSelfMutation>) => {
           const callback = interleaving.beforeRecord;
           interleaving.beforeRecord = null;
@@ -712,6 +723,36 @@ describeEmbeddedPostgres("issue dependency and watchdog repair routes", () => {
       expect(await statusOf(seed.followUpId)).toBe("blocked");
     });
 
+    it("does not absorb an external change that lands between the stale check and the write", async () => {
+      const seed = await seedRepairScenario();
+      interleaving.afterRevalidate = async () => {
+        await db.update(issues).set({ assigneeAgentId: null, assigneeUserId: "external-board-user" })
+          .where(eq(issues.id, seed.followUpId));
+      };
+      const clear = await request(seed.app)
+        .patch(`/api/issues/${seed.followUpId}`)
+        .send(clearWithWaitingPath(seed));
+      expect(clear.status, JSON.stringify(clear.body)).toBe(200);
+      const [changed] = await db.select().from(issues).where(eq(issues.id, seed.followUpId));
+      expect(changed.assigneeUserId).toBe("external-board-user");
+
+      // The run's authority did not move, so the subtree is stale for it.
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seed.runId));
+      const context = (run.contextSnapshot ?? {}) as Record<string, unknown>;
+      expect(context.taskWatchdogSelfMutation ?? null).toBeNull();
+      const [watchdog] = await db.select().from(issueWatchdogs)
+        .where(eq(issueWatchdogs.issueId, seed.watchedRootId));
+      const revalidated = await taskWatchdogService(db).revalidateMutationScope({
+        kind: "watchdog",
+        watchdogId: watchdog.id,
+        companyId: seed.companyId,
+        watchedIssueId: seed.watchedRootId,
+        stopFingerprint: seed.stopFingerprint,
+        selfAdvance: null,
+      });
+      expect(revalidated.allowed).toBe(false);
+    });
+
     it("observed step 1 in a watchdog run: still refuses the combined PATCH while another blocker stays unresolved", async () => {
       const seed = await seedRepairScenario();
       const otherBlockerId = await seedIssue(seed.companyId, {
@@ -910,6 +951,16 @@ describe("selfMutationExplainsChange", () => {
   it("rejects a new waiting path", () => {
     const waits = { i1: { pendingInteractionIds: ["x"], pendingApprovalIds: [] } };
     expect(selfMutationExplainsChange("i1", snap([leaf()]), snap([leaf({ blockerIssueIds: [], pendingInteractionIds: ["x"] })], waits), written)).toBe(false);
+  });
+  it("holds unwritten fields to the authority's values", () => {
+    const blockersOnly = { issueId: "i1", blockerIssueIds: [] as string[] };
+    expect(selfMutationExplainsChange("i1", snap([leaf()]), snap([leaf({ blockerIssueIds: [] })]), blockersOnly)).toBe(true);
+    expect(selfMutationExplainsChange("i1", snap([leaf()]),
+      snap([leaf({ blockerIssueIds: [], assigneeAgentId: null, assigneeUserId: "u1" })]), blockersOnly)).toBe(false);
+    expect(selfMutationExplainsChange("i1", snap([leaf()]), snap([leaf({ blockerIssueIds: [], status: "todo" })]), blockersOnly)).toBe(false);
+    expect(selfMutationExplainsChange("i1", snap([leaf()]), snap([leaf({ blockerIssueIds: [], status: "todo" })]),
+      { ...blockersOnly, status: "todo" })).toBe(true);
+    expect(selfMutationExplainsChange("i1", snap([]), snap([leaf({ blockerIssueIds: [] })]), blockersOnly)).toBe(false);
   });
   it("lets a touched, unwritten parent only stop being a leaf", () => {
     expect(selfMutationExplainsChange("i1", snap([leaf()]), snap([]), null)).toBe(true);

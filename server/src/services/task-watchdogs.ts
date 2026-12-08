@@ -467,11 +467,19 @@ export function changedStopSnapshotIssueIds(
   return [...changed].sort();
 }
 
+/**
+ * What a watchdog run's accepted write set on one issue. A field left
+ * `undefined` (or a `null` blocker list) was not written, so the issue must
+ * still hold the run's authority value for it; only fields the request set,
+ * or that the server derived from that request, may take a new value. This
+ * keeps an external change that lands between revalidation and the write
+ * out of the run's authority.
+ */
 export type TaskWatchdogSelfMutationResult = {
   issueId: string;
-  status: string;
-  assigneeAgentId: string | null;
-  assigneeUserId: string | null;
+  status?: string;
+  assigneeAgentId?: string | null;
+  assigneeUserId?: string | null;
   blockerIssueIds?: string[] | null;
 };
 
@@ -494,17 +502,28 @@ export function selfMutationExplainsChange(
     canonicalJson(before.waitsByIssueId[issueId] ?? null) === canonicalJson(after.waitsByIssueId[issueId] ?? null);
   if (!result) return afterLeaf === null && waitsUnchanged;
   // Terminal issues leave the snapshot entirely, leaf and waits.
-  if (isTerminalIssueStatus(result.status)) return afterLeaf === null && !(issueId in after.waitsByIssueId);
+  if (result.status !== undefined && isTerminalIssueStatus(result.status)) {
+    return afterLeaf === null && !(issueId in after.waitsByIssueId);
+  }
   if (!afterLeaf || !waitsUnchanged) return false;
+  // Unwritten fields must keep the authority's value; without a before leaf
+  // there is nothing to compare them with, so fail closed.
+  const written = <T>(value: T | undefined, fallback: T | undefined) =>
+    value !== undefined ? value : fallback;
+  const status = written(result.status, beforeLeaf?.status);
+  const assigneeAgentId = written(result.assigneeAgentId, beforeLeaf?.assigneeAgentId);
+  const assigneeUserId = written(result.assigneeUserId, beforeLeaf?.assigneeUserId);
   const blockerIssueIds = result.blockerIssueIds
     ? [...new Set(result.blockerIssueIds)].sort()
     : beforeLeaf?.blockerIssueIds;
-  if (!blockerIssueIds) return false;
+  if (status === undefined || assigneeAgentId === undefined || assigneeUserId === undefined || !blockerIssueIds) {
+    return false;
+  }
   const expected: TaskWatchdogMaterialLeaf = {
     issueId,
-    status: result.status,
-    assigneeAgentId: result.assigneeAgentId ?? null,
-    assigneeUserId: result.assigneeUserId ?? null,
+    status,
+    assigneeAgentId: assigneeAgentId ?? null,
+    assigneeUserId: assigneeUserId ?? null,
     blockerIssueIds,
     pendingInteractionIds: beforeLeaf?.pendingInteractionIds ?? [],
     pendingApprovalIds: beforeLeaf?.pendingApprovalIds ?? [],
