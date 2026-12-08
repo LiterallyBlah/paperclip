@@ -55,8 +55,15 @@ function migrationsAddedSince(requestedBase: string | null): { base: string; pri
     const listed = git(["ls-tree", "--name-only", base]);
     if (!listed?.includes(".sql")) continue;
     const existing = new Set(listed.split("\n"));
+    // A migration renamed with byte-identical content (fork renumbering after a
+    // vendor merge) is already applied wherever the base ran it: the migrator
+    // matches applied migrations by content hash. Treat it as prior, not new.
+    const baseBlobs = new Set((git(["ls-tree", base]) ?? "").split("\n")
+      .map((line) => line.split(/\s+/)[2]).filter((blob): blob is string => Boolean(blob)));
+    const isPrior = (file: string) => existing.has(file)
+      || baseBlobs.has(git(["hash-object", file])?.trim() ?? "");
     const journal = journalFiles();
-    return { base, prior: journal.filter((file) => existing.has(file)), files: journal.filter((file) => !existing.has(file)) };
+    return { base, prior: journal.filter(isPrior), files: journal.filter((file) => !isPrior(file)) };
   }
   return null;
 }
