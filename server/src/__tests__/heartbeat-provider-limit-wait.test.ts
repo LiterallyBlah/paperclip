@@ -40,7 +40,8 @@ describePostgres("heartbeat provider usage limit wait", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let db: ReturnType<typeof createDb>;
   let heartbeat: ReturnType<typeof heartbeatService>;
-  const adapterType = "codex_local";
+  // A test-only adapter: upstream 1207 checks Codex credentials before dispatching codex_local.
+  const adapterType = "provider_limit_test";
   const dispatched = new Set<string>();
   const oldHome = process.env.PAPERCLIP_HOME;
   let home: string;
@@ -133,7 +134,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
     expect(issue.status).not.toBe("blocked");
     // The persisted projection names the wait and its reset.
     expect((await executionProjectionsForRuns(db, f.companyId, [retry!.id])).get(retry!.id)).toMatchObject({
-      label: "Waiting for usage limit reset", phase: "retry_scheduled",
+      label: "Waiting for provider usage", phase: "retry_scheduled",
       nextAction: expect.stringContaining(retry!.scheduledRetryAt!.toISOString()),
     });
 
