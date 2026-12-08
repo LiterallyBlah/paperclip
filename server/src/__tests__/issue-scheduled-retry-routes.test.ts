@@ -1068,7 +1068,21 @@ describeEmbeddedPostgres("issue scheduled retry routes", () => {
           .where(eq(heartbeatRuns.id, f.retryRunId));
         await grant(f, "board-user");
 
-        const token = createLocalAgentJwt(f.agentId, f.companyId, "codex_local", f.sourceRunId, "board-user");
+        // The fork rejects run-bound credentials once their run has finished
+        // (agent-run-authentication.ts), and the seeded source run has failed,
+        // so the caller authenticates from its own run that is still going, on
+        // other work (a running run on this task would make it read as working).
+        const callerRunId = randomUUID();
+        await db.insert(heartbeatRuns).values({
+          id: callerRunId,
+          companyId: f.companyId,
+          agentId: f.agentId,
+          invocationSource: "assignment",
+          triggerDetail: "system",
+          status: "running",
+          contextSnapshot: {},
+        });
+        const token = createLocalAgentJwt(f.agentId, f.companyId, "codex_local", callerRunId, "board-user");
         expect(token).not.toBeNull();
         const app = express();
         app.use(express.json());

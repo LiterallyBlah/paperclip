@@ -157,7 +157,9 @@ describe("recent-window continuation for fresh sessions", () => {
     }), true);
     expect(withWindow).toBe(without);
     const context = requestContext(withWindow);
-    expect(context.coverage).toMatchObject({ kind: "task_history_delta", baseRunId: "run-prior" });
+    expect(context.coverage).toMatchObject({ kind: "task_history_delta" });
+    // Upstream #22899 keeps run ids, including the delta's base run, out of the prompt.
+    expect(withWindow).not.toContain("run-prior");
     expect(context.messages.map((m) => m.id)).toEqual(["comment-205", "comment-206"]);
     expect(withWindow).toContain("- fallback fetch needed: no");
   });
