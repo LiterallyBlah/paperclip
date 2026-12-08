@@ -26,7 +26,20 @@ import { logActivity } from "./activity-log.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { issueService } from "./issues.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
-import { TASK_WATCHDOG_ORIGIN_KIND } from "./task-watchdog-scope.js";
+import {
+  TASK_WATCHDOG_ORIGIN_KIND,
+  TASK_WATCHDOG_SELF_MUTATION_CONTEXT_KEY,
+  readTaskWatchdogRunAuthorityFingerprint,
+  readTaskWatchdogSelfAdvance,
+  type TaskWatchdogSelfAdvance,
+} from "./task-watchdog-scope.js";
+
+/**
+ * Fingerprint-changing writes one watchdog run may chain against its own
+ * results (SPEC-implementation §9.8 bounds a recovery batch at 3 mutations).
+ * Later writes need a fresh run that re-observes the subtree.
+ */
+export const TASK_WATCHDOG_MAX_SELF_CHAINED_WRITES = 3;
 
 const TASK_WATCHDOG_STOP_FINGERPRINT_PREFIX = "task_watchdog_stop:";
 const TASK_WATCHDOG_SUBTREE_MAX_DEPTH = 100;
@@ -430,6 +443,28 @@ function canonicalJson(value: unknown): string {
         ),
       )
       : val);
+}
+
+/**
+ * Issue ids whose material leaf or wait entry differs between two snapshots,
+ * including leaves that appeared or disappeared.
+ */
+export function changedStopSnapshotIssueIds(
+  before: Pick<TaskWatchdogStopSnapshot, "materialLeaves" | "waitsByIssueId">,
+  after: Pick<TaskWatchdogStopSnapshot, "materialLeaves" | "waitsByIssueId">,
+) {
+  const changed = new Set<string>();
+  const beforeLeaves = new Map(before.materialLeaves.map((leaf) => [leaf.issueId, canonicalJson(leaf)]));
+  const afterLeaves = new Map(after.materialLeaves.map((leaf) => [leaf.issueId, canonicalJson(leaf)]));
+  for (const issueId of new Set([...beforeLeaves.keys(), ...afterLeaves.keys()])) {
+    if (beforeLeaves.get(issueId) !== afterLeaves.get(issueId)) changed.add(issueId);
+  }
+  for (const issueId of new Set([...Object.keys(before.waitsByIssueId), ...Object.keys(after.waitsByIssueId)])) {
+    if (canonicalJson(before.waitsByIssueId[issueId] ?? null) !== canonicalJson(after.waitsByIssueId[issueId] ?? null)) {
+      changed.add(issueId);
+    }
+  }
+  return [...changed].sort();
 }
 
 function isShrinkOfReviewedSnapshot(
@@ -1807,8 +1842,14 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
     companyId: string;
     watchedIssueId: string;
     stopFingerprint: string | null;
+    selfAdvance?: TaskWatchdogSelfAdvance | null;
   }) {
-    if (!scope.stopFingerprint) {
+    // After the run's own accepted writes, only the fingerprint those writes
+    // produced is current authority; the originally observed one is retired.
+    const authorityFingerprint = scope.stopFingerprint
+      ? (scope.selfAdvance?.stopFingerprint ?? scope.stopFingerprint)
+      : null;
+    if (!authorityFingerprint) {
       return {
         allowed: false as const,
         reason: "Task-watchdog run context is missing the stopped fingerprint required for mutation revalidation.",
@@ -1834,7 +1875,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
 
     const input = await collectClassifierInput(watchdog.companyId, watchdog);
     const classification = classifyTaskWatchdogSubtree(input);
-    if (classification.state === "stopped" && classification.stopFingerprint === scope.stopFingerprint) {
+    if (classification.state === "stopped" && classification.stopFingerprint === authorityFingerprint) {
       return { allowed: true as const, classification };
     }
 
@@ -1847,6 +1888,94 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         : "Task-watchdog review is stale because the watched subtree now has a live, waiting, already-reviewed, or not-applicable path; refresh the source state before mutating it.",
       classification,
     };
+  }
+
+  /**
+   * After a watchdog run's write was accepted against `authority`, advance the
+   * run's authority to the resulting fingerprint so its next write in the same
+   * run is not rejected as stale by its own change.
+   *
+   * The advance is recorded only when every changed leaf/wait belongs to
+   * `touchedIssueIds` (the issues this write itself changed), the subtree is
+   * still stopped, the run's authority has not moved meanwhile, and the run
+   * has not used its chained-write budget. Otherwise nothing is recorded and
+   * the next write fails closed as stale, exactly as before.
+   */
+  async function recordSelfMutation(
+    scope: {
+      kind: "watchdog";
+      watchdogId: string;
+      companyId: string;
+      watchedIssueId: string;
+      stopFingerprint: string | null;
+      runId?: string;
+    },
+    input: {
+      authority: { stopFingerprint: string; stopSnapshot: TaskWatchdogStopSnapshot };
+      touchedIssueIds: Array<string | null | undefined>;
+    },
+  ): Promise<{ recorded: boolean; reason: string; stopFingerprint?: string }> {
+    const runId = scope.runId;
+    if (!runId || !scope.stopFingerprint) return { recorded: false, reason: "missing_run_context" };
+    const watchdog = await db
+      .select()
+      .from(issueWatchdogs)
+      .where(and(
+        eq(issueWatchdogs.id, scope.watchdogId),
+        eq(issueWatchdogs.companyId, scope.companyId),
+        eq(issueWatchdogs.issueId, scope.watchedIssueId),
+        eq(issueWatchdogs.status, "active"),
+      ))
+      .then((rows) => rows[0] ?? null);
+    if (!watchdog) return { recorded: false, reason: "watchdog_inactive" };
+
+    const classification = classifyTaskWatchdogSubtree(await collectClassifierInput(watchdog.companyId, watchdog));
+    if (classification.state !== "stopped") return { recorded: false, reason: `subtree_${classification.state}` };
+    if (classification.stopFingerprint === input.authority.stopFingerprint) {
+      return { recorded: false, reason: "unchanged" };
+    }
+    const touched = new Set(input.touchedIssueIds.filter((id): id is string => typeof id === "string" && id.length > 0));
+    const changed = changedStopSnapshotIssueIds(input.authority.stopSnapshot, classification.stopSnapshot);
+    if (changed.some((issueId) => !touched.has(issueId))) {
+      return { recorded: false, reason: "change_outside_write" };
+    }
+
+    return db.transaction(async (tx) => {
+      const run = await tx
+        .select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, scope.companyId)))
+        .for("update")
+        .then((rows) => rows[0] ?? null);
+      if (!run) return { recorded: false, reason: "run_missing" };
+      if (readTaskWatchdogRunAuthorityFingerprint(run.contextSnapshot, runId) !== input.authority.stopFingerprint) {
+        return { recorded: false, reason: "authority_moved" };
+      }
+      const previousWrites = readTaskWatchdogSelfAdvance(run.contextSnapshot, runId)?.writeCount ?? 0;
+      const writeCount = previousWrites + 1;
+      if (writeCount >= TASK_WATCHDOG_MAX_SELF_CHAINED_WRITES) {
+        return { recorded: false, reason: "write_budget_exhausted" };
+      }
+      const context = parseObject(run.contextSnapshot);
+      await tx
+        .update(heartbeatRuns)
+        .set({
+          contextSnapshot: {
+            ...context,
+            [TASK_WATCHDOG_SELF_MUTATION_CONTEXT_KEY]: {
+              runId,
+              watchdogId: scope.watchdogId,
+              stopFingerprint: classification.stopFingerprint,
+              previousStopFingerprint: input.authority.stopFingerprint,
+              writeCount,
+              changedIssueIds: changed,
+              recordedAt: new Date().toISOString(),
+            },
+          },
+        })
+        .where(eq(heartbeatRuns.id, runId));
+      return { recorded: true, reason: "recorded", stopFingerprint: classification.stopFingerprint };
+    });
   }
 
   return {
@@ -2069,5 +2198,6 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
     },
 
     revalidateMutationScope,
+    recordSelfMutation,
   };
 }

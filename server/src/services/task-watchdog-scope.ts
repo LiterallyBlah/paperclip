@@ -28,7 +28,22 @@ export type TaskWatchdogMutationScope =
       watchedIssueId: string;
       watchdogIssueId: string | null;
       stopFingerprint: string | null;
+      /** Run whose context granted this scope. */
+      runId?: string;
+      /**
+       * Present once this run's own accepted writes have advanced its review
+       * authority (see `taskWatchdogService.recordSelfMutation`). When set it
+       * replaces `stopFingerprint` as the only fingerprint the run may act on.
+       */
+      selfAdvance?: TaskWatchdogSelfAdvance | null;
     };
+
+export type TaskWatchdogSelfAdvance = {
+  stopFingerprint: string;
+  writeCount: number;
+};
+
+export const TASK_WATCHDOG_SELF_MUTATION_CONTEXT_KEY = "taskWatchdogSelfMutation";
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -46,6 +61,34 @@ function readTaskWatchdogContext(contextSnapshot: unknown) {
     watchedIssueId: readString(taskWatchdog?.watchedIssueId) ?? readString(context?.watchedIssueId),
     stopFingerprint: readString(taskWatchdog?.stopFingerprint) ?? readString(context?.stopFingerprint),
   };
+}
+
+/**
+ * Reads a recorded self-advance from a run's context. It only counts when it
+ * names the same run, so a copied or retried context cannot inherit it.
+ */
+export function readTaskWatchdogSelfAdvance(
+  contextSnapshot: unknown,
+  runId: string,
+): TaskWatchdogSelfAdvance | null {
+  const context = isPlainRecord(contextSnapshot) ? contextSnapshot : null;
+  const record = isPlainRecord(context?.[TASK_WATCHDOG_SELF_MUTATION_CONTEXT_KEY])
+    ? (context[TASK_WATCHDOG_SELF_MUTATION_CONTEXT_KEY] as Record<string, unknown>)
+    : null;
+  if (!record || readString(record.runId) !== runId) return null;
+  const stopFingerprint = readString(record.stopFingerprint);
+  const writeCount = typeof record.writeCount === "number" && Number.isInteger(record.writeCount)
+    ? record.writeCount
+    : null;
+  if (!stopFingerprint || writeCount === null || writeCount < 1) return null;
+  return { stopFingerprint, writeCount };
+}
+
+/** The fingerprint a watchdog run may currently mutate against. */
+export function readTaskWatchdogRunAuthorityFingerprint(contextSnapshot: unknown, runId: string) {
+  return readTaskWatchdogSelfAdvance(contextSnapshot, runId)?.stopFingerprint
+    ?? readTaskWatchdogContext(contextSnapshot)?.stopFingerprint
+    ?? null;
 }
 
 export async function resolveTaskWatchdogMutationScope(
@@ -118,6 +161,8 @@ export async function resolveTaskWatchdogMutationScope(
     watchedIssueId: watchdog.issueId,
     watchdogIssueId: watchdog.watchdogIssueId ?? null,
     stopFingerprint: taskWatchdog.stopFingerprint,
+    runId: run.id,
+    selfAdvance: readTaskWatchdogSelfAdvance(run.contextSnapshot, run.id),
   };
 }
 
