@@ -47,6 +47,7 @@ import { issueService } from "../services/issues.js";
 import * as productTelemetry from "../services/product-telemetry.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { agentService } from "../services/agents.js";
+import { BLA_9951_HERO_DESCRIPTION, BLA_9951_HERO_DESCRIPTION_CLEAN } from "./fixtures-bla-9951-hero-card.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INTERACTIONS_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -305,6 +306,24 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       },
     };
   }
+
+  it("rejects card text the board cannot render and accepts the cleaned text (BLA-10074)", async () => {
+    const { companyId, issueId } = await seedSourceQuestionFixture({});
+    const issue = { id: issueId, companyId };
+    const input = (description: string, key: string) => ({
+      kind: "ask_user_questions" as const,
+      idempotencyKey: key,
+      payload: { version: 1 as const, questionSet: {
+        schema: "paperclip.question_set.v1" as const,
+        description,
+        questions: [{ id: "pick", prompt: "Which hero?", required: true, answerMode: "single_select" as const, options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }],
+      } },
+    });
+    await expect(interactionsSvc.create(issue, input(BLA_9951_HERO_DESCRIPTION, "bla-10074:raw"), { userId: "local-board" }))
+      .rejects.toMatchObject({ status: 422, details: { code: "interaction_unrenderable_markup", field: "payload.questionSet.description" } });
+    const created = await interactionsSvc.create(issue, input(BLA_9951_HERO_DESCRIPTION_CLEAN, "bla-10074:clean"), { userId: "local-board" });
+    expect(created.kind).toBe("ask_user_questions");
+  });
 
   it("persists and answers a canonical-only mixed question form", async () => {
     const { companyId, issueId } = await seedSourceQuestionFixture({});

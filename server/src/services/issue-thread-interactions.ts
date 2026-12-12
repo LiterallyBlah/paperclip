@@ -149,6 +149,7 @@ import {
 import { z } from "zod";
 import { logger } from "../middleware/logger.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { assertCardFieldsRender } from "./interaction-card-render-check.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import {
@@ -5254,6 +5255,9 @@ export function issueThreadInteractionService(
       const data = normalizeCreateInteractionInput(
         createIssueThreadInteractionSchema.parse(input),
       );
+      // BLA-10074: refuse markup the card cannot render (images outside
+      // body fields, raw HTML) so the creator gets the error, not the board.
+      assertCardFieldsRender(data);
       const qualityItems = data.kind === "request_confirmation" && data.payload.qualityReview
         ? [data.payload] : data.kind === "request_item_verdicts"
           ? data.payload.items.filter(item => item.qualityReview) : [];
