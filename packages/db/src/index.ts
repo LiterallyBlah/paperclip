@@ -48,6 +48,8 @@ export {
 } from "./test-embedded-postgres.js";
 export {
   cleanupStalePartialBackups,
+  newestFinishedBackupMtimeMs,
+  pruneOldBackups,
   PARTIAL_BACKUP_SUFFIX,
   runDatabaseBackup,
   runDatabaseRestore,

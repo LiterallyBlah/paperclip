@@ -136,6 +136,7 @@ import {
   prepareEmbeddedPostgresNativeRuntime,
   reconcilePendingMigrationHistory,
   cleanupStalePartialBackups,
+  newestFinishedBackupMtimeMs,
   authUsers,
   companies,
   companyMemberships,
@@ -2208,6 +2209,7 @@ async function startServerWithDatabaseTeardown(
     }
     trackHeartbeatSchedulerWork(startupTimeline.background("database_backups", () => registerDatabaseBackupWork(deliveryWork, {
       intervalMs: backupIntervalMs,
+      newestBackupAt: () => newestFinishedBackupMtimeMs(config.databaseBackupDir, "paperclip"),
       run: () => runServerDatabaseBackup("scheduled"),
     }).ready));
   }
