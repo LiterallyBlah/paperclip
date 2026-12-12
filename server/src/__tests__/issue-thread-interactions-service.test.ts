@@ -307,7 +307,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     };
   }
 
-  it("rejects card text the board cannot render and accepts the cleaned text (BLA-10074)", async () => {
+  it("accepts card images and details blocks and rejects other HTML (BLA-10074, BLA-10075)", async () => {
     const { companyId, issueId } = await seedSourceQuestionFixture({});
     const issue = { id: issueId, companyId };
     const input = (description: string, key: string) => ({
@@ -319,10 +319,12 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         questions: [{ id: "pick", prompt: "Which hero?", required: true, answerMode: "single_select" as const, options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }],
       } },
     });
-    await expect(interactionsSvc.create(issue, input(BLA_9951_HERO_DESCRIPTION, "bla-10074:raw"), { userId: "local-board" }))
+    await expect(interactionsSvc.create(issue, input(`${BLA_9951_HERO_DESCRIPTION}\n\n<div>x</div>`, "bla-10074:html"), { userId: "local-board" }))
       .rejects.toMatchObject({ status: 422, details: { code: "interaction_unrenderable_markup", field: "payload.questionSet.description" } });
-    const created = await interactionsSvc.create(issue, input(BLA_9951_HERO_DESCRIPTION_CLEAN, "bla-10074:clean"), { userId: "local-board" });
+    const created = await interactionsSvc.create(issue, input(BLA_9951_HERO_DESCRIPTION, "bla-10074:hero"), { userId: "local-board" });
     expect(created.kind).toBe("ask_user_questions");
+    const clean = await interactionsSvc.create(issue, input(BLA_9951_HERO_DESCRIPTION_CLEAN, "bla-10074:clean"), { userId: "local-board" });
+    expect(clean.kind).toBe("ask_user_questions");
   });
 
   it("persists and answers a canonical-only mixed question form", async () => {

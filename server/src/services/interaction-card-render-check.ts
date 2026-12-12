@@ -1,25 +1,30 @@
 import { unprocessable } from "../errors.js";
 
 /**
- * Interim stopgap (BLA-10074, parent BLA-10072): reject card text that the
- * board cannot render, so the creating agent gets a 422 instead of the board
- * seeing a broken card.
+ * Card text check (BLA-10074, relaxed by BLA-10075; parent BLA-10072): reject
+ * card text the board cannot render, so the creating agent gets a 422 instead
+ * of the board seeing a broken card.
  *
- * Current UI behaviour this mirrors:
- * - No card field renders raw HTML; `<details>` etc. show as literal text.
- * - Only markdown "body" fields (`detailsMarkdown`, `previewMarkdown`,
- *   `summaryMarkdown`) render images (`MarkdownBody` default `mediaMode`).
- *   Every other text field (title, summary, prompts, question-set
- *   description, option labels/descriptions, help text, suggested-task text,
- *   ...) is plain text or `mediaMode="reference"`, which shows images as
- *   "Image: alt (...)".
- *
- * Remove or relax once the renderer slice of BLA-10072 is live.
+ * Current UI behaviour this mirrors (BLA-10075 card renderer):
+ * - Markdown fields (`summary`, `description`, `prompt`, `helpText`,
+ *   `detailsMarkdown`, `previewMarkdown`, `summaryMarkdown`) render through
+ *   the shared `MarkdownBody` card surface. There, inline images load only
+ *   from Paperclip's own files (`/api/attachments/{id}/content`,
+ *   `/api/assets/{id}/content`), and exactly `<details>`, `</details>`,
+ *   `<summary>` and `</summary>` (no attributes) become a collapsible. Any
+ *   other image URL shows as a link and is never fetched; any other HTML
+ *   shows as escaped text.
+ * - Every other field (titles, labels, ids, ...) is plain text: no images,
+ *   no HTML.
  */
 
 export const CARD_RENDER_CHECK_CODE = "interaction_unrenderable_markup";
 
-const MEDIA_RENDERING_FIELDS = new Set(["detailsMarkdown", "previewMarkdown", "summaryMarkdown"]);
+// Keys whose string values render as card Markdown (see the class test
+// `ui/src/components/CardMarkdownClass.test.tsx`).
+const MARKDOWN_FIELDS = new Set([
+  "summary", "description", "prompt", "helpText", "detailsMarkdown", "previewMarkdown", "summaryMarkdown",
+]);
 // Server-owned payload metadata (the create route refuses it from callers).
 // Tool arguments may legitimately carry HTML, e.g. an email body.
 const SERVER_OWNED_FIELDS = new Set(["toolAction", "secretProposal"]);
@@ -44,6 +49,14 @@ const HTML_TAG_RE = new RegExp(`</?(?:${HTML_ELEMENTS.join("|")})(?:\\s[^<>]*)?/
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/;
 // Inline `![alt](url)` and reference-style `![alt][ref]` images.
 const MARKDOWN_IMAGE_RE = /!\[[^\]\n]*\](?:\([^)\n]*\)|\[[^\]\n]*\])/;
+const MARKDOWN_IMAGE_GLOBAL_RE = new RegExp(MARKDOWN_IMAGE_RE.source, "g");
+// `(url)`, `(<url>)` or `(url "title")`.
+const INLINE_IMAGE_TARGET_RE = /^\(\s*<?([^\s<>()]+)>?(?:\s+"[^"\n]*")?\s*\)$/;
+// Same allowlist as the UI (`ui/src/lib/markdown-image-source.ts`).
+const PAPERCLIP_IMAGE_PATH_RE = /^\/api\/(?:attachments|assets)\/[A-Za-z0-9-]+\/content$/;
+// The only tags the card renderer turns into elements
+// (`ui/src/lib/remark-details-blocks.ts`).
+const DETAILS_TAG_RE = /<\/?(?:details|summary)\s*>/gi;
 
 /** Remove fenced code blocks and inline code spans; their content renders literally. */
 export function stripMarkdownCode(text: string): string {
@@ -68,14 +81,30 @@ export function stripMarkdownCode(text: string): string {
   return kept.join("\n").replace(/(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, "");
 }
 
-export type UnrenderableMarkup = "image" | "html";
+export type UnrenderableMarkup = "image" | "external_image" | "html";
 
-export function findUnrenderableMarkup(text: string, allowImages: boolean): UnrenderableMarkup | null {
+/** True when every image in the text is an inline Paperclip attachment or asset image. */
+function onlyPaperclipImages(prose: string): boolean {
+  for (const match of prose.matchAll(MARKDOWN_IMAGE_GLOBAL_RE)) {
+    const target = match[0].slice(match[0].indexOf("]") + 1);
+    const url = INLINE_IMAGE_TARGET_RE.exec(target)?.[1];
+    if (!url || !PAPERCLIP_IMAGE_PATH_RE.test(url)) return false;
+  }
+  return true;
+}
+
+/**
+ * First markup in `text` that its field cannot render, or null.
+ * `markdownField` is true for fields rendered as card Markdown.
+ */
+export function findUnrenderableMarkup(text: string, markdownField: boolean): UnrenderableMarkup | null {
   if (!text.includes("<") && !text.includes("![")) return null;
-  const prose = stripMarkdownCode(text);
+  let prose = stripMarkdownCode(text);
+  if (markdownField) prose = prose.replace(DETAILS_TAG_RE, "");
   if (HTML_TAG_RE.test(prose) || HTML_COMMENT_RE.test(prose)) return "html";
-  if (!allowImages && MARKDOWN_IMAGE_RE.test(prose)) return "image";
-  return null;
+  if (!MARKDOWN_IMAGE_RE.test(prose)) return null;
+  if (!markdownField) return "image";
+  return onlyPaperclipImages(prose) ? null : "external_image";
 }
 
 type Violation = { field: string; markup: UnrenderableMarkup };
@@ -83,7 +112,7 @@ type Violation = { field: string; markup: UnrenderableMarkup };
 function walk(value: unknown, path: string, key: string | null, out: Violation[]) {
   if (out.length) return;
   if (typeof value === "string") {
-    const markup = findUnrenderableMarkup(value, key !== null && MEDIA_RENDERING_FIELDS.has(key));
+    const markup = findUnrenderableMarkup(value, key !== null && MARKDOWN_FIELDS.has(key));
     if (markup) out.push({ field: path, markup });
     return;
   }
@@ -110,17 +139,27 @@ export function findUnrenderableCardField(input: {
   return out[0] ?? null;
 }
 
+const VIOLATION_TEXT: Record<UnrenderableMarkup, { what: string; fix: string }> = {
+  image: {
+    what: "images do not render in this plain-text card field",
+    fix: "Put the image in a Markdown field such as the description, prompt or detailsMarkdown.",
+  },
+  external_image: {
+    what: "cards only load images stored in Paperclip",
+    fix: "Upload the image as an issue attachment and use ![alt](/api/attachments/{id}/content), or link the page instead.",
+  },
+  html: {
+    what: "this HTML does not render in cards",
+    fix: "Use plain Markdown. In Markdown fields, <details> and <summary> without attributes make a collapsible; no other HTML renders. Titles and labels take no HTML.",
+  },
+};
+
 export function assertCardFieldsRender(input: { title?: unknown; summary?: unknown; payload?: unknown }) {
   const violation = findUnrenderableCardField(input);
   if (!violation) return;
-  const what = violation.markup === "image"
-    ? "Markdown images do not render in this card field"
-    : "HTML does not render in cards";
-  const fix = violation.markup === "image"
-    ? "Link the document or attachment instead, or use a confirmation card and put the images in its detailsMarkdown."
-    : "Use plain Markdown, and link a document for long or folded content.";
+  const { what, fix } = VIOLATION_TEXT[violation.markup];
   throw unprocessable(
-    `${violation.field}: ${what} yet (BLA-10072). ${fix}`,
+    `${violation.field}: ${what}. ${fix}`,
     { code: CARD_RENDER_CHECK_CODE, field: violation.field, markup: violation.markup },
   );
 }
