@@ -977,6 +977,20 @@ function MarkdownBodyImpl({
         {listItemChildren}
       </li>
     ),
+    // An ⓘ block often closes a long card whose text box scrolls. Opening it
+    // adds the folded text below that box's fold, so the reader saw only the
+    // ▼ marker (BLA-10163). Bring the opened block into view, as little as needed.
+    details: ({ node: _node, children: detailsChildren, ...detailsProps }) => (
+      <details
+        {...detailsProps}
+        onToggle={(event) => {
+          const element = event.currentTarget;
+          if (element.open) element.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+        }}
+      >
+        {detailsChildren}
+      </details>
+    ),
     blockquote: ({ node: _node, style: blockquoteStyle, children: blockquoteChildren, ...blockquoteProps }) => (
       <blockquote {...blockquoteProps} style={mergeWrapStyle(blockquoteStyle as React.CSSProperties | undefined)}>
         {blockquoteChildren}
