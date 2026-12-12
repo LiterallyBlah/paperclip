@@ -646,8 +646,9 @@ describe("TaskChatInteractionCard", () => {
     expect(prompt?.querySelector("code")?.textContent).toBe("preview.png");
     expect(prompt?.querySelector("img")).toBeNull();
     expect(prompt?.querySelectorAll("p")).toHaveLength(3);
-    expect(prompt?.querySelector("[data-markdown-image-reference]")?.textContent)
-      .toContain("Image: Review image (https://provider.invalid/review.png)");
+    const imageReference = prompt?.querySelector("a[data-markdown-image-reference]");
+    expect(imageReference?.textContent).toBe("Review image");
+    expect(imageReference?.getAttribute("href")).toBe("https://provider.invalid/review.png");
     expect(prompt?.querySelector("pre code.language-mermaid")?.textContent)
       .toContain("flowchart LR");
     expect(prompt?.querySelector(".paperclip-mermaid")).toBeNull();

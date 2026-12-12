@@ -40,7 +40,7 @@ import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
 import { AutomationProposalCard } from "@/components/responsibilities/AutomationProposalCard";
 import { DashboardChangesCard } from "@/components/responsibilities/DashboardChangesCard";
-import { MarkdownBody } from "@/components/MarkdownBody";
+import { CardMarkdownProvider, MarkdownBody } from "@/components/MarkdownBody";
 import { InteractionMarkdown } from "@/components/InteractionMarkdown";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
@@ -499,7 +499,7 @@ function ReceiptDisclosure({
       .map((option) => option.label);
     request = (
       <div>
-        <MarkdownBody className="text-sm text-foreground" externalReferences={externalReferences} mediaMode="reference">
+        <MarkdownBody className="text-sm text-foreground" externalReferences={externalReferences} mediaMode="card">
           {interaction.payload.prompt}
         </MarkdownBody>
         {interaction.status === "accepted" ? (
@@ -618,7 +618,7 @@ function ReceiptDisclosure({
   } else {
     request = (
       <div className="grid gap-2">
-        <MarkdownBody className="text-sm text-foreground" externalReferences={externalReferences} mediaMode="reference">
+        <MarkdownBody className="text-sm text-foreground" externalReferences={externalReferences} mediaMode="card">
           {interaction.payload.prompt}
         </MarkdownBody>
         {interaction.payload.detailsMarkdown ? (
@@ -995,7 +995,7 @@ function ConfirmationCard({
         />
       ) : isPlanConfirmation && rejecting ? null : (
         <div className="space-y-2">
-          <MarkdownBody className="text-sm leading-5 text-foreground" externalReferences={externalReferences} mediaMode="reference">
+          <MarkdownBody className="text-sm leading-5 text-foreground" externalReferences={externalReferences} mediaMode="card">
             {isPlanConfirmation
               ? "Do you accept this plan?"
               : interaction.payload.prompt}
@@ -1284,7 +1284,7 @@ function CheckboxConfirmationCard({
     <div>
       <div className="space-y-2">
         <div id={`${interaction.id}-prompt`}>
-          <MarkdownBody className="text-sm leading-5 text-foreground" externalReferences={externalReferences} mediaMode="reference">
+          <MarkdownBody className="text-sm leading-5 text-foreground" externalReferences={externalReferences} mediaMode="card">
             {interaction.payload.prompt}
           </MarkdownBody>
         </div>
@@ -1893,9 +1893,9 @@ function ItemVerdictsCard({
             {item.label}
           </p>
           {item.description ? (
-            <p className="text-xs leading-4 text-muted-foreground">
-              {item.description}
-            </p>
+            <div className="text-xs leading-4 text-muted-foreground">
+              <InteractionMarkdown inheritColor>{item.description}</InteractionMarkdown>
+            </div>
           ) : null}
         </div>
         {itemHref && !itemHref.startsWith("/api/") && (itemHref.startsWith("/") || itemHref.startsWith("#")) ? (
@@ -2015,7 +2015,7 @@ function ItemVerdictsCard({
   );
 }
 
-export function TaskChatCompactInteractionCard({
+function TaskChatCompactInteractionCardContent({
   interaction,
   planDocument,
   showPlanPreview = true,
@@ -2194,4 +2194,9 @@ export function TaskChatCompactInteractionCard({
       )}
     </InteractionShell>
   );
+}
+
+/** Every Markdown field in this card renders as a card surface (BLA-10075). */
+export function TaskChatCompactInteractionCard(props: ComponentProps<typeof TaskChatCompactInteractionCardContent>) {
+  return <CardMarkdownProvider><TaskChatCompactInteractionCardContent {...props} /></CardMarkdownProvider>;
 }

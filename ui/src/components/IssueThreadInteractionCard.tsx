@@ -1,4 +1,4 @@
-import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type ComponentProps } from "react";
 import type { Agent } from "@paperclipai/shared";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -37,7 +37,7 @@ import { safeNavigableUrl } from "../lib/safe-url";
 import { cn, formatDateTime, formatShortDate } from "../lib/utils";
 import { InteractionPreparationNotice } from "./InteractionPreparationNotice";
 import { InteractionAudienceLine } from "./InteractionAudienceLine";
-import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
+import { CardMarkdownProvider, MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
 import { isPlainOptionCardClick } from "../lib/option-card-click";
 import { InteractionMarkdown } from "./InteractionMarkdown";
 import { PromptText } from "./PromptText";
@@ -735,9 +735,9 @@ function TaskTreeNode({
                   </div>
                 ) : null}
                 {node.task.description ? (
-                  <p className="mt-0.5 text-sm leading-5 text-muted-foreground">
-                    {node.task.description}
-                  </p>
+                  <div className="mt-0.5 text-sm leading-5 text-muted-foreground">
+                    <InteractionMarkdown inheritColor>{node.task.description}</InteractionMarkdown>
+                  </div>
                 ) : null}
               </div>
             </div>
@@ -3754,7 +3754,7 @@ function RequestCheckboxConfirmationCard({
                   />
                   <span className="flex min-w-0 flex-col gap-0.5">
                     <span className="text-(length:--text-compact) font-medium leading-5 text-foreground">{option.label}</span>
-                    {option.description ? <span className="text-xs leading-4.5 text-muted-foreground">{option.description}</span> : null}
+                    {option.description ? <span className="block text-xs leading-4.5 text-muted-foreground"><InteractionMarkdown externalReferences={externalReferences} inheritColor>{option.description}</InteractionMarkdown></span> : null}
                   </span>
                 </label>
               );
@@ -3804,7 +3804,7 @@ function RequestCheckboxConfirmationCard({
         {/* Show each piece of state once: a connection-authorization prompt is
             the same sentence as the card title, so repeating it here is noise. */}
         {interaction.payload.prompt === interaction.title ? null : (
-          <MarkdownBody className="text-sm leading-6 text-foreground" externalReferences={externalReferences} mediaMode="reference">
+          <MarkdownBody className="text-sm leading-6 text-foreground" externalReferences={externalReferences} mediaMode="card">
             {interaction.payload.prompt}
           </MarkdownBody>
         )}
@@ -4188,7 +4188,7 @@ function RequestItemVerdictsCard({
                         <span className="text-(length:--text-compact) font-medium leading-5 text-foreground">{item.label}</span>
                         <ItemVerdictDeepLink item={item} interaction={interaction} />
                       </span>
-                      {item.description ? <span className="text-xs leading-4.5 text-muted-foreground">{item.description}</span> : null}
+                      {item.description ? <span className="block text-xs leading-4.5 text-muted-foreground"><InteractionMarkdown externalReferences={externalReferences} inheritColor>{item.description}</InteractionMarkdown></span> : null}
                     </span>
                     {resolved ? <VerdictConsequenceChip verdict={resolved.verdict} />
                       : applying ? <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden />Applying…</span>
@@ -4300,7 +4300,9 @@ function RequestItemVerdictsCard({
                     <ItemVerdictDeepLink item={item} interaction={interaction} />
                   </div>
                   {item.description ? (
-                    <p className="mt-0.5 text-sm leading-5 text-muted-foreground">{item.description}</p>
+                    <div className="mt-0.5 text-sm leading-5 text-muted-foreground">
+                      <InteractionMarkdown externalReferences={externalReferences} inheritColor>{item.description}</InteractionMarkdown>
+                    </div>
                   ) : null}
                   {item.previewMarkdown ? (
                     <div className="mt-2 rounded-sm border border-border/50 bg-muted/20 px-2.5 py-2 text-xs">
@@ -4469,7 +4471,7 @@ function VerdictProgressBadge({
   );
 }
 
-export function IssueThreadInteractionCard({
+function IssueThreadInteractionCardContent({
   interaction,
   presentationVariant = "default",
   audienceStated = false,
@@ -4784,7 +4786,7 @@ export function IssueThreadInteractionCard({
               >
                 <MarkdownBody
                   className="text-sm leading-6 text-muted-foreground [&_p]:my-1 [&_ul]:my-1 [&_ol]:my-1"
-                  mediaMode="reference"
+                  mediaMode="card"
                   externalReferences={externalReferences}
                 >
                   {interaction.summary}
@@ -4977,4 +4979,9 @@ function ResolvedByAgentChip() {
       </TooltipContent>
     </Tooltip>
   );
+}
+
+/** Every Markdown field in this card renders as a card surface (BLA-10075). */
+export function IssueThreadInteractionCard(props: ComponentProps<typeof IssueThreadInteractionCardContent>) {
+  return <CardMarkdownProvider><IssueThreadInteractionCardContent {...props} /></CardMarkdownProvider>;
 }

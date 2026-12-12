@@ -50,3 +50,13 @@ describe("markdownToPlainText tables and plain prompts", () => {
     expect(markdownToPlainText(md)).toBe("Compare: Option Cost Shared low");
   });
 });
+
+describe("markdownToPlainText collapsibles", () => {
+  it("drops details and summary tags in one-line previews (BLA-10075)", () => {
+    const md = "Pick a hero. ![A](/api/attachments/a/content)\n\n<details><summary>ⓘ</summary>Made on BLA-1.</details>";
+    const text = markdownToPlainText(md);
+    expect(text).not.toMatch(/<\/?(?:details|summary)>|ⓘ/);
+    expect(text).toContain("Pick a hero.");
+    expect(text).toContain("Made on BLA-1.");
+  });
+});

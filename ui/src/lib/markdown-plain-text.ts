@@ -23,6 +23,9 @@ export function markdownToPlainText(markdown: string): string {
     .replace(/(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/g, (_match, _ticks, code: string) => protect(code.trim()))
     // Autolinks (<https://…>, <name@host>): keep the address.
     .replace(/<((?:[a-zA-Z][a-zA-Z\d+.-]{1,31}:[^\s<>]*)|(?:[^\s<>@]+@[^\s<>@]+))>/g, (_match, address: string) => protect(address))
+    // Collapsibles: keep the hidden text, drop the tags and the summary label.
+    .replace(/<summary\s*>[\s\S]*?<\/summary\s*>/gi, " ")
+    .replace(/<\/?details\s*>/gi, " ")
     // Images, then links: keep the visible text, drop the target.
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
