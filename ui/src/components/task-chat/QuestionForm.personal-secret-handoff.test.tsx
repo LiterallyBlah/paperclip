@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { QuestionForm } from "./QuestionForm";
 vi.mock("./TaskChatRichInput", () => ({ TaskChatRichInput: () => <textarea /> }));
-vi.mock("@/components/MarkdownBody", () => ({ MarkdownBody: ({ children }: { children: string }) => <div>{children}</div> }));
+vi.mock("@/components/MarkdownBody", () => ({
+  MarkdownBody: ({ children }: { children: string }) => <div>{children}</div>,
+  CardMarkdownProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
+}));
 it("the existing question form submits the exact saved-value choice only after a human selection and submit", async () => {
   const host = document.createElement("div"); document.body.append(host); const root = createRoot(host), submit = vi.fn();
   try {

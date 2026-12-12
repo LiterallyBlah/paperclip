@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode, type ComponentProps } from "react";
 import {
   Check,
   ChevronLeft,
@@ -13,7 +13,7 @@ import type {
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { NeedsYouPanel } from "@/components/coordinator/NeedsYouCardKit";
-import { MarkdownBody } from "@/components/MarkdownBody";
+import { CardMarkdownProvider, MarkdownBody } from "@/components/MarkdownBody";
 import { InteractionMarkdown } from "@/components/InteractionMarkdown";
 import { isPlainOptionCardClick } from "@/lib/option-card-click";
 import { Button } from "@/components/ui/button";
@@ -258,7 +258,7 @@ export function QuestionResponseSummary({
   );
 }
 
-export function QuestionForm(props: QuestionFormProps) {
+function QuestionFormContent(props: QuestionFormProps) {
   // Takeovers can reuse this component for another pending request. Remount
   // before draft persistence runs so one request cannot overwrite another.
   return <QuestionFormForRequest key={JSON.stringify([props.id, props.draftKey])} {...props} />;
@@ -557,7 +557,7 @@ function QuestionFormForRequest({
           tabIndex={0}
           className={cn("max-h-96 overflow-auto text-muted-foreground", decision ? "text-xs" : "mb-3 text-sm")}
         >
-          <MarkdownBody mediaMode="reference" linkIssueReferences={false}>{questionSet.description}</MarkdownBody>
+          <MarkdownBody mediaMode="card" linkIssueReferences={false}>{questionSet.description}</MarkdownBody>
         </div>
       ) : null}
       {question.answerMode === "text" && !decision ? (
@@ -585,7 +585,7 @@ function QuestionFormForRequest({
         <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", decision && promptStated && "sr-only")}>
           <div id={`${id}-${question.id}-prompt`} className={cn("flex items-start gap-1 text-foreground", decision && "font-medium")}>
             {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
-            <MarkdownBody mediaMode="reference" linkIssueReferences={false} className={cn("min-w-0", decision && "text-(length:--text-compact)")}>{question.prompt}</MarkdownBody>
+            <MarkdownBody mediaMode="card" linkIssueReferences={false} className={cn("min-w-0", decision && "text-(length:--text-compact)")}>{question.prompt}</MarkdownBody>
           </div>
           {decision ? <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span> : null}
         </div>
@@ -774,4 +774,9 @@ function QuestionFormForRequest({
       </DecisionCardFooter>
     </div>
   );
+}
+
+/** Every Markdown field in this card renders as a card surface (BLA-10075). */
+export function QuestionForm(props: ComponentProps<typeof QuestionFormContent>) {
+  return <CardMarkdownProvider><QuestionFormContent {...props} /></CardMarkdownProvider>;
 }

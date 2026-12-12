@@ -6,7 +6,7 @@ import {
   type ParsedFencedSchemaBlock,
 } from "./SchemaBlockCard";
 import { MarkdownWordStreaming, rehypeStreamingWords } from "./MarkdownWordStreaming";
-import { isValidElement, memo, useContext, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, isValidElement, memo, useContext, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, MessageCircle, WrapText } from "lucide-react";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
@@ -57,7 +57,10 @@ import {
   externalObjectProviderLabel,
 } from "../lib/external-objects";
 import { normalizeExternalObjectHref } from "../lib/external-object-href";
-import { safeNavigableUrl } from "../lib/safe-url";
+import { safeExternalHttpUrl, safeNavigableUrl } from "../lib/safe-url";
+import { remarkDetailsBlocks } from "../lib/remark-details-blocks";
+import { inlinePaperclipImageSrc } from "../lib/markdown-image-source";
+import { ImageGalleryModal, type GalleryMediaItem } from "./ImageGalleryModal";
 import { copyTextToClipboard } from "../lib/clipboard";
 import type {
   Agent,
@@ -65,10 +68,26 @@ import type {
   ExternalObjectStatusCategory,
 } from "@paperclipai/shared";
 
-function MarkdownAgentMention({ agentId, children, style }: {
+/**
+ * Card surface (BLA-10075). Interaction cards and their dialogs wrap their
+ * content in this provider, so every MarkdownBody inside renders the same way
+ * whichever field it shows: Paperclip attachment images inline with click to
+ * enlarge, other image URLs as links that are never fetched, and every link
+ * opening in a new tab so a half-typed answer is not lost.
+ */
+const CardMarkdownSurface = createContext(false);
+
+export function CardMarkdownProvider({ children }: { children: ReactNode }) {
+  return <CardMarkdownSurface.Provider value>{children}</CardMarkdownSurface.Provider>;
+}
+
+const NEW_TAB_LINK_PROPS = { target: "_blank", rel: "noopener noreferrer" } as const;
+
+function MarkdownAgentMention({ agentId, children, style, newTab = false }: {
   agentId: string;
   children: ReactNode;
   style?: React.CSSProperties;
+  newTab?: boolean;
 }) {
   const companyId = useOptionalCompany()?.selectedCompanyId;
   // All mentions share the company list cache; never fetch one agent per chip.
@@ -82,6 +101,7 @@ function MarkdownAgentMention({ agentId, children, style }: {
   return (
     <a
       href={`/agents/${agentId}`}
+      {...(newTab ? NEW_TAB_LINK_PROPS : null)}
       className="paperclip-mention-chip paperclip-mention-chip--agent"
       data-mention-kind="agent"
       style={{ ...mergeWrapStyle(style), ...mentionChipInlineStyle({ kind: "agent", agentId, icon: null, appearance }) }}
@@ -140,8 +160,12 @@ interface MarkdownBodyProps {
   documentIssueId?: string;
   /** Called when a user clicks an inline image */
   onImageClick?: (src: string, image: HTMLImageElement) => void;
-  /** Keep media inert as references, or omit images in compact text previews. */
-  mediaMode?: "render" | "reference" | "omit";
+  /**
+   * Keep media inert as references, or omit images in compact text previews.
+   * `card` (also implied inside a CardMarkdownProvider) loads only Paperclip
+   * attachment images, inline with click to enlarge, and opens links in a new tab.
+   */
+  mediaMode?: "render" | "reference" | "omit" | "card";
   /**
    * Resolver that decides which inline-code workspace file paths may be linked
    * to the issue file viewer. Omitting it (or returning null) leaves every
@@ -167,11 +191,14 @@ function MarkdownIssueLink({
   href,
   children,
   documentLink = false,
+  newTab = false,
 }: {
   issuePathId: string;
   href: string;
   children: ReactNode;
   documentLink?: boolean;
+  /** Open in a new tab, skipping the in-page chat and document-sidebar routes. */
+  newTab?: boolean;
 }) {
   const queryClient = useQueryClient();
   const chatReference = useCoordinatorChatReference(issuePathId);
@@ -190,7 +217,7 @@ function MarkdownIssueLink({
       !(err instanceof ApiError && err.status === 404) && failureCount < 3,
   });
 
-  if (chatReference && !documentLink) {
+  if (chatReference && !documentLink && !newTab) {
     const suffix = href.match(/[?#].*$/)?.[0] ?? "";
     return <Link to={`${chatReference.href}${suffix}`} disableIssueQuicklook
       className="font-normal underline" data-mention-kind="chat" aria-label={chatReference.label}>
@@ -203,7 +230,7 @@ function MarkdownIssueLink({
     return <LockedIssueChip identifier={issuePathId} unavailable />;
   }
 
-  if (documentLink) {
+  if (documentLink && !newTab) {
     return <SidebarDocumentLink href={href} variant="inline" onPointerEnter={() => setEngaged(true)} onFocus={() => setEngaged(true)}>
       <span className="underline underline-offset-4">{children}</span>
     </SidebarDocumentLink>;
@@ -236,6 +263,7 @@ function MarkdownIssueLink({
       data-mention-kind="issue"
       disableIssueQuicklook={pending}
       data-mention-pending={pending ? "true" : undefined}
+      {...(newTab ? NEW_TAB_LINK_PROPS : null)}
       onPointerEnter={() => setEngaged(true)}
       onFocus={() => setEngaged(true)}
       // Boxless inline mention: the unified status glyph + a regular-weight
@@ -255,9 +283,11 @@ function MarkdownIssueLink({
 function MarkdownCaseLink({
   identifier,
   children,
+  newTab = false,
 }: {
   identifier: string;
   children: ReactNode;
+  newTab?: boolean;
 }) {
   // Cases resolve via the get-by-identifier route; navigate there on click.
   // Kept boxless/underlined to match the issue mention treatment.
@@ -266,6 +296,7 @@ function MarkdownCaseLink({
     <Link
       to={caseHref(identifier)}
       data-mention-kind="case"
+      {...(newTab ? NEW_TAB_LINK_PROPS : null)}
       className={cn("paperclip-markdown-case-ref", "font-normal underline")}
       aria-label={`Case ${identifier}`}
     >
@@ -851,6 +882,28 @@ function MarkdownBodyImpl({
   replayContent = "customer",
 }: MarkdownBodyProps) {
   const { theme } = useTheme();
+  const cardSurface = useContext(CardMarkdownSurface) || mediaMode === "card";
+  const effectiveMediaMode = cardSurface && mediaMode !== "omit" ? "card" : mediaMode;
+  const newTab = cardSurface;
+  const containerRef = useRef<HTMLDivElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const [gallery, setGallery] = useState<{ items: GalleryMediaItem[]; index: number } | null>(null);
+  const openCardImage = useCallback((element: HTMLImageElement) => {
+    const images = Array.from(containerRef.current?.querySelectorAll<HTMLImageElement>("img[data-paperclip-card-image]") ?? []);
+    const index = images.indexOf(element);
+    if (index < 0) return;
+    returnFocusRef.current = element;
+    setGallery({
+      index,
+      items: images.map((image, imageIndex) => ({
+        id: String(imageIndex),
+        contentPath: image.getAttribute("src")!,
+        downloadPath: image.getAttribute("src")!,
+        contentType: "image/*",
+        originalFilename: image.alt || `Image ${imageIndex + 1}`,
+      })),
+    });
+  }, []);
   const coordinator = useCoordinatorPresentation();
   const streamWords = useContext(MarkdownWordStreaming);
   const scopedUrlTransform = useCallback((url: string, key: string) => {
@@ -892,6 +945,7 @@ function MarkdownBodyImpl({
     const plugins: NonNullable<Options["remarkPlugins"]> = [
       remarkGfm,
       remarkDropHtmlComments,
+      remarkDetailsBlocks,
       remarkSchemaCodeBlocks,
     ];
     if (enableWikiLinks) {
@@ -952,10 +1006,12 @@ function MarkdownBodyImpl({
     ),
     pre: ({ node: _node, children: preChildren, ...preProps }) => {
       const mermaidSource = extractMermaidSource(preChildren);
-      if (mermaidSource && mediaMode === "render") {
+      // Diagrams and schema cards stay off in short card text, as before.
+      const richBlocks = mediaMode === "render";
+      if (mermaidSource && richBlocks) {
         return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} />;
       }
-      const schemaBlock = mediaMode === "render" ? extractSchemaBlockSource(preChildren) : null;
+      const schemaBlock = richBlocks ? extractSchemaBlockSource(preChildren) : null;
       if (schemaBlock) {
         return <SchemaBlockCard block={schemaBlock.block} rawJson={schemaBlock.rawJson} />;
       }
@@ -968,6 +1024,8 @@ function MarkdownBodyImpl({
     ),
     a: ({ node: _node, href: rawHref, style: linkStyle, children: linkChildren, ...anchorProps }) => {
       const href = companyPathFromProtocolRelativeHref(rawHref, knownPrefixes);
+      // An unsafe scheme is blanked by the URL transform; keep it inert text.
+      if (!href) return <>{linkChildren}</>;
       const workspaceFileRef = parseWorkspaceFileHref(href);
       if (workspaceFileRef) {
         return (
@@ -987,6 +1045,7 @@ function MarkdownBodyImpl({
             to={href}
             {...anchorProps}
             rel="noreferrer"
+            {...(newTab ? NEW_TAB_LINK_PROPS : null)}
             style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}
           >
             {linkChildren}
@@ -997,14 +1056,14 @@ function MarkdownBodyImpl({
       const issueRef = linkIssueReferences ? parseIssueReferenceFromHref(href, knownPrefixSet) : null;
       const documentHash = href?.includes("#") ? href.slice(href.indexOf("#")) : null;
       const documentLink = Boolean(coordinator && documentHash && parseDocumentAnnotationHash(documentHash));
-      if (documentLink && href?.startsWith("#")) {
+      if (documentLink && !newTab && href?.startsWith("#")) {
         return <SidebarDocumentLink href={href} variant="inline">
           <span className="underline underline-offset-4">{linkChildren}</span>
         </SidebarDocumentLink>;
       }
       if (issueRef) {
         return (
-          <MarkdownIssueLink issuePathId={issueRef.issuePathId} href={issueRef.href} documentLink={documentLink}>
+          <MarkdownIssueLink issuePathId={issueRef.issuePathId} href={issueRef.href} documentLink={documentLink} newTab={newTab}>
             {linkChildren}
           </MarkdownIssueLink>
         );
@@ -1012,14 +1071,14 @@ function MarkdownBodyImpl({
 
       const caseIdentifier = linkCaseReferences ? caseIdentifierFromHref(href) : null;
       if (caseIdentifier) {
-        return <MarkdownCaseLink identifier={caseIdentifier}>{linkChildren}</MarkdownCaseLink>;
+        return <MarkdownCaseLink identifier={caseIdentifier} newTab={newTab}>{linkChildren}</MarkdownCaseLink>;
       }
 
       const parsed = href ? parseMentionChipHref(href) : null;
       if (parsed) {
         if (parsed.kind === "agent") {
           return (
-            <MarkdownAgentMention agentId={parsed.agentId} style={linkStyle as React.CSSProperties | undefined}>
+            <MarkdownAgentMention agentId={parsed.agentId} style={linkStyle as React.CSSProperties | undefined} newTab={newTab}>
               {linkChildren}
             </MarkdownAgentMention>
           );
@@ -1027,7 +1086,9 @@ function MarkdownBodyImpl({
         const targetHref = parsed.kind === "project"
           ? `/projects/${parsed.projectId}`
           : parsed.kind === "issue"
-            ? `/issues/${parsed.identifier}`
+            // A written path keeps its company prefix and #document anchor
+            // (BLA-10075: a gallery link lost its document target).
+            ? (href.startsWith("/") && !href.startsWith("//") ? href : `/issues/${parsed.identifier}`)
             : parsed.kind === "skill"
               ? `/skills/${parsed.skillId}`
               : parsed.kind === "routine"
@@ -1036,6 +1097,7 @@ function MarkdownBodyImpl({
         return (
           <a
             href={targetHref}
+            {...(newTab ? NEW_TAB_LINK_PROPS : null)}
             className={cn(
               "paperclip-mention-chip",
               `paperclip-mention-chip--${parsed.kind}`,
@@ -1062,21 +1124,58 @@ function MarkdownBodyImpl({
       const resolvedHref = href && resolveLinkHref ? resolveLinkHref(href) : href;
       if (resolveLinkHref && resolvedHref !== href) {
         return resolvedHref ? (
-          <Link to={resolvedHref} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
+          <Link to={resolvedHref} {...(newTab ? NEW_TAB_LINK_PROPS : null)} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
             {linkChildren}
           </Link>
         ) : <>{linkChildren}</>;
       }
       return (
-        <MarkdownUrlLink href={href} title={anchorProps.title} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
+        <MarkdownUrlLink href={href} title={anchorProps.title} newTab={newTab} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
           {linkChildren}
         </MarkdownUrlLink>
       );
     },
     };
-    if (mediaMode === "omit") {
+    if (effectiveMediaMode === "omit") {
       map.img = () => null;
-    } else if (mediaMode === "reference") {
+    } else if (effectiveMediaMode === "card") {
+      map.img = ({ src, alt, title }) => {
+        const label = alt || "Untitled image";
+        const inlineSrc = inlinePaperclipImageSrc(src);
+        if (inlineSrc) {
+          const open = (event: React.SyntheticEvent<HTMLImageElement>) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (onImageClick) onImageClick(inlineSrc, event.currentTarget);
+            else openCardImage(event.currentTarget);
+          };
+          return (
+            <img
+              src={inlineSrc}
+              alt={alt ?? ""}
+              title={title}
+              loading="lazy"
+              data-paperclip-card-image=""
+              role="button"
+              tabIndex={0}
+              aria-label={`Open image: ${label}`}
+              className="paperclip-markdown-card-image cursor-zoom-in"
+              onClick={open}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") open(event);
+              }}
+            />
+          );
+        }
+        // Not a Paperclip file: never fetch it; offer the address as a link.
+        const external = safeExternalHttpUrl(src);
+        return external ? (
+          <a href={external} {...NEW_TAB_LINK_PROPS} data-markdown-image-reference title={title ?? external}>
+            {label}
+          </a>
+        ) : <span data-markdown-image-reference title={title}>{label}</span>;
+      };
+    } else if (effectiveMediaMode === "reference") {
       map.img = ({ src, alt, title }) => (
         <span data-markdown-image-reference title={title}>
           Image: {alt || "Untitled image"}{src ? ` (${src})` : ""}
@@ -1112,10 +1211,11 @@ function MarkdownBodyImpl({
       };
     }
     return map;
-  }, [theme, coordinator, linkIssueReferences, linkCaseReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, knownPrefixes, knownPrefixSet]);
+  }, [theme, coordinator, linkIssueReferences, linkCaseReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, effectiveMediaMode, newTab, openCardImage, knownPrefixes, knownPrefixSet]);
 
   return (
     <div
+      ref={containerRef}
       className={cn(
         "paperclip-markdown prose prose-sm min-w-0 max-w-full break-words overflow-hidden",
         theme === "dark" && "prose-invert",
@@ -1134,6 +1234,16 @@ function MarkdownBodyImpl({
       >
         {children}
       </Markdown>
+      {effectiveMediaMode === "card" && !onImageClick ? (
+        <ImageGalleryModal
+          items={gallery?.items ?? []}
+          initialIndex={gallery?.index ?? 0}
+          open={Boolean(gallery)}
+          onIndexChange={(index) => setGallery((current) => (current ? { ...current, index } : current))}
+          onOpenChange={(open) => { if (!open) setGallery(null); }}
+          returnFocusRef={returnFocusRef}
+        />
+      ) : null}
     </div>
   );
 }

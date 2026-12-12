@@ -1,4 +1,4 @@
-import { useId, useMemo, type ReactNode } from "react";
+import { useId, useMemo, type ReactNode, type ComponentProps } from "react";
 import { decisionDraftKey, useInteractionDraft } from "../lib/interaction-drafts";
 import {
   AlertTriangle,
@@ -22,7 +22,7 @@ import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Textarea } from "./ui/textarea";
-import { MarkdownBody } from "./MarkdownBody";
+import { CardMarkdownProvider, MarkdownBody } from "./MarkdownBody";
 import { isPlainOptionCardClick } from "../lib/option-card-click";
 import { InteractionMarkdown } from "./InteractionMarkdown";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -230,7 +230,7 @@ const RESULT_ICON: Record<ResultRow["status"], ReactNode> = {
   claimed: <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-muted-foreground" aria-hidden />,
 };
 
-export function DecisionCard({
+function DecisionCardContent({
   decision,
   executions,
   targetChanged,
@@ -643,4 +643,9 @@ export function DecisionCard({
       )}
     </div>
   );
+}
+
+/** Every Markdown field in this card renders as a card surface (BLA-10075). */
+export function DecisionCard(props: ComponentProps<typeof DecisionCardContent>) {
+  return <CardMarkdownProvider><DecisionCardContent {...props} /></CardMarkdownProvider>;
 }

@@ -43,8 +43,10 @@ function compactUrlLabel(children: ReactNode, href: string | undefined, label: s
   return children;
 }
 
-export function MarkdownUrlLink({ href, children, title, style, knownState, externalStatus }: {
+export function MarkdownUrlLink({ href, children, title, style, knownState, externalStatus, newTab = false }: {
   href?: string;
+  /** Open every link, including same-origin ones, in a new tab (card surfaces). */
+  newTab?: boolean;
   children: ReactNode;
   title?: string;
   style?: CSSProperties;
@@ -62,7 +64,7 @@ export function MarkdownUrlLink({ href, children, title, style, knownState, exte
     const trailingIcon = external && !github ? <ExternalLink aria-hidden="true" className="ml-1 inline h-3 w-3 align-(--va-0_125em)" /> : null;
     return <a
       href={href}
-      {...(external ? { target: "_blank", rel: "noopener noreferrer" } : { rel: "noreferrer" })}
+      {...(external || newTab ? { target: "_blank", rel: "noopener noreferrer" } : { rel: "noreferrer" })}
       data-github-link={github?.kind}
       data-external-link={externalStatus ? "resolved" : undefined}
       data-external-status={externalStatus?.category}

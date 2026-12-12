@@ -743,8 +743,11 @@ describe("IssueThreadInteractionCard", () => {
     expect(prompt?.querySelector("code")?.textContent).toBe("preview.png");
     expect(prompt?.querySelector("img")).toBeNull();
     expect(prompt?.querySelectorAll("p")).toHaveLength(3);
-    expect(prompt?.querySelector("[data-markdown-image-reference]")?.textContent)
-      .toContain("Image: Review image (https://provider.invalid/review.png)");
+    // External images stay a link and are never fetched (BLA-10075).
+    const imageReference = prompt?.querySelector<HTMLAnchorElement>("a[data-markdown-image-reference]");
+    expect(imageReference?.textContent).toBe("Review image");
+    expect(imageReference?.getAttribute("href")).toBe("https://provider.invalid/review.png");
+    expect(imageReference?.getAttribute("target")).toBe("_blank");
     expect(prompt?.querySelector("pre code.language-mermaid")?.textContent)
       .toContain("flowchart LR");
     expect(prompt?.querySelector(".paperclip-mermaid")).toBeNull();
