@@ -23,6 +23,9 @@ const MEDIA_RENDERING_FIELDS = new Set(["detailsMarkdown", "previewMarkdown", "s
 // Server-owned payload metadata (the create route refuses it from callers).
 // Tool arguments may legitimately carry HTML, e.g. an email body.
 const SERVER_OWNED_FIELDS = new Set(["toolAction", "secretProposal"]);
+// Caller text the card never shows. A suggested task's `initialPlan` becomes
+// the created task's Plan document on accept, and documents render images.
+const NOT_SHOWN_ON_CARD = new Set(["initialPlan"]);
 
 const HTML_ELEMENTS = [
   "a", "abbr", "address", "article", "aside", "audio", "b", "blockquote", "body", "br", "button",
@@ -90,7 +93,7 @@ function walk(value: unknown, path: string, key: string | null, out: Violation[]
   }
   if (value && typeof value === "object") {
     for (const [childKey, child] of Object.entries(value as Record<string, unknown>)) {
-      if (SERVER_OWNED_FIELDS.has(childKey)) continue;
+      if (SERVER_OWNED_FIELDS.has(childKey) || NOT_SHOWN_ON_CARD.has(childKey)) continue;
       walk(child, path ? `${path}.${childKey}` : childKey, childKey, out);
     }
   }
@@ -114,7 +117,7 @@ export function assertCardFieldsRender(input: { title?: unknown; summary?: unkno
     ? "Markdown images do not render in this card field"
     : "HTML does not render in cards";
   const fix = violation.markup === "image"
-    ? "Link the document or attachment instead, or put the images in detailsMarkdown where the card supports them."
+    ? "Link the document or attachment instead, or use a confirmation card and put the images in its detailsMarkdown."
     : "Use plain Markdown, and link a document for long or folded content.";
   throw unprocessable(
     `${violation.field}: ${what} yet (BLA-10072). ${fix}`,

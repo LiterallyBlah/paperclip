@@ -150,4 +150,14 @@ describe("interaction card render check (BLA-10074)", () => {
       payload: { prompt: "Send?", toolAction: { arguments: { body: "<p>Hello</p>" } }, secretProposal: { note: "<b>x</b>" } },
     })).toBeNull();
   });
+
+  it("skips a suggested task's initialPlan, which the card never shows", () => {
+    const plan = "## Plan\n\n![diagram](/api/attachments/abc/content)\n\n| a | b<br>c |\n|---|---|\n";
+    expect(findUnrenderableCardField({
+      payload: { tasks: [{ clientKey: "k", title: "T", initialPlan: plan }] },
+    })).toBeNull();
+    expect(findUnrenderableCardField({
+      payload: { tasks: [{ clientKey: "k", title: "T", description: "<br>", initialPlan: plan }] },
+    })).toEqual({ field: "payload.tasks[0].description", markup: "html" });
+  });
 });
