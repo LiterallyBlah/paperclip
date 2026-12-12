@@ -12,7 +12,10 @@ const IMAGE = "See ![desktop](/api/attachments/abc/content) here.";
 const HTML = "<details><summary>More</summary>Hidden text</details>";
 const PLAIN = "Pick one. Option A costs less (a < b) and links [the doc](/BLA/issues/BLA-1#document-plan).";
 
-function questions(field: (text: string) => Record<string, unknown>, text: string) {
+function questions(
+  field: (text: string) => Record<string, unknown>,
+  text: string,
+): { kind: string; title?: unknown; summary?: unknown; payload?: unknown } {
   return { kind: "ask_user_questions", ...field(text) };
 }
 
