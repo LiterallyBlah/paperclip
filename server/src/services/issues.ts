@@ -2359,8 +2359,11 @@ function normalizeAcceptedPlanDecompositionFingerprintChild(
 ) {
   return Object.fromEntries(
     Object.entries(child).filter(
-      ([key]) =>
-        !ACCEPTED_PLAN_DECOMPOSITION_FINGERPRINT_CHILD_METADATA_KEYS.has(key),
+      ([key, value]) =>
+        !ACCEPTED_PLAN_DECOMPOSITION_FINGERPRINT_CHILD_METADATA_KEYS.has(key) &&
+        // The child schema defaults allowDuplicate to false; leave that default
+        // out so claims fingerprinted before the field existed still match.
+        !(key === "allowDuplicate" && value === false),
     ),
   );
 }
@@ -10829,11 +10832,54 @@ export function issueService(db: Db) {
             );
           }
 
+          // A deduplicated earlier child keeps its existing id, so blockers that
+          // name its requested id must point at the issue that actually exists.
+          // A reused child that is no longer active cannot gate the next one
+          // (same rule as the serialized-watchdog chain), so that blocker drops.
+          const actualIdByRequestedId = new Map<string, string>();
+          existingChildIssueIds.forEach((actualId, index) => {
+            const requestedId = data.children[index]?.id;
+            if (requestedId && requestedId !== actualId) {
+              actualIdByRequestedId.set(requestedId, actualId);
+            }
+          });
+          let blockerPatch: Partial<IssueChildCreateInput> = {};
+          const requestedBlockers = nextChildInput.blockedByIssueIds;
+          if (
+            actualIdByRequestedId.size > 0 &&
+            requestedBlockers?.some((id) => actualIdByRequestedId.has(id))
+          ) {
+            const reusedIds = [...new Set(requestedBlockers
+              .map((id) => actualIdByRequestedId.get(id))
+              .filter((id): id is string => Boolean(id)))];
+            const activeReusedIds = new Set(
+              (await tx
+                .select({ id: issues.id })
+                .from(issues)
+                .where(and(
+                  inArray(issues.id, reusedIds),
+                  inArray(issues.status, ["todo", "in_progress", "in_review", "blocked"]),
+                ))).map((row) => row.id),
+            );
+            const blockedByIssueIds = [...new Set(requestedBlockers.flatMap((id) => {
+              const actualId = actualIdByRequestedId.get(id);
+              if (!actualId) return [id];
+              return activeReusedIds.has(actualId) ? [actualId] : [];
+            }))];
+            blockerPatch = {
+              blockedByIssueIds,
+              ...(blockedByIssueIds.length === 0 && nextChildInput.status === "blocked"
+                ? { status: "todo" as const }
+                : {}),
+            };
+          }
+
           let childReused = false;
           const createdChild = await issueService(
             tx as unknown as Db,
           ).createChild(sourceIssue.id, {
             ...nextChildInput,
+            ...blockerPatch,
             onDeduplicated: reason => {
               childReused = true;
               nextChildInput.onDeduplicated?.(reason);
