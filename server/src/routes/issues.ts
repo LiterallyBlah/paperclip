@@ -15502,7 +15502,10 @@ export function issueRoutes(
                   existingSerializedChild?.id ??
                   result.newlyCreatedIssues[0]?.id ??
                   null,
-                serializedBlockedChildIssueIds: [...serializedBlockedChildIds],
+                serializedBlockedChildIssueIds: [...serializedBlockedChildIds].filter(
+                  (id) =>
+                    result.newlyCreatedIssues.some((issue) => issue.id === id),
+                ),
               }
             : {}),
         },

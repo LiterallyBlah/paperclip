@@ -10832,11 +10832,34 @@ export function issueService(db: Db) {
             );
           }
 
+          // A deduplicated earlier child keeps its existing id, so blockers that
+          // name its requested id must point at the issue that actually exists.
+          const actualIdByRequestedId = new Map<string, string>();
+          existingChildIssueIds.forEach((actualId, index) => {
+            const requestedId = data.children[index]?.id;
+            if (requestedId && requestedId !== actualId) {
+              actualIdByRequestedId.set(requestedId, actualId);
+            }
+          });
+          const remappedBlockedByIssueIds =
+            actualIdByRequestedId.size > 0 && nextChildInput.blockedByIssueIds
+              ? [
+                  ...new Set(
+                    nextChildInput.blockedByIssueIds.map(
+                      (id) => actualIdByRequestedId.get(id) ?? id,
+                    ),
+                  ),
+                ]
+              : nextChildInput.blockedByIssueIds;
+
           let childReused = false;
           const createdChild = await issueService(
             tx as unknown as Db,
           ).createChild(sourceIssue.id, {
             ...nextChildInput,
+            ...(remappedBlockedByIssueIds !== nextChildInput.blockedByIssueIds
+              ? { blockedByIssueIds: remappedBlockedByIssueIds }
+              : {}),
             onDeduplicated: reason => {
               childReused = true;
               nextChildInput.onDeduplicated?.(reason);
