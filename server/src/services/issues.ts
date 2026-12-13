@@ -10834,6 +10834,8 @@ export function issueService(db: Db) {
 
           // A deduplicated earlier child keeps its existing id, so blockers that
           // name its requested id must point at the issue that actually exists.
+          // A reused child that is no longer active cannot gate the next one
+          // (same rule as the serialized-watchdog chain), so that blocker drops.
           const actualIdByRequestedId = new Map<string, string>();
           existingChildIssueIds.forEach((actualId, index) => {
             const requestedId = data.children[index]?.id;
@@ -10841,25 +10843,43 @@ export function issueService(db: Db) {
               actualIdByRequestedId.set(requestedId, actualId);
             }
           });
-          const remappedBlockedByIssueIds =
-            actualIdByRequestedId.size > 0 && nextChildInput.blockedByIssueIds
-              ? [
-                  ...new Set(
-                    nextChildInput.blockedByIssueIds.map(
-                      (id) => actualIdByRequestedId.get(id) ?? id,
-                    ),
-                  ),
-                ]
-              : nextChildInput.blockedByIssueIds;
+          let blockerPatch: Partial<IssueChildCreateInput> = {};
+          const requestedBlockers = nextChildInput.blockedByIssueIds;
+          if (
+            actualIdByRequestedId.size > 0 &&
+            requestedBlockers?.some((id) => actualIdByRequestedId.has(id))
+          ) {
+            const reusedIds = [...new Set(requestedBlockers
+              .map((id) => actualIdByRequestedId.get(id))
+              .filter((id): id is string => Boolean(id)))];
+            const activeReusedIds = new Set(
+              (await tx
+                .select({ id: issues.id })
+                .from(issues)
+                .where(and(
+                  inArray(issues.id, reusedIds),
+                  inArray(issues.status, ["todo", "in_progress", "in_review", "blocked"]),
+                ))).map((row) => row.id),
+            );
+            const blockedByIssueIds = [...new Set(requestedBlockers.flatMap((id) => {
+              const actualId = actualIdByRequestedId.get(id);
+              if (!actualId) return [id];
+              return activeReusedIds.has(actualId) ? [actualId] : [];
+            }))];
+            blockerPatch = {
+              blockedByIssueIds,
+              ...(blockedByIssueIds.length === 0 && nextChildInput.status === "blocked"
+                ? { status: "todo" as const }
+                : {}),
+            };
+          }
 
           let childReused = false;
           const createdChild = await issueService(
             tx as unknown as Db,
           ).createChild(sourceIssue.id, {
             ...nextChildInput,
-            ...(remappedBlockedByIssueIds !== nextChildInput.blockedByIssueIds
-              ? { blockedByIssueIds: remappedBlockedByIssueIds }
-              : {}),
+            ...blockerPatch,
             onDeduplicated: reason => {
               childReused = true;
               nextChildInput.onDeduplicated?.(reason);

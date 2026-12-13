@@ -78,6 +78,26 @@ export function registerTimelineReceiptBoundaryCases(f: Fixture) {
     expect(await db.select().from(heartbeatRuns)).toEqual([]);
   });
 
+  it("does not chain the next serialized plan child behind a reused keyed child that is already done", async () => {
+    const db = f.getDb(); const ctx = await acceptedPlanContext(true); const svc = issueService(db);
+    const keyed = { title: "Finished serialized child", status: "todo" as const, assigneeAgentId: ctx.agentBId, idempotencyKey: randomUUID() };
+    const existing = await svc.createChild(ctx.sourceId, { ...keyed, createdByUserId: ctx.userId });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, existing.issue.id));
+    const response = await request(f.createApp(ctx.userId, true)).post(`/api/issues/${ctx.sourceId}/accepted-plan-decompositions`)
+      .send({ acceptedPlanRevisionId: ctx.revisionId, children: [keyed, { title: "Next serialized child", status: "todo", assigneeAgentId: ctx.agentBId }] });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const [reusedId, freshId] = response.body.childIssueIds;
+    expect(reusedId).toBe(existing.issue.id);
+    expect(response.body.newlyCreatedChildIssueIds).toEqual([freshId]);
+    expect((await svc.getById(freshId))!.status).toBe("todo");
+    expect((await svc.getRelationSummaries(freshId)).blockedBy).toEqual([]);
+    const logs = await db.select().from(activityLog);
+    expect(logs).toContainEqual(expect.objectContaining({ entityId: freshId, action: "issue.child_created", details: expect.objectContaining({ serializedBlocked: false }) }));
+    expect(logs).toContainEqual(expect.objectContaining({ action: "issue.accepted_plan_decomposition_updated", details: expect.objectContaining({
+      childIssueIds: [existing.issue.id, freshId], newlyCreatedChildIssueIds: [freshId], serializedBlockedChildIssueIds: [],
+    }) }));
+  });
+
   it("projects actual public child creation receipts once, excluding keyed replays", async () => {
     const db = f.getDb(); const { companyId, userId, agentAId, agentBId } = await f.seedBase();
     const parentId = randomUUID(), from = new Date(Date.now() - 1000);

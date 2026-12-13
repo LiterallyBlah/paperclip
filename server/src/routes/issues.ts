@@ -15467,6 +15467,10 @@ export function issueRoutes(
         }
       }
 
+      // A chain link to a reused, inactive child is dropped by the service,
+      // so only a child that is still blocked counts as serialized-blocked.
+      const isSerializedBlocked = (issue: { id: string; status: string }) =>
+        serializedBlockedChildIds.has(issue.id) && issue.status === "blocked";
       const result = await svc.decomposeAcceptedPlan(sourceIssue.id, {
         acceptedPlanRevisionId: req.body.acceptedPlanRevisionId,
         children: normalizedChildren,
@@ -15502,10 +15506,9 @@ export function issueRoutes(
                   existingSerializedChild?.id ??
                   result.newlyCreatedIssues[0]?.id ??
                   null,
-                serializedBlockedChildIssueIds: [...serializedBlockedChildIds].filter(
-                  (id) =>
-                    result.newlyCreatedIssues.some((issue) => issue.id === id),
-                ),
+                serializedBlockedChildIssueIds: result.newlyCreatedIssues
+                  .filter((issue) => isSerializedBlocked(issue))
+                  .map((issue) => issue.id),
               }
             : {}),
         },
@@ -15533,7 +15536,7 @@ export function issueRoutes(
             ...(serializationContext
               ? {
                   watchdogFollowUpsSerialized: true,
-                  serializedBlocked: serializedBlockedChildIds.has(issue.id),
+                  serializedBlocked: isSerializedBlocked(issue),
                 }
               : {}),
           },
@@ -15569,7 +15572,7 @@ export function issueRoutes(
         }
 
         await retainBacklogHumanAssignment(db, issue, actor);
-        if (!serializedBlockedChildIds.has(issue.id)) {
+        if (!isSerializedBlocked(issue)) {
           void queueIssueAssignmentWakeup({
             heartbeat,
             issue,
