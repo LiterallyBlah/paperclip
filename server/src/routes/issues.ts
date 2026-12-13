@@ -15160,6 +15160,7 @@ export function issueRoutes(
         },
         actor,
       );
+      let childDeduplicationReason: "idempotency_key" | "recent_open_title" | null = null;
       const { issue, parentBlockerAdded } = await svc.createChild(parent.id, {
         ...createBody,
         ...structuredChildPatch,
@@ -15189,9 +15190,22 @@ export function issueRoutes(
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
         watchdogActorRunId: actor.runId,
         assertCanReuseIssue: (existing) => assertCanReuseCreatedIssue(req, existing),
+        onDeduplicated: (reason: "idempotency_key" | "recent_open_title") => {
+          childDeduplicationReason = reason;
+        },
       });
       for (const pub of childChannelPublications) {
         publishActivity(pub);
+      }
+      if (childDeduplicationReason) {
+        // An existing child was replayed: no new activity, wakes or watchdog work.
+        res.status(200).json({
+          ...stripIssueClaimTokenHash(issue),
+          channelPath: await resolveVisibleChannelPathForIssue(req, issue),
+          deduplicated: true,
+          deduplicationReason: childDeduplicationReason,
+        });
+        return;
       }
       await externalObjectsSvc.syncIssueSafely(issue.id);
 

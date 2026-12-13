@@ -1060,6 +1060,10 @@ export const createChildIssueSchema = withCreateIssueStatusDefault(
         .max(20)
         .optional(),
       blockParentUntilDone: z.boolean().optional().default(false),
+      // Same duplicate guard as company-scoped creation: an idempotency key
+      // replays its original child and a recent open same-titled sibling is
+      // reused unless allowDuplicate is true.
+      ...createIssueDuplicateGuardSchema,
     }),
 ).superRefine(requireBlockedStatusForUnblockDescriptor).superRefine(requireTitleOrDescription);
 

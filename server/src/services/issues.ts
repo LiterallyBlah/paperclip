@@ -2359,8 +2359,11 @@ function normalizeAcceptedPlanDecompositionFingerprintChild(
 ) {
   return Object.fromEntries(
     Object.entries(child).filter(
-      ([key]) =>
-        !ACCEPTED_PLAN_DECOMPOSITION_FINGERPRINT_CHILD_METADATA_KEYS.has(key),
+      ([key, value]) =>
+        !ACCEPTED_PLAN_DECOMPOSITION_FINGERPRINT_CHILD_METADATA_KEYS.has(key) &&
+        // The child schema defaults allowDuplicate to false; leave that default
+        // out so claims fingerprinted before the field existed still match.
+        !(key === "allowDuplicate" && value === false),
     ),
   );
 }
