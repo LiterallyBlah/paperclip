@@ -54,6 +54,7 @@ import {
   registerLoopbackClient,
   startLoopbackListener,
 } from "../../../scripts/oauth-loopback-authorize.mjs";
+import { RegrantStopError, driveBrowser } from "../../../scripts/oauth-regrant-step.mjs";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -635,5 +636,68 @@ describeEmbeddedPostgres("re-grant of an existing OAuth connection through a loo
     const output = captured.join("\n") + JSON.stringify(result);
     for (const value of values) expect(output).not.toContain(value);
     expect(output).not.toMatch(/fixture-(access|refresh|code)-/);
+  });
+});
+
+describe("re-grant browser driver", () => {
+  const SENTINEL = "SENTINEL-NOT-A-REAL-PASSWORD";
+
+  function fakeChromium() {
+    const selectors: string[] = [];
+    const locator = (selector: string) => {
+      selectors.push(selector);
+      const handle = {
+        first: () => handle,
+        count: async () => 1,
+        click: async () => undefined,
+        fill: async (value: string) => {
+          if (selector.includes("password")) {
+            // Shape of a playwright-core timeout: the call log repeats the value.
+            throw new Error(`locator.fill: Timeout 1500ms exceeded.\nCall log:\n  - fill("${value}")`, { cause: new Error(`fill("${value}")`) });
+          }
+        },
+      };
+      return handle;
+    };
+    const page = {
+      goto: async () => undefined,
+      url: () => "https://auth.example.test/login",
+      title: async () => "Sign in",
+      waitForLoadState: async () => undefined,
+      waitForTimeout: async () => undefined,
+      evaluate: async () => ({ headings: ["Sign in"], buttons: ["Log in"], listItems: [], alerts: [], frames: [], hasEmail: true, hasPassword: true, bodyText: "Sign in" }),
+      locator,
+      getByRole: () => locator("role=button"),
+    };
+    const browser = { newContext: async () => ({ newPage: async () => page }), close: async () => undefined };
+    return { chromium: { launch: async () => browser }, selectors };
+  }
+
+  it("stops with a value-free error when the password field cannot be filled", async () => {
+    const captured: string[] = [];
+    const capture = (original: (...args: never[]) => unknown) => (...args: unknown[]) => { captured.push(args.map(String).join(" ")); return (original as (...a: unknown[]) => unknown)(...args); };
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(capture(process.stdout.write.bind(process.stdout)) as typeof process.stdout.write);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(capture(process.stderr.write.bind(process.stderr)) as typeof process.stderr.write);
+    const { chromium, selectors } = fakeChromium();
+    let caught: unknown;
+    try {
+      await driveBrowser({
+        chromium, authorizeUrl: "https://auth.example.test/auth", loginEmail: "agent@example.test",
+        resolvePassword: async () => SENTINEL, codeArrived: () => false, timeoutMs: 5_000, redirectOrigin: "http://127.0.0.1:1",
+      });
+    } catch (error) {
+      caught = error;
+    } finally {
+      stdout.mockRestore();
+      stderr.mockRestore();
+    }
+    expect(caught).toBeInstanceOf(RegrantStopError);
+    const error = caught as RegrantStopError;
+    expect(error.code).toBe("login_fill_failed");
+    expect(error.cause).toBeUndefined();
+    // What the CLI prints on failure, plus everything written meanwhile.
+    const printed = JSON.stringify({ ok: false, code: error.code, message: String(error.message), stoppedAt: error.screen });
+    expect(captured.join("\n") + printed + String(error.stack)).not.toContain(SENTINEL);
+    expect(selectors.filter((selector) => selector.includes("password"))).toEqual(["input[type=password]:visible"]);
   });
 });

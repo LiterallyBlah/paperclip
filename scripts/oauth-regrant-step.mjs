@@ -53,8 +53,9 @@ async function describeScreen(page) {
       listItems: [...document.querySelectorAll("li")].filter(visible).map(text).filter(Boolean).slice(0, 20),
       alerts: [...document.querySelectorAll("[role=alert],.error,[class*=error],[class*=Error]")].filter(visible).map(text).filter(Boolean).slice(0, 5),
       frames: [...document.querySelectorAll("iframe")].map((frame) => { try { const u = new URL(frame.src); return `${u.origin}${u.pathname}`; } catch { return ""; } }).filter(Boolean),
-      hasEmail: !!document.querySelector("input[type=email],input[name=email]"),
-      hasPassword: !!document.querySelector("input[type=password]"),
+      // Only visible fields count: hidden inputs on email-first pages cannot be filled.
+      hasEmail: [...document.querySelectorAll("input[type=email],input[name=email]")].some(visible),
+      hasPassword: [...document.querySelectorAll("input[type=password]")].some(visible),
       bodyText: (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 2000),
     };
   }).catch(() => ({ headings: [], buttons: [], listItems: [], alerts: [], frames: [], hasEmail: false, hasPassword: false, bodyText: "" }));
@@ -106,20 +107,27 @@ export async function driveBrowser({ chromium, authorizeUrl, loginEmail, resolve
           }
           continue;
         }
-        const email = page.locator("input[type=email],input[name=email]").first();
+        const email = page.locator("input[type=email]:visible,input[name=email]:visible").first();
         if (await email.count()) await email.fill(loginEmail);
-        const password = page.locator("input[type=password]").first();
+        const password = page.locator("input[type=password]:visible").first();
         if (!(await password.count())) {
           // Email-first flow: submit the email, then the password screen follows.
           await page.locator("button[type=submit],input[type=submit]").first().click();
           continue;
         }
         let value = await resolvePassword();
-        await password.fill(value);
-        value = null;
-        loginSubmitted = true;
-        sameSince = Date.now();
-        await page.locator("button[type=submit],input[type=submit]").first().click();
+        try {
+          await password.fill(value);
+          loginSubmitted = true;
+          sameSince = Date.now();
+          await page.locator("button[type=submit],input[type=submit]").first().click();
+        } catch {
+          // Playwright puts the filled value in its call log and error message.
+          // Throw a fresh error with no original message and no cause.
+          throw new RegrantStopError("The password field could not be filled", "login_fill_failed", publicScreen(screen));
+        } finally {
+          value = null;
+        }
         continue;
       }
       const consent = page.getByRole("button", { name: CONSENT_BUTTON }).first();
