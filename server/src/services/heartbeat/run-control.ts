@@ -187,7 +187,9 @@ async function withBudgetStopDelivery<T>(db: Db, work: () => Promise<T>): Promis
 
 /** `preservePauseDeferred`: the stop comes from a pause, which keeps the
  * messages it deferred for delivery once the pause lifts. */
-export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?: string };
+export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?: string;
+  /** BLA-10627: what the stop is for; see `agentExecutionStopBlocker`. */
+  purpose?: "pause" | "stop" };
 
 /** Cancellation shares executor ownership and delegates lifecycle and admission effects. */
 

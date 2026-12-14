@@ -12,8 +12,10 @@ import type { LifecycleDriver } from "../modules/agent-lifecycle/index.js";
 import { agentHarnessVerificationService } from "./agent-harness-verification.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
+import { settleSshRemoteStopProof, type SshRemoteProcessCheck } from "./ssh-remote-stop-proof.js";
 
-export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): LifecycleDriver {
+export function createLifecycleDriver(db: Db, manager: PluginWorkerManager,
+  deps: { sshRemoteProcessCheck?: SshRemoteProcessCheck } = {}): LifecycleDriver {
   const { verify } = agentHarnessVerificationService(db, manager);
   const heartbeat = heartbeatService(db, { pluginWorkerManager: manager });
 
@@ -69,6 +71,11 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
     },
     async runHost(agent) {
       if (agent.lifecycleState === "verifying") return verify(agent);
+      if (agent.lifecycleState === "resuming") {
+        // Pause skipped SSH remote-stop evidence; prove it before runs resume.
+        const blocker = await settleSshRemoteStopProof(db, [agent.id], deps.sshRemoteProcessCheck);
+        if (blocker) return { pending: blocker };
+      }
       if (["pausing", "terminating", "cleaning_up"].includes(agent.lifecycleState)) {
         const ids = agent.lifecycleState === "pausing" ? [agent.id]
           : [agent.id, ...listInvalidOrgChainDescendantIds(agent.id,
@@ -93,6 +100,7 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
         }
         const blocker = await heartbeat.agentInvocationStopBlocker(ids, reason,
           { preservePauseDeferred: agent.lifecycleState === "pausing",
+            purpose: agent.lifecycleState === "pausing" ? "pause" : "stop",
             ...(agent.lifecycleOperation?.id ? { trigger: `lifecycle:${agent.lifecycleOperation.id}` } : {}) });
         if (blocker) return { pending: blocker };
       }
