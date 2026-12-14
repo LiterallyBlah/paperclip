@@ -22,17 +22,24 @@ describePostgres("queued operator stop release", () => {
     await database?.cleanup();
   });
 
-  async function seed(input: { activeCycle?: boolean; source?: string; started?: boolean; selected?: boolean }) {
+  async function seed(input: { activeCycle?: boolean; source?: string; started?: boolean; selected?: boolean; scheduledRetry?: boolean }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
-    const originId = randomUUID();
+    const originId = randomUUID(), failedRunId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Stop regression", issuePrefix: `T${companyId.slice(0, 6)}`,
       defaultResponsibleUserId: "operator", requireBoardApprovalForNewAgents: false });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active",
       adapterType: "codex_local", adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true } } });
     await db.insert(issues).values({ id: issueId, companyId, title: "Stopped cycle", status: "in_progress",
       assigneeAgentId: agentId, responsibleUserId: "operator", originKind: "routine_execution", originId });
+    if (input.scheduledRetry) {
+      await db.insert(heartbeatRuns).values({ id: failedRunId, companyId, agentId, invocationSource: "on_demand", status: "failed",
+        runtimeMode: "legacy", contextSnapshot: { issueId }, startedAt: new Date(), finishedAt: new Date(), errorCode: "provider_quota" });
+    }
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", status: "cancelled",
       runtimeMode: "legacy", contextSnapshot: { issueId }, finishedAt: new Date(),
+      ...(input.scheduledRetry ? { invocationSource: "automation", triggerDetail: "system", retryOfRunId: failedRunId,
+        scheduledRetryAt: new Date(Date.now() + 90 * 60_000), scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure",
+        errorCode: "cancelled" } : {}),
       ...(input.started ? { startedAt: new Date(), runtimeModeResolvedAt: new Date() } : input.selected ? { runtimeModeResolvedAt: new Date() } : {}),
       resultJson: { ...(!input.started ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
         startupCancellation: { requestedAt: new Date().toISOString(), beforeNativeSelection: false } } : {}), cancellation: { source: input.source ?? "operator", expected: input.source !== "provider",
@@ -73,6 +80,14 @@ describePostgres("queued operator stop release", () => {
     if (f.activeCycleId) expect((await db.select().from(issues).where(eq(issues.id, f.activeCycleId)))[0])
       .toMatchObject({ status: "in_progress", executionRunId: f.activeRunId });
     expect(await f.release({ companyId: f.companyId, runId: f.runId, now: new Date() })).toEqual(result);
+  });
+
+  it("promotes the task's deferred comment wake when an operator stops its scheduled retry (BLA-10582)", async () => {
+    const f = await seed({ scheduledRetry: true });
+    const result = await f.release({ companyId: f.companyId, runId: f.runId, now: new Date() });
+    expect(result.outcome.kind).toBe("promoted");
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId)))[0].status).toBe("queued");
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].executionRunId).not.toBe(f.runId);
   });
 
   it("keeps ordinary provider cancellation promotion", async () => {
