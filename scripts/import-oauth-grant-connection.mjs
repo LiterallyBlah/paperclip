@@ -18,6 +18,20 @@
  *     --expected-resource https://mcp.example/mcp --agent <id> --instructions-file <path> \
  *     [--step import|scope|all] [--connection <id>] [--apply]
  *
+ * Re-grant an existing connection (new consent through a loopback client,
+ * then an in-place swap of its access/refresh pair under the refresh lease):
+ *
+ *   node import-oauth-grant-connection.mjs --core <dir>/tool-oauth-grant-import.js --step regrant \
+ *     --company <id> --connection <id> --issuer https://auth.example --expected-resource https://mcp.example/mcp \
+ *     --scopes "a:read b:write" --login-email member@example.com --login-secret-name MEMBER_PASSWORD \
+ *     --playwright <dir containing node_modules/playwright-core> [--apply]
+ *
+ *   --step health   refreshes the connection's catalog once and reports metadata only.
+ *
+ * The member password is resolved in memory through the deployed secret
+ * service and typed into a fresh, non-persistent headless browser. A human
+ * check (captcha) or a refused login stops the run and reports the screen.
+ *
  * DATABASE_URL must point at the instance database.
  */
 import { readFile, realpath } from "node:fs/promises";
@@ -43,6 +57,13 @@ const { values: args } = parseArgs({
     provenance: { type: "string" },
     step: { type: "string", default: "all" },
     apply: { type: "boolean", default: false },
+    issuer: { type: "string" },
+    scopes: { type: "string" },
+    "login-email": { type: "string" },
+    "login-secret-name": { type: "string" },
+    "client-name": { type: "string", default: "BlahSec CMO Buffer (loopback re-grant)" },
+    playwright: { type: "string" },
+    "browser-timeout-ms": { type: "string", default: "180000" },
   },
 });
 
@@ -51,7 +72,7 @@ function fail(message, code = "usage") {
   process.exit(1);
 }
 const need = (name) => args[name] ?? fail(`--${name} is required`);
-if (!["import", "scope", "all"].includes(args.step)) fail("--step must be import, scope or all");
+if (!["import", "scope", "all", "regrant", "health"].includes(args.step)) fail("--step must be import, scope, all, regrant or health");
 if (!process.env.DATABASE_URL) fail("DATABASE_URL is required");
 
 const release = await realpath(args.release);
@@ -77,7 +98,18 @@ const [{ sql }, { createDb }, { secretService }, { writeConnectionCredential }, 
 const db = createDb(process.env.DATABASE_URL);
 const companyId = need("company");
 const out = { ok: true, release, step: args.step, apply: args.apply };
-try {
+if (args.step === "regrant" || args.step === "health") {
+  try {
+    const { runRegrantStep } = await import(pathToFileURL(join(dirname(new URL(import.meta.url).pathname), "oauth-regrant-step.mjs")).href);
+    await runRegrantStep({ args, db, sql, core, secretService, toolAccessService, companyId, out, need, fail });
+    process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+  } catch (error) {
+    process.stdout.write(`${JSON.stringify({ ...out, ok: false, code: error?.code ?? error?.details?.code ?? "error", message: String(error?.message ?? error) })}\n`);
+    process.exitCode = 1;
+  } finally {
+    await db.$client?.end?.({ timeout: 5 }).catch(() => undefined);
+  }
+} else try {
   const runImport = args.step === "import" || args.step === "all";
   const runScope = args.step === "scope" || args.step === "all";
   const agentId = runScope ? need("agent") : null;

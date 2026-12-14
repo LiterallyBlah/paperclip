@@ -41,9 +41,19 @@ import {
   importOAuthGrantConnection,
   isReadOnlyCatalogTool,
   parseOAuthGrantJson,
+  regrantOAuthConnection,
   scopeImportedConnectionToAgent,
 } from "../services/tool-oauth-grant-import.js";
 import { startOAuthRefreshFixture } from "../../../scripts/mcp-fixtures/servers/oauth-refresh-fixture.mjs";
+import {
+  buildAuthorizeUrl,
+  createPkce,
+  createState,
+  discoverAuthorizationServer,
+  exchangeAuthorizationCode,
+  registerLoopbackClient,
+  startLoopbackListener,
+} from "../../../scripts/oauth-loopback-authorize.mjs";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -339,5 +349,291 @@ describeEmbeddedPostgres("one-shot OAuth grant import into a shared MCP connecti
     await expect(call(cmo.id, "create_post").then((r) => r.decision, () => "rejected")).resolves.not.toBe("allowed");
     await expect(call(other.id, "read_status").then((r) => r.decision, () => "rejected")).resolves.not.toBe("allowed");
     expect(tokenEvents(fixture!, "refresh_token")).toBe(1);
+  });
+});
+
+describeEmbeddedPostgres("re-grant of an existing OAuth connection through a loopback client", () => {
+  let db!: ReturnType<typeof createDb>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let fixture: Fixture | null = null;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-tool-oauth-regrant-");
+    db = createDb(tempDb.connectionString);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  afterEach(async () => {
+    await fixture?.close();
+    fixture = null;
+    vi.restoreAllMocks();
+    await db.delete(toolCallEvents);
+    await db.delete(toolInvocations);
+    await db.delete(toolAccessAuditEvents);
+    await db.delete(secretAccessEvents);
+    await db.delete(companySecretBindings);
+    await db.delete(companySecretVersions);
+    await db.delete(companySecrets);
+    await db.delete(toolPolicies);
+    await db.delete(toolProfileBindings);
+    await db.delete(toolProfileEntries);
+    await db.delete(toolProfiles);
+    await db.delete(toolRuntimeSlots);
+    await db.delete(toolCatalogEntries);
+    await db.delete(toolConnectionInstalls);
+    await db.delete(connectionGrants);
+    await db.delete(toolConnections);
+    await db.delete(toolApplications);
+    await db.delete(activityLog);
+    await db.delete(agents);
+    await db.delete(companyMemberships);
+    await db.delete(companies);
+  });
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  /** An imported connection holding an old pair, like 8db4f4f1 before the re-grant. */
+  async function importedConnection() {
+    fixture = await startOAuthRefreshFixture({ extraTools: BUFFER_LIKE_TOOLS });
+    const [company] = await db.insert(companies).values({
+      name: `Regrant ${randomUUID()}`, issuePrefix: `RG${randomUUID().slice(0, 6).toUpperCase()}`,
+    }).returning();
+    const oldGrant = await mintGrant(fixture);
+    const source = await secretService(db).create(company!.id, {
+      name: "BUFFER_AGENT_OAUTH", provider: "local_encrypted", value: JSON.stringify(oldGrant),
+    });
+    const imported = await importOAuthGrantConnection(db, {
+      companyId: company!.id, sourceSecretId: source.id, sourceSecretVersion: 1, provider: "buffer",
+      applicationKey: "buffer-mcp", applicationName: "Buffer", connectionName: "Buffer (CMO only, read-only)", provenance: "test",
+    }, deps, HTTP_FIXTURE);
+    return { company: company!, oldGrant, imported };
+  }
+
+  /**
+   * The operator flow up to the code: discover, register a 127.0.0.1 client,
+   * open the consent page and approve it as a browser would, catch the code.
+   */
+  async function consentThroughLoopback(scopes = ["mcp:read", "offline_access"]) {
+    const metadata = await discoverAuthorizationServer(fixture!.issuer);
+    const state = createState();
+    const pkce = createPkce();
+    const listener = await startLoopbackListener({ expectedState: state, timeoutMs: 10_000 });
+    expect(listener.host).toBe("127.0.0.1");
+    const client = await registerLoopbackClient({
+      registrationEndpoint: metadata.registration_endpoint, redirectUri: listener.redirectUri, clientName: "BlahSec CMO Buffer (re-grant)",
+    });
+    const authorizeUrl = buildAuthorizeUrl({
+      authorizationEndpoint: metadata.authorization_endpoint, clientId: client.clientId, redirectUri: listener.redirectUri,
+      scopes, state, challenge: pkce.challenge, resource: fixture!.mcpUrl,
+    });
+    const page = await fetch(authorizeUrl);
+    expect(page.status).toBe(200);
+    const approve = new URLSearchParams(new URL(authorizeUrl).searchParams);
+    approve.set("decision", "allow");
+    const consent = await fetch(new URL(authorizeUrl).origin + new URL(authorizeUrl).pathname, { method: "POST", body: approve, redirect: "manual" });
+    await fetch(consent.headers.get("location")!);
+    const { code } = await listener.waitForCode();
+    return { metadata, client, pkce, code, redirectUri: listener.redirectUri };
+  }
+
+  function regrantInput(company: { id: string }, connectionId: string, flow: Awaited<ReturnType<typeof consentThroughLoopback>>, overrides: Partial<Parameters<typeof regrantOAuthConnection>[1]> = {}) {
+    return {
+      companyId: company.id,
+      connectionId,
+      client: {
+        clientId: flow.client.clientId, redirectUri: flow.redirectUri, issuer: flow.metadata.issuer,
+        resource: fixture!.mcpUrl, tokenUrl: flow.metadata.token_endpoint,
+      },
+      requestedScopes: ["mcp:read", "offline_access"],
+      requiredScopes: ["mcp:read"],
+      exchange: () => exchangeAuthorizationCode({
+        tokenEndpoint: flow.metadata.token_endpoint, clientId: flow.client.clientId, redirectUri: flow.redirectUri,
+        code: flow.code, verifier: flow.pkce.verifier, resource: fixture!.mcpUrl,
+      }),
+      provenance: "test",
+      ...overrides,
+    };
+  }
+
+  const latestVersion = async (id: string) => (await db.select({ v: companySecrets.latestVersion }).from(companySecrets).where(eq(companySecrets.id, id)))[0]!.v;
+
+  it("rejects a callback whose state does not match and only listens on 127.0.0.1", async () => {
+    const listener = await startLoopbackListener({ expectedState: "expected", timeoutMs: 5_000 });
+    expect(listener.redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+    await fetch(`${listener.redirectUri}?code=leaked-code&state=forged`);
+    await expect(listener.waitForCode()).rejects.toMatchObject({ code: "state_mismatch" });
+    await expect(registerLoopbackClient({ registrationEndpoint: "http://127.0.0.1:9/reg", redirectUri: "https://hermes.example/callback", clientName: "x" }))
+      .rejects.toMatchObject({ code: "redirect_not_loopback" });
+  });
+
+  it("rotates both managed secrets, the grant and config.oauth in one transaction, and the new pair works", async () => {
+    const { company, oldGrant, imported } = await importedConnection();
+    const flow = await consentThroughLoopback();
+    const result = await regrantOAuthConnection(db, regrantInput(company, imported.connectionId, flow), deps);
+
+    expect(result).toMatchObject({
+      connectionId: imported.connectionId, organizationGrantId: imported.organizationGrantId, clientId: flow.client.clientId,
+      secretVersions: {
+        accessToken: { secretId: imported.accessTokenSecretId, version: 2 },
+        refreshToken: { secretId: imported.refreshTokenSecretId, version: 2 },
+      },
+    });
+    expect(result.scopes).toEqual(expect.arrayContaining(["mcp:read"]));
+    const secrets = secretService(db);
+    const newAccess = await secrets.resolveSecretValue(company.id, imported.accessTokenSecretId, "latest");
+    const newRefresh = await secrets.resolveSecretValue(company.id, imported.refreshTokenSecretId, "latest");
+    expect(newAccess).not.toBe(oldGrant.access_token);
+    expect(newRefresh).not.toBe(oldGrant.refresh_token);
+
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, imported.connectionId));
+    expect(connection!.config.oauth).toMatchObject({
+      clientId: flow.client.clientId, clientRedirectUri: flow.redirectUri, clientIssuer: flow.metadata.issuer,
+      clientResource: fixture!.mcpUrl, clientCompanyId: company.id, scope: result.scope, expiresAt: result.accessTokenExpiresAt,
+      clientRegistrationSource: "dcr", clientTokenEndpointAuthMethod: "none",
+    });
+    expect(connection!.config.oauth).not.toHaveProperty("refreshLease");
+    expect(connection!.config).toMatchObject({ oauthRegrant: { clientId: flow.client.clientId } });
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, imported.organizationGrantId));
+    expect(grant!.status).toBe("active");
+    expect(grant!.providerTenant?.oauth).toMatchObject({
+      accessTokenExpiresAt: result.accessTokenExpiresAt, scopes: result.scopes, requestedScopes: ["mcp:read", "offline_access"],
+    });
+    expect(grant!.providerTenant?.oauth).not.toHaveProperty("refreshLease");
+    expect(grant!.credentialSecretRefs.map((ref) => ref.secretId).sort()).toEqual([imported.accessTokenSecretId, imported.refreshTokenSecretId].sort());
+    expect(JSON.stringify([grant, connection, result])).not.toMatch(/fixture-(access|refresh|code)-/);
+
+    // The deployed refresher spends the new refresh token with the new client.
+    await db.update(connectionGrants).set({
+      providerTenant: { ...grant!.providerTenant, oauth: { ...grant!.providerTenant?.oauth, accessTokenExpiresAt: new Date(Date.now() - 1000).toISOString() } },
+    }).where(eq(connectionGrants.id, grant!.id));
+    fixture!.advanceTime(3_601_000);
+    const refreshed = await toolAccessService(db).refreshCatalog(imported.connectionId);
+    expect(refreshed.catalog.map((entry) => entry.toolName)).toContain("read_status");
+    expect(tokenEvents(fixture!, "refresh_token")).toBe(1);
+    expect(await latestVersion(imported.refreshTokenSecretId)).toBe(3);
+  });
+
+  it("rolls back every write when the commit fails, leaving the old pair intact and the lease released", async () => {
+    const { company, oldGrant, imported } = await importedConnection();
+    const flow = await consentThroughLoopback();
+    // Fail the second write (the access token) after the refresh token rotated inside the transaction.
+    const failingDeps = {
+      secretService: ((client: Parameters<typeof secretService>[0]) => {
+        const real = secretService(client);
+        return {
+          ...real,
+          rotate: async (...args: Parameters<typeof real.rotate>) => {
+            if (args[0] === imported.accessTokenSecretId) throw new Error("injected failure");
+            return real.rotate(...args);
+          },
+        };
+      }) as unknown as typeof secretService,
+    };
+    const [beforeConnection] = await db.select().from(toolConnections).where(eq(toolConnections.id, imported.connectionId));
+    const [beforeGrant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, imported.organizationGrantId));
+
+    await expect(regrantOAuthConnection(db, regrantInput(company, imported.connectionId, flow), failingDeps)).rejects.toThrow("injected failure");
+
+    expect(await latestVersion(imported.refreshTokenSecretId)).toBe(1);
+    expect(await latestVersion(imported.accessTokenSecretId)).toBe(1);
+    const secrets = secretService(db);
+    await expect(secrets.resolveSecretValue(company.id, imported.refreshTokenSecretId, "latest")).resolves.toBe(oldGrant.refresh_token);
+    await expect(secrets.resolveSecretValue(company.id, imported.accessTokenSecretId, "latest")).resolves.toBe(oldGrant.access_token);
+    const [afterConnection] = await db.select().from(toolConnections).where(eq(toolConnections.id, imported.connectionId));
+    const [afterGrant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, imported.organizationGrantId));
+    expect(afterConnection!.config).toEqual(beforeConnection!.config);
+    expect(afterGrant!.providerTenant).toEqual(beforeGrant!.providerTenant);
+
+    // The old pair is still the live one: the refresher can still spend it.
+    await db.update(connectionGrants).set({
+      providerTenant: { ...afterGrant!.providerTenant, oauth: { ...afterGrant!.providerTenant?.oauth, accessTokenExpiresAt: new Date(Date.now() - 1000).toISOString() } },
+    }).where(eq(connectionGrants.id, afterGrant!.id));
+    await expect(toolAccessService(db).refreshCatalog(imported.connectionId)).resolves.toBeTruthy();
+    expect(tokenEvents(fixture!, "refresh_token")).toBe(1);
+  });
+
+  it("writes nothing and releases the lease when the provider does not grant a required scope", async () => {
+    const { company, imported } = await importedConnection();
+    const flow = await consentThroughLoopback(["admin:all", "offline_access"]);
+    await expect(regrantOAuthConnection(db, regrantInput(company, imported.connectionId, flow, {
+      requestedScopes: ["admin:all", "mcp:read", "offline_access"], requiredScopes: ["mcp:read"],
+    }), deps)).rejects.toMatchObject({ code: "scope_not_granted" });
+    expect(await latestVersion(imported.accessTokenSecretId)).toBe(1);
+    expect(await latestVersion(imported.refreshTokenSecretId)).toBe(1);
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, imported.organizationGrantId));
+    expect(grant!.providerTenant?.oauth).not.toHaveProperty("refreshLease");
+  });
+
+  it("makes a concurrent refresh wait for the re-grant, so it refreshes at most once and never spends the old token mid-swap", async () => {
+    const { company, imported } = await importedConnection();
+    const flow = await consentThroughLoopback();
+    // The old access token is due for refresh when the re-grant starts.
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, imported.organizationGrantId));
+    await db.update(connectionGrants).set({
+      providerTenant: { ...grant!.providerTenant, oauth: { ...grant!.providerTenant?.oauth, accessTokenExpiresAt: new Date(Date.now() - 1000).toISOString() } },
+    }).where(eq(connectionGrants.id, grant!.id));
+
+    let releaseExchange!: () => void;
+    const exchangeGate = new Promise<void>((resolve) => { releaseExchange = resolve; });
+    let exchangeStarted!: () => void;
+    const started = new Promise<void>((resolve) => { exchangeStarted = resolve; });
+    const input = regrantInput(company, imported.connectionId, flow);
+    const realExchange = input.exchange;
+    const regrant = regrantOAuthConnection(db, {
+      ...input,
+      exchange: async () => { exchangeStarted(); await exchangeGate; return realExchange(); },
+    }, deps);
+    await started;
+    // A refresher in another process starts while the re-grant holds the lease.
+    const refresh = toolAccessService(db).refreshCatalog(imported.connectionId);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(tokenEvents(fixture!, "refresh_token")).toBe(0);
+    releaseExchange();
+    const result = await regrant;
+    const refreshed = await refresh;
+    expect(refreshed.catalog.map((entry) => entry.toolName)).toContain("read_status");
+    expect(tokenEvents(fixture!, "refresh_token")).toBeLessThanOrEqual(1);
+    expect(tokenEvents(fixture!, "refresh_token")).toBe(0);
+    expect(result.secretVersions.refreshToken.version).toBe(2);
+    expect(await latestVersion(imported.refreshTokenSecretId)).toBe(2);
+    expect(await latestVersion(imported.accessTokenSecretId)).toBe(2);
+  });
+
+  it("refuses to take over a stale refresh lease and spends no code", async () => {
+    const { company, imported } = await importedConnection();
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, imported.organizationGrantId));
+    await db.update(connectionGrants).set({
+      providerTenant: { ...grant!.providerTenant, oauth: { ...grant!.providerTenant?.oauth, refreshLease: { id: "abandoned", expiresAt: new Date(Date.now() - 1000).toISOString() } } },
+    }).where(eq(connectionGrants.id, grant!.id));
+    const exchange = vi.fn();
+    await expect(regrantOAuthConnection(db, {
+      companyId: company.id, connectionId: imported.connectionId,
+      client: { clientId: "c", redirectUri: "http://127.0.0.1:1/callback", issuer: null, resource: fixture!.mcpUrl, tokenUrl: `${fixture!.issuer}/token` },
+      requestedScopes: ["mcp:read"], requiredScopes: ["mcp:read"], exchange,
+    }, deps)).rejects.toMatchObject({ code: "refresh_outcome_unknown" });
+    expect(exchange).not.toHaveBeenCalled();
+  });
+
+  it("never prints a token, code or verifier", async () => {
+    const { company, imported } = await importedConnection();
+    const captured: string[] = [];
+    const capture = (original: (...args: never[]) => unknown) => (...args: unknown[]) => { captured.push(args.map(String).join(" ")); return (original as (...a: unknown[]) => unknown)(...args); };
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(capture(process.stdout.write.bind(process.stdout)) as typeof process.stdout.write);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(capture(process.stderr.write.bind(process.stderr)) as typeof process.stderr.write);
+    for (const method of ["log", "info", "warn", "error", "debug"] as const) vi.spyOn(console, method).mockImplementation(capture(() => undefined));
+    const flow = await consentThroughLoopback();
+    const result = await regrantOAuthConnection(db, regrantInput(company, imported.connectionId, flow), deps);
+    stdout.mockRestore();
+    stderr.mockRestore();
+    const secrets = secretService(db);
+    const values = [
+      flow.code, flow.pkce.verifier,
+      await secrets.resolveSecretValue(company.id, imported.accessTokenSecretId, "latest"),
+      await secrets.resolveSecretValue(company.id, imported.refreshTokenSecretId, "latest"),
+    ];
+    const output = captured.join("\n") + JSON.stringify(result);
+    for (const value of values) expect(output).not.toContain(value);
+    expect(output).not.toMatch(/fixture-(access|refresh|code)-/);
   });
 });

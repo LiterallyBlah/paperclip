@@ -581,3 +581,338 @@ export async function scopeImportedConnectionToAgent(
     secretLatestVersions,
   };
 }
+
+/* ------------------------------------------------------------------------ */
+/* Re-grant: replace an existing connection's access/refresh pair in place. */
+/* ------------------------------------------------------------------------ */
+
+export const OAUTH_REGRANT_LEASE_HOLDER = "oauth_regrant";
+
+/** The token endpoint response the caller's exchange returns, in memory only. */
+export type OAuthRegrantToken = {
+  accessToken: string;
+  refreshToken: string;
+  scope?: string | null;
+  expiresIn?: number | null;
+  tokenType?: string | null;
+};
+
+export type OAuthRegrantClient = {
+  clientId: string;
+  /** The loopback redirect the client was registered with. */
+  redirectUri: string;
+  issuer: string | null;
+  resource: string;
+  tokenUrl: string;
+};
+
+export type OAuthRegrantInput = {
+  companyId: string;
+  connectionId: string;
+  client: OAuthRegrantClient;
+  /** Exactly what the authorization request asked for, including `offline_access`. */
+  requestedScopes: string[];
+  /** Scopes the provider must report as granted, or nothing is written. */
+  requiredScopes: string[];
+  /**
+   * Spends the one-time authorization code. Called only while this re-grant
+   * holds the grant's refresh lease, so no refresher can rotate the old pair
+   * between the exchange and the commit.
+   */
+  exchange: () => Promise<OAuthRegrantToken>;
+  provenance?: string | null;
+  now?: () => Date;
+  /** How long to wait for a refresh already in flight to finish (default 30 s, like the refresher). */
+  leaseWaitMs?: number;
+  /** Lease lifetime (default 120 s, like the refresher). */
+  leaseTtlMs?: number;
+};
+
+export type OAuthRegrantResult = {
+  connectionId: string;
+  organizationGrantId: string;
+  clientId: string;
+  scope: string;
+  scopes: string[];
+  requestedScopes: string[];
+  accessTokenExpiresAt: string | null;
+  refreshedAt: string;
+  secretVersions: { accessToken: { secretId: string; version: number }; refreshToken: { secretId: string; version: number } };
+};
+
+export type OAuthRegrantDependencies = {
+  secretService: typeof SecretServiceFactory;
+};
+
+function scopeList(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0).map((entry) => entry.trim());
+  }
+  if (typeof value === "string") return value.split(/\s+/).filter(Boolean);
+  return [];
+}
+
+function withoutLease(oauth: Record<string, unknown>) {
+  const { refreshLease: _refreshLease, ...rest } = oauth;
+  return rest;
+}
+
+async function loadRegrantTarget(db: Db | DbTransaction, input: Pick<OAuthRegrantInput, "companyId" | "connectionId">) {
+  const [connection] = await db
+    .select()
+    .from(toolConnections)
+    .where(and(eq(toolConnections.id, input.connectionId), eq(toolConnections.companyId, input.companyId)))
+    .limit(1);
+  if (!connection) throw new OAuthGrantImportError("Connection not found", "connection_missing");
+  if (connection.authKind !== "oauth" || connection.credentialSource !== "paperclip_vault" || connection.transport !== "mcp_remote") {
+    throw new OAuthGrantImportError("Only a vault-backed OAuth MCP connection can be re-granted", "connection_not_oauth");
+  }
+  const [grant] = await db
+    .select()
+    .from(connectionGrants)
+    .where(and(
+      eq(connectionGrants.companyId, input.companyId),
+      eq(connectionGrants.connectionId, input.connectionId),
+      eq(connectionGrants.kind, "organization"),
+      eq(connectionGrants.isDefault, true),
+    ))
+    .limit(1);
+  if (!grant) throw new OAuthGrantImportError("The connection has no default organization grant", "grant_missing");
+  const accessRef = grant.credentialSecretRefs.find((ref) => ref.configPath === "oauth.access_token");
+  const refreshRef = grant.credentialSecretRefs.find((ref) => ref.configPath === "oauth.refresh_token");
+  if (!accessRef || !refreshRef) {
+    throw new OAuthGrantImportError("The default organization grant does not hold both credentials", "grant_refs_missing");
+  }
+  return { connection, grant, accessRef, refreshRef };
+}
+
+/**
+ * Claim the default organization grant's refresh lease: the same
+ * `providerTenant.oauth.refreshLease` compare-and-set the deployed refresher
+ * uses. While it is held, a refresher waits instead of spending the old
+ * refresh token, and after the commit it sees the new expiry and does nothing.
+ */
+async function claimRegrantLease(db: Db, input: OAuthRegrantInput) {
+  const waitMs = input.leaseWaitMs ?? 30_000;
+  const ttlMs = input.leaseTtlMs ?? 120_000;
+  const deadline = Date.now() + waitMs;
+  while (true) {
+    const { grant } = await loadRegrantTarget(db, input);
+    if (grant.status !== "active") {
+      throw new OAuthGrantImportError("The default organization grant is not active", "grant_inactive");
+    }
+    const oauth = asRecord(asRecord(grant.providerTenant)?.oauth) ?? {};
+    const lease = asRecord(oauth.refreshLease);
+    const leaseId = typeof lease?.id === "string" && lease.id ? lease.id : null;
+    const leaseExpiresAt = typeof lease?.expiresAt === "string" ? Date.parse(lease.expiresAt) : Number.NaN;
+    if (!leaseId) {
+      const id = randomUUID();
+      const providerTenant = {
+        ...(grant.providerTenant ?? {}),
+        oauth: { ...withoutLease(oauth), refreshLease: { id, expiresAt: new Date(Date.now() + ttlMs).toISOString(), holder: OAUTH_REGRANT_LEASE_HOLDER } },
+      };
+      const [claimed] = await db
+        .update(connectionGrants)
+        .set({ providerTenant })
+        .where(and(
+          eq(connectionGrants.id, grant.id),
+          eq(connectionGrants.companyId, grant.companyId),
+          eq(connectionGrants.status, "active"),
+          sql`coalesce(${connectionGrants.providerTenant}, 'null'::jsonb) = ${JSON.stringify(grant.providerTenant)}::jsonb`,
+          sql`${connectionGrants.providerTenant} #>> '{oauth,refreshLease,id}' is null`,
+        ))
+        .returning({ id: connectionGrants.id });
+      if (claimed) return { grantId: grant.id, leaseId: id };
+      continue;
+    }
+    if (!Number.isFinite(leaseExpiresAt) || leaseExpiresAt <= Date.now()) {
+      // An abandoned refresh may have spent the stored refresh token. Leave it
+      // for an operator; the re-grant does not take over unknown state.
+      throw new OAuthGrantImportError("A previous OAuth refresh did not finish; its lease is stale", "refresh_outcome_unknown");
+    }
+    if (Date.now() >= deadline) {
+      throw new OAuthGrantImportError("An OAuth refresh is still in progress", "refresh_in_progress");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+async function releaseRegrantLease(db: Db, grantId: string, leaseId: string) {
+  await db
+    .update(connectionGrants)
+    .set({ providerTenant: sql`${connectionGrants.providerTenant} #- '{oauth,refreshLease}'` })
+    .where(and(
+      eq(connectionGrants.id, grantId),
+      sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${leaseId}`,
+    ));
+}
+
+/**
+ * Re-grant an existing shared OAuth connection with a freshly consented
+ * authorization code. Under the grant's refresh lease it spends the code
+ * (through the caller's `exchange`), then in one transaction rotates the
+ * connection's existing managed refresh and access secrets (refresh first),
+ * updates the default organization grant and the connection's `config.oauth`,
+ * and drops the lease. Any failure rolls the whole write back, so the old pair
+ * stays the stored pair. No credential value is returned or logged.
+ */
+export async function regrantOAuthConnection(
+  db: Db,
+  input: OAuthRegrantInput,
+  deps: OAuthRegrantDependencies,
+): Promise<OAuthRegrantResult> {
+  const now = input.now ?? (() => new Date());
+  const requestedScopes = scopeList(input.requestedScopes);
+  const requiredScopes = scopeList(input.requiredScopes);
+  if (requiredScopes.length === 0 || requiredScopes.some((scope) => !requestedScopes.includes(scope))) {
+    throw new OAuthGrantImportError("Every required scope must be among the requested scopes", "scopes_invalid");
+  }
+  // Fail before spending the code if the target is not re-grantable.
+  await loadRegrantTarget(db, input);
+
+  const lease = await claimRegrantLease(db, input);
+  let committed = false;
+  try {
+    let token: OAuthRegrantToken;
+    try {
+      token = await input.exchange();
+    } catch (error) {
+      const code = (error as { code?: unknown })?.code;
+      throw new OAuthGrantImportError(
+        `The authorization code exchange failed${typeof code === "string" ? ` (${code})` : ""}`,
+        "code_exchange_failed",
+      );
+    }
+    if (typeof token?.accessToken !== "string" || !token.accessToken
+      || typeof token.refreshToken !== "string" || !token.refreshToken) {
+      throw new OAuthGrantImportError("The token response did not include both an access and a refresh token", "token_incomplete");
+    }
+    const granted = scopeList(token.scope);
+    if (granted.length === 0) {
+      throw new OAuthGrantImportError("The token response did not state the granted scope", "scope_unverified");
+    }
+    const missing = requiredScopes.filter((scope) => !granted.includes(scope));
+    if (missing.length > 0) {
+      throw new OAuthGrantImportError(`The provider did not grant: ${missing.join(" ")}`, "scope_not_granted");
+    }
+    const refreshedAt = now().toISOString();
+    const accessTokenExpiresAt = typeof token.expiresIn === "number" && Number.isFinite(token.expiresIn) && token.expiresIn > 0
+      ? new Date(now().getTime() + token.expiresIn * 1000).toISOString()
+      : null;
+    const scope = granted.join(" ");
+    const tokenType = typeof token.tokenType === "string" && token.tokenType ? token.tokenType : null;
+
+    const result = await db.transaction(async (tx) => {
+      const [owned] = await tx
+        .select({ id: connectionGrants.id })
+        .from(connectionGrants)
+        .where(and(
+          eq(connectionGrants.id, lease.grantId),
+          eq(connectionGrants.status, "active"),
+          sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
+        ))
+        .for("update");
+      if (!owned) throw new OAuthGrantImportError("The grant changed while the re-grant held its lease", "regrant_superseded");
+      await tx.select({ id: toolConnections.id }).from(toolConnections)
+        .where(eq(toolConnections.id, input.connectionId)).for("update");
+      const { connection, grant, accessRef, refreshRef } = await loadRegrantTarget(tx, input);
+
+      const txSecrets = deps.secretService(tx);
+      // Refresh token first, matching the refresher's write order.
+      await txSecrets.rotate(refreshRef.secretId, { value: token.refreshToken, preserveAiSessionEpoch: true });
+      await txSecrets.rotate(accessRef.secretId, { value: token.accessToken, preserveAiSessionEpoch: true });
+
+      const grantOauth = asRecord(asRecord(grant.providerTenant)?.oauth) ?? {};
+      const oauthUpdates = {
+        strategy: typeof grantOauth.strategy === "string" ? grantOauth.strategy : "direct_oauth",
+        accessTokenExpiresAt,
+        scopes: granted,
+        requestedScopes,
+        scopeSource: "provider",
+        unrequestedScopes: granted.filter((entry) => !requestedScopes.includes(entry)),
+        tokenType,
+        refreshedAt,
+      };
+      const [updatedGrant] = await tx
+        .update(connectionGrants)
+        .set({
+          providerTenant: sql`jsonb_set(coalesce(${connectionGrants.providerTenant}, '{}'::jsonb), '{oauth}', (coalesce(${connectionGrants.providerTenant}->'oauth', '{}'::jsonb) || ${JSON.stringify(oauthUpdates)}::jsonb) - 'refreshLease')`,
+          status: "active",
+          updatedAt: now(),
+        })
+        .where(and(
+          eq(connectionGrants.id, lease.grantId),
+          sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
+        ))
+        .returning({ id: connectionGrants.id });
+      if (!updatedGrant) throw new OAuthGrantImportError("The grant changed while the re-grant held its lease", "regrant_superseded");
+
+      const oauth = withoutLease(asRecord(connection.config.oauth) ?? {});
+      const nextConfig: Record<string, unknown> = {
+        ...connection.config,
+        oauth: {
+          ...oauth,
+          tokenUrl: input.client.tokenUrl,
+          resource: input.client.resource,
+          clientId: input.client.clientId,
+          clientRegistrationSource: "dcr",
+          clientTokenEndpointAuthMethod: "none",
+          clientRedirectUri: input.client.redirectUri,
+          clientIssuer: input.client.issuer,
+          clientResource: input.client.resource,
+          clientCompanyId: input.companyId,
+          issuer: input.client.issuer ?? oauth.issuer ?? null,
+          grantType: "authorization_code",
+          scopes: granted,
+          scope,
+          tokenType,
+          expiresAt: accessTokenExpiresAt,
+          refreshedAt,
+        },
+        providerMetadata: {
+          ...(asRecord(connection.config.providerMetadata) ?? {}),
+          oauth: {
+            expiresAt: accessTokenExpiresAt,
+            scope,
+            scopeSource: "provider",
+            unrequestedScopes: oauthUpdates.unrequestedScopes,
+            tokenType,
+          },
+        },
+        oauthRegrant: {
+          regrantedAt: refreshedAt,
+          clientId: input.client.clientId,
+          provenance: input.provenance ?? null,
+        },
+      };
+      await tx
+        .update(toolConnections)
+        .set({ config: nextConfig, transportConfig: nextConfig, updatedAt: now() })
+        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)));
+
+      const versions = await tx
+        .select({ id: companySecrets.id, latestVersion: companySecrets.latestVersion })
+        .from(companySecrets)
+        .where(sql`${companySecrets.id} in (${accessRef.secretId}, ${refreshRef.secretId})`);
+      const versionOf = (id: string) => versions.find((row) => row.id === id)?.latestVersion ?? -1;
+      return {
+        connectionId: connection.id,
+        organizationGrantId: grant.id,
+        clientId: input.client.clientId,
+        scope,
+        scopes: granted,
+        requestedScopes,
+        accessTokenExpiresAt,
+        refreshedAt,
+        secretVersions: {
+          accessToken: { secretId: accessRef.secretId, version: versionOf(accessRef.secretId) },
+          refreshToken: { secretId: refreshRef.secretId, version: versionOf(refreshRef.secretId) },
+        },
+      } satisfies OAuthRegrantResult;
+    });
+    committed = true;
+    return result;
+  } finally {
+    if (!committed) await releaseRegrantLease(db, lease.grantId, lease.leaseId).catch(() => undefined);
+  }
+}
