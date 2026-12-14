@@ -54,7 +54,7 @@ import {
   registerLoopbackClient,
   startLoopbackListener,
 } from "../../../scripts/oauth-loopback-authorize.mjs";
-import { CONSENT_BUTTON, RegrantStopError, driveBrowser } from "../../../scripts/oauth-regrant-step.mjs";
+import { CONSENT_BUTTON, RegrantStopError, driveBrowser, redirectShownIsOurs } from "../../../scripts/oauth-regrant-step.mjs";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -719,5 +719,48 @@ describe("re-grant browser driver", () => {
     for (const label of ["Deny", "Cancel", "Accept cookies", "Allow all cookies", "switch account", "Your Insights", "Expand All", "Disallow"]) {
       expect(CONSENT_BUTTON.test(label)).toBe(false);
     }
+  });
+
+  function fakeConsent(shownRedirect: string) {
+    const clicks: string[] = [];
+    let trusted = false;
+    let arrived = false;
+    const bodyText = `App wants to connect to Buffer You will be redirected to: ${shownRedirect} I recognize and trust this URL Cancel Connect`;
+    const handle = (name: string) => ({
+      first: () => handle(name),
+      count: async () => 1,
+      getAttribute: async () => (name === "trust" ? String(trusted) : null),
+      isChecked: async () => trusted,
+      click: async () => { clicks.push(name); if (name === "trust") trusted = true; if (name === "connect" && trusted) arrived = true; },
+    });
+    const page = {
+      goto: async () => undefined,
+      url: () => "https://auth.example.test/consent/abc",
+      title: async () => "Authorize Access",
+      waitForLoadState: async () => undefined,
+      waitForTimeout: async () => undefined,
+      evaluate: async () => ({ headings: ["App wants to connect"], buttons: ["Cancel", "Connect App"], listItems: [], alerts: [], frames: [], hasEmail: false, hasPassword: false, bodyText }),
+      locator: () => handle("box"),
+      getByRole: (role: string) => handle(role === "checkbox" ? "trust" : "connect"),
+    };
+    const browser = { newContext: async () => ({ newPage: async () => page }), close: async () => undefined };
+    return { chromium: { launch: async () => browser }, clicks, codeArrived: () => arrived };
+  }
+
+  it("ticks the redirect trust checkbox only for its own loopback listener, then connects", async () => {
+    const ours = fakeConsent("http://127.0.0.1:41000/callback");
+    await driveBrowser({
+      chromium: ours.chromium, authorizeUrl: "https://auth.example.test/auth", loginEmail: "agent@example.test",
+      resolvePassword: async () => SENTINEL, codeArrived: ours.codeArrived, timeoutMs: 5_000, redirectOrigin: "http://127.0.0.1:41000",
+    });
+    expect(ours.clicks).toEqual(["trust", "connect"]);
+
+    const foreign = fakeConsent("https://evil.example.test/callback");
+    await expect(driveBrowser({
+      chromium: foreign.chromium, authorizeUrl: "https://auth.example.test/auth", loginEmail: "agent@example.test",
+      resolvePassword: async () => SENTINEL, codeArrived: foreign.codeArrived, timeoutMs: 5_000, redirectOrigin: "http://127.0.0.1:41000",
+    })).rejects.toMatchObject({ code: "redirect_unconfirmed" });
+    expect(foreign.clicks).toEqual([]);
+    expect(redirectShownIsOurs("You will be redirected to: http://127.0.0.1:41001/callback", "http://127.0.0.1:41000")).toBe(false);
   });
 });

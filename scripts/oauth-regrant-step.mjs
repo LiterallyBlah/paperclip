@@ -38,6 +38,16 @@ const HUMAN_CHECK_TEXT = /verify (that )?you are (a )?human|are you a robot|huma
 /** Approve labels such as "Allow", "Allow access" or "Authorize <client>"; never deny, cancel or cookie banners. */
 export const CONSENT_BUTTON = /^\s*(allow|authori[sz]e|approve|accept|grant|connect)\b(?!.*\b(deny|cancel|cookies?|reject)\b)/i;
 
+/** Buffer's consent page asks the member to confirm the redirect URL before "Connect" is enabled. */
+export const TRUST_REDIRECT_LABEL = /recogni[sz]e and trust this url/i;
+
+/** True only when the page says it will redirect to our own loopback listener. */
+export function redirectShownIsOurs(bodyText, redirectOrigin) {
+  const match = /redirected to:?\s*(\S+)/i.exec(bodyText || "");
+  if (!match) return false;
+  try { return new URL(match[1]).origin === new URL(redirectOrigin).origin; } catch { return false; }
+}
+
 /** A value-free description of the current screen. */
 async function describeScreen(page) {
   let location = null;
@@ -140,6 +150,22 @@ export async function driveBrowser({ chromium, authorizeUrl, loginEmail, resolve
       let consent = page.getByRole("button", { name: CONSENT_BUTTON }).first();
       if (!consentClicked && !(await consent.count())) consent = page.getByRole("link", { name: CONSENT_BUTTON }).first();
       if (!consentClicked && await consent.count()) {
+        if (TRUST_REDIRECT_LABEL.test(screen.bodyText || "")) {
+          // Tick "I recognize and trust this URL" only for our own 127.0.0.1 listener.
+          if (!redirectShownIsOurs(screen.bodyText, redirectOrigin)) {
+            throw new RegrantStopError("The consent page redirects somewhere other than the loopback listener", "redirect_unconfirmed", publicScreen(screen));
+          }
+          let trust = page.getByRole("checkbox", { name: TRUST_REDIRECT_LABEL }).first();
+          if (!(await trust.count())) {
+            const boxes = page.locator("[role=checkbox]:visible,input[type=checkbox]:visible");
+            if ((await boxes.count()) !== 1) {
+              throw new RegrantStopError("The redirect trust checkbox could not be identified", "redirect_trust_unidentified", publicScreen(screen));
+            }
+            trust = boxes.first();
+          }
+          const state = (await trust.getAttribute("aria-checked")) ?? String(await trust.isChecked().catch(() => false));
+          if (state !== "true") await trust.click();
+        }
         screens[screens.length - 1] = { ...publicScreen(screen), consentApproved: true };
         consentClicked = true;
         sameSince = Date.now();
