@@ -35,7 +35,8 @@ export class RegrantStopError extends Error {
 
 const HUMAN_CHECK = /hcaptcha|recaptcha|challenges\.cloudflare\.com|turnstile|arkoselabs|funcaptcha/i;
 const HUMAN_CHECK_TEXT = /verify (that )?you are (a )?human|are you a robot|human verification|i am human|i'm not a robot/i;
-const CONSENT_BUTTON = /^(allow|authori[sz]e|approve|accept|grant( access)?|allow access|connect)$/i;
+/** Approve labels such as "Allow", "Allow access" or "Authorize <client>"; never deny, cancel or cookie banners. */
+export const CONSENT_BUTTON = /^\s*(allow|authori[sz]e|approve|accept|grant|connect)\b(?!.*\b(deny|cancel|cookies?|reject)\b)/i;
 
 /** A value-free description of the current screen. */
 async function describeScreen(page) {
@@ -49,7 +50,7 @@ async function describeScreen(page) {
     const visible = (node) => !!(node.offsetWidth || node.offsetHeight || node.getClientRects().length);
     return {
       headings: [...document.querySelectorAll("h1,h2,h3")].filter(visible).map(text).filter(Boolean).slice(0, 8),
-      buttons: [...document.querySelectorAll("button,input[type=submit],a[role=button]")].filter(visible).map(text).filter(Boolean).slice(0, 12),
+      buttons: [...document.querySelectorAll("button,input[type=submit],a[role=button]")].filter(visible).map(text).filter(Boolean).slice(0, 40),
       listItems: [...document.querySelectorAll("li")].filter(visible).map(text).filter(Boolean).slice(0, 20),
       alerts: [...document.querySelectorAll("[role=alert],.error,[class*=error],[class*=Error]")].filter(visible).map(text).filter(Boolean).slice(0, 5),
       frames: [...document.querySelectorAll("iframe")].map((frame) => { try { const u = new URL(frame.src); return `${u.origin}${u.pathname}`; } catch { return ""; } }).filter(Boolean),
@@ -136,7 +137,8 @@ export async function driveBrowser({ chromium, authorizeUrl, loginEmail, resolve
         }
         continue;
       }
-      const consent = page.getByRole("button", { name: CONSENT_BUTTON }).first();
+      let consent = page.getByRole("button", { name: CONSENT_BUTTON }).first();
+      if (!consentClicked && !(await consent.count())) consent = page.getByRole("link", { name: CONSENT_BUTTON }).first();
       if (!consentClicked && await consent.count()) {
         screens[screens.length - 1] = { ...publicScreen(screen), consentApproved: true };
         consentClicked = true;

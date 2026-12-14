@@ -54,7 +54,7 @@ import {
   registerLoopbackClient,
   startLoopbackListener,
 } from "../../../scripts/oauth-loopback-authorize.mjs";
-import { RegrantStopError, driveBrowser } from "../../../scripts/oauth-regrant-step.mjs";
+import { CONSENT_BUTTON, RegrantStopError, driveBrowser } from "../../../scripts/oauth-regrant-step.mjs";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -710,5 +710,14 @@ describe("re-grant browser driver", () => {
     });
     await expect(run).rejects.toMatchObject({ code: "login_origin_unexpected" });
     expect(resolved).toBe(0);
+  });
+
+  it("recognises consent approve labels and ignores deny, cancel and cookie buttons", () => {
+    for (const label of ["Allow", "Allow access", "Authorize BlahSec CMO Buffer", "Approve", "Grant access", "Connect"]) {
+      expect(CONSENT_BUTTON.test(label)).toBe(true);
+    }
+    for (const label of ["Deny", "Cancel", "Accept cookies", "Allow all cookies", "switch account", "Your Insights", "Expand All", "Disallow"]) {
+      expect(CONSENT_BUTTON.test(label)).toBe(false);
+    }
   });
 });
