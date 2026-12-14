@@ -275,6 +275,11 @@ export type TaskWatchdogClassifierInput = {
   activeRuns?: TaskWatchdogClassifierPath[];
   queuedWakeRequests?: TaskWatchdogClassifierPath[];
   blockers?: TaskWatchdogClassifierRelation[];
+  // Ids of `blocked` issues in the watched subtree whose blocker chain outside
+  // the subtree is live: the issue's blocker attention is `covered` with
+  // `blockingTreeLive` (the same verdict `GET /api/issues/:id` reports). Such
+  // an issue is waiting on running work elsewhere, so it counts as a live path.
+  liveBlockerChainIssueIds?: string[];
   pendingInteractions?: TaskWatchdogClassifierWaitingPath[];
   pendingApprovals?: TaskWatchdogClassifierWaitingPath[];
   // Timestamp the evaluation reads its snapshot at. When provided together
@@ -603,6 +608,23 @@ export function classifyTaskWatchdogSubtree(input: TaskWatchdogClassifierInput):
       reason: "At least one issue in the watched subtree has a live run, queued wake, or scheduled retry.",
       includedIssueIds: includedIds,
       liveIssueIds: uniqueLiveIssueIds,
+    };
+  }
+
+  // A blocked issue whose external blocker chain is live is waiting on running
+  // work, not stopped. Only `blocked` issues qualify, so a stale id for an
+  // issue that has since moved on cannot mask a genuine stop.
+  const liveBlockerChainIds = new Set(input.liveBlockerChainIssueIds ?? []);
+  const liveChainIssueIds = included
+    .filter((issue) => issue.status === "blocked" && liveBlockerChainIds.has(issue.id))
+    .map((issue) => issue.id)
+    .sort();
+  if (liveChainIssueIds.length > 0) {
+    return {
+      state: "live",
+      reason: "At least one blocked issue in the watched subtree waits on a live blocker chain outside it.",
+      includedIssueIds: includedIds,
+      liveIssueIds: liveChainIssueIds,
     };
   }
 
@@ -1329,6 +1351,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         ))
         .groupBy(issueWorkProducts.issueId),
     ]);
+    const liveBlockerChainIssueIds = await collectLiveBlockerChainIssueIds(issueRows, blockerRows, reader);
     const latestCommentByIssueId = new Map(commentActivityRows.map((row) => [row.issueId, row.latestAt]));
     const latestDocumentByIssueId = new Map(documentActivityRows.map((row) => [row.issueId, row.latestAt]));
     const latestWorkProductByIssueId = new Map(workProductActivityRows.map((row) => [row.issueId, row.latestAt]));
@@ -1372,12 +1395,55 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         issueId: issueIdFromWakePayload(row.payload),
       })),
       blockers: blockerRows,
+      liveBlockerChainIssueIds,
       pendingInteractions: interactionRows,
       pendingApprovals: approvalRows,
       evaluatedAt,
       firstRunGraceMs: TASK_WATCHDOG_FIRST_RUN_GRACE_MS,
       completedRunIssueIds,
     } satisfies TaskWatchdogClassifierInput;
+  }
+
+  // Returns the `blocked` subtree issues with a blocker outside the subtree
+  // whose blocker attention is `covered` and `blockingTreeLive`. This reuses
+  // the issues service's blocker walk (transitive, company-scoped, bounded),
+  // so the watchdog and `GET /api/issues/:id` never disagree on whether the
+  // chain is live. Blockers inside the subtree are already covered by the
+  // subtree's own run/wake check.
+  async function collectLiveBlockerChainIssueIds(
+    issueRows: TaskWatchdogClassifierIssue[],
+    blockerRows: TaskWatchdogClassifierRelation[],
+    reader: Pick<Db, "select" | "execute">,
+  ) {
+    const issueById = new Map(issueRows.map((issue) => [issue.id, issue]));
+    const candidateIdsByCompany = new Map<string, Set<string>>();
+    for (const relation of blockerRows) {
+      if (issueById.has(relation.blockerIssueId)) continue;
+      const issue = issueById.get(relation.blockedIssueId);
+      if (!issue || issue.status !== "blocked" || issue.companyId !== relation.companyId) continue;
+      const ids = candidateIdsByCompany.get(issue.companyId) ?? new Set<string>();
+      ids.add(issue.id);
+      candidateIdsByCompany.set(issue.companyId, ids);
+    }
+    const live: string[] = [];
+    for (const [companyId, ids] of candidateIdsByCompany) {
+      const nodes = await reader.select({
+        id: issues.id,
+        companyId: issues.companyId,
+        parentId: issues.parentId,
+        identifier: issues.identifier,
+        title: issues.title,
+        status: issues.status,
+        executionRunId: issues.executionRunId,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
+      }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, [...ids])));
+      const attention = await issuesSvc.listBlockerAttention(companyId, nodes, reader);
+      for (const [issueId, item] of attention) {
+        if (item.state === "covered" && item.blockingTreeLive) live.push(issueId);
+      }
+    }
+    return live.sort();
   }
 
   // Returns the subset of `issueIds` that already have at least one run in a
