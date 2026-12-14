@@ -115,6 +115,12 @@ export async function driveBrowser({ chromium, authorizeUrl, loginEmail, resolve
           await page.locator("button[type=submit],input[type=submit]").first().click();
           continue;
         }
+        // Only type the member password on the authorization server's own origin.
+        let pageOrigin = null;
+        try { pageOrigin = new URL(page.url()).origin; } catch { /* about:blank */ }
+        if (pageOrigin !== new URL(authorizeUrl).origin) {
+          throw new RegrantStopError("The sign-in page is not on the authorization server's origin; stopped before the password", "login_origin_unexpected", publicScreen(screen));
+        }
         let value = await resolvePassword();
         try {
           await password.fill(value);

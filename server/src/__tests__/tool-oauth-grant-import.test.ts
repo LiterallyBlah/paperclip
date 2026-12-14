@@ -152,7 +152,7 @@ describeEmbeddedPostgres("one-shot OAuth grant import into a shared MCP connecti
   });
 
   async function setup(options: { expired?: boolean } = {}) {
-    fixture = await startOAuthRefreshFixture({ extraTools: BUFFER_LIKE_TOOLS });
+    fixture = await startOAuthRefreshFixture({ extraTools: BUFFER_LIKE_TOOLS as never[] });
     const [company] = await db.insert(companies).values({
       name: `Grant import ${randomUUID()}`, issuePrefix: `GI${randomUUID().slice(0, 6).toUpperCase()}`,
     }).returning();
@@ -396,7 +396,7 @@ describeEmbeddedPostgres("re-grant of an existing OAuth connection through a loo
 
   /** An imported connection holding an old pair, like 8db4f4f1 before the re-grant. */
   async function importedConnection() {
-    fixture = await startOAuthRefreshFixture({ extraTools: BUFFER_LIKE_TOOLS });
+    fixture = await startOAuthRefreshFixture({ extraTools: BUFFER_LIKE_TOOLS as never[] });
     const [company] = await db.insert(companies).values({
       name: `Regrant ${randomUUID()}`, issuePrefix: `RG${randomUUID().slice(0, 6).toUpperCase()}`,
     }).returning();
@@ -422,7 +422,7 @@ describeEmbeddedPostgres("re-grant of an existing OAuth connection through a loo
     const listener = await startLoopbackListener({ expectedState: state, timeoutMs: 10_000 });
     expect(listener.host).toBe("127.0.0.1");
     const client = await registerLoopbackClient({
-      registrationEndpoint: metadata.registration_endpoint, redirectUri: listener.redirectUri, clientName: "BlahSec CMO Buffer (re-grant)",
+      registrationEndpoint: metadata.registration_endpoint, redirectUri: listener.redirectUri, clientName: "BlahSec CMO Buffer (re-grant)", scope: undefined,
     });
     const authorizeUrl = buildAuthorizeUrl({
       authorizationEndpoint: metadata.authorization_endpoint, clientId: client.clientId, redirectUri: listener.redirectUri,
@@ -464,7 +464,7 @@ describeEmbeddedPostgres("re-grant of an existing OAuth connection through a loo
     expect(listener.redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
     await fetch(`${listener.redirectUri}?code=leaked-code&state=forged`);
     await expect(listener.waitForCode()).rejects.toMatchObject({ code: "state_mismatch" });
-    await expect(registerLoopbackClient({ registrationEndpoint: "http://127.0.0.1:9/reg", redirectUri: "https://hermes.example/callback", clientName: "x" }))
+    await expect(registerLoopbackClient({ registrationEndpoint: "http://127.0.0.1:9/reg", redirectUri: "https://hermes.example/callback", clientName: "x", scope: undefined }))
       .rejects.toMatchObject({ code: "redirect_not_loopback" });
   });
 
@@ -642,7 +642,7 @@ describeEmbeddedPostgres("re-grant of an existing OAuth connection through a loo
 describe("re-grant browser driver", () => {
   const SENTINEL = "SENTINEL-NOT-A-REAL-PASSWORD";
 
-  function fakeChromium() {
+  function fakeChromium(pageUrl = "https://auth.example.test/login") {
     const selectors: string[] = [];
     const locator = (selector: string) => {
       selectors.push(selector);
@@ -661,7 +661,7 @@ describe("re-grant browser driver", () => {
     };
     const page = {
       goto: async () => undefined,
-      url: () => "https://auth.example.test/login",
+      url: () => pageUrl,
       title: async () => "Sign in",
       waitForLoadState: async () => undefined,
       waitForTimeout: async () => undefined,
@@ -699,5 +699,16 @@ describe("re-grant browser driver", () => {
     const printed = JSON.stringify({ ok: false, code: error.code, message: String(error.message), stoppedAt: error.screen });
     expect(captured.join("\n") + printed + String(error.stack)).not.toContain(SENTINEL);
     expect(selectors.filter((selector) => selector.includes("password"))).toEqual(["input[type=password]:visible"]);
+  });
+
+  it("never resolves the password on a sign-in page outside the authorization server's origin", async () => {
+    const { chromium } = fakeChromium("https://sso.elsewhere.test/login");
+    let resolved = 0;
+    const run = driveBrowser({
+      chromium, authorizeUrl: "https://auth.example.test/auth", loginEmail: "agent@example.test",
+      resolvePassword: async () => { resolved += 1; return SENTINEL; }, codeArrived: () => false, timeoutMs: 5_000, redirectOrigin: "http://127.0.0.1:1",
+    });
+    await expect(run).rejects.toMatchObject({ code: "login_origin_unexpected" });
+    expect(resolved).toBe(0);
   });
 });
