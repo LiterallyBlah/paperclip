@@ -1576,9 +1576,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
             )).limit(1)
           : [];
         const cancellation = readRunCancellation(run.resultJson);
+        // A system-scheduled retry placeholder is not the agent's own work: it
+        // only holds the task lock until it is due. Stopping it must hand the
+        // task to the input queued behind it, or that input waits for a sweep.
+        const scheduledRetryPlaceholder = run.retryOfRunId !== null && run.scheduledRetryReason !== null;
         const queuedOperatorStop = run.runtimeMode === "legacy" && run.status === "cancelled" &&
           run.runtimeModeResolvedAt === null && run.startedAt === null && run.processStartedAt === null &&
-          run.processPid === null && run.processGroupId === null &&
+          run.processPid === null && run.processGroupId === null && !scheduledRetryPlaceholder &&
           cancellation?.source === "operator" && cancellation.expected;
         const preDrainFacts: PreDrainFacts = {
           issueRowPresent: issueRow !== null,
