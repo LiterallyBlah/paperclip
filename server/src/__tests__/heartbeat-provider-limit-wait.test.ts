@@ -357,6 +357,15 @@ describePostgres("heartbeat provider usage limit wait", () => {
     expect(await db.select().from(activityLog).where(eq(activityLog.runId, limitWait.id))).toHaveLength(1);
   }, 60_000);
 
+  it("releases the recovery monitor's provider quota retry on a connection change", async () => {
+    const f = await seed([]);
+    const retry = await quotaRetry(f, null, { scheduledRetryReason: "provider_quota_recovery" });
+    expect(await releaseProviderLimitWaits(db, { companyId: f.companyId, agentId: f.agentId, reason: "ai_connection_changed" }))
+      .toEqual([retry.id]);
+    const [released] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry.id));
+    expect(released.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
+  }, 60_000);
+
   it("releases a provider quota retry when the account it failed on is revoked, and only that account's", async () => {
     const revoked = randomUUID(), kept = randomUUID();
     const f = await seed([]);
