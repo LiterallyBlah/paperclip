@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentConfigRevisions, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { createProviderLimitWait } from "../services/heartbeat/provider-limit-wait.js";
+import { agentService } from "../services/agents.js";
+import { createProviderLimitWait, releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { agentProviderLimitCooldown } from "../services/native-runtime/native-startup-retry.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
@@ -261,5 +262,83 @@ describePostgres("heartbeat provider usage limit wait", () => {
       schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "turn", category: "unknown",
       retryability: "unknown", message: "ACP agent reported a terminal limit failure." } } }]);
     expect(dispatched.has((await wake(unrelated)).id)).toBe(true);
+  }, 60_000);
+
+  /** A provider quota failure, and the transient retry held until that account's reset. */
+  async function quotaRetry(f: Awaited<ReturnType<typeof seed>>, grantId: string | null, overrides: Partial<typeof heartbeatRuns.$inferInsert> = {}) {
+    const resetAt = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
+    const [source] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed",
+      invocationSource: "automation", triggerDetail: "system", errorCode: "provider_quota",
+      startedAt: new Date(Date.now() - 6 * 60_000), finishedAt: new Date(Date.now() - 5 * 60_000),
+      resultJson: { errorFamily: "provider_quota", retryNotBefore: resetAt },
+      contextSnapshot: { issueId: f.issueId, ...(grantId ? { aiConnection: { grantId } } : {}) } }).returning();
+    const [retry] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "scheduled_retry",
+      invocationSource: "automation", triggerDetail: "system", retryOfRunId: source.id, scheduledRetryAttempt: 1,
+      scheduledRetryReason: "transient_failure", scheduledRetryAt: new Date(resetAt),
+      contextSnapshot: { issueId: f.issueId, errorFamily: "provider_quota", scheduledRetryAt: resetAt,
+        transientRetryNotBefore: resetAt, providerQuotaRetryNotBefore: resetAt },
+      ...overrides }).returning();
+    return retry;
+  }
+
+  it("releases a provider quota retry when the agent moves to another AI connection, and the gate lets it run", async () => {
+    // The agent ran on the host's own sign-in, which reported its quota reset hours away.
+    const f = await seed([]);
+    const retry = await quotaRetry(f, null);
+    await db.update(issues).set({ status: "in_progress", executionRunId: retry.id, executionLockedAt: new Date() }).where(eq(issues.id, f.issueId));
+    const cooldown = () => agentProviderLimitCooldown(db, { companyId: f.companyId, agentId: f.agentId, credential: { kind: "host" }, now: new Date() });
+    expect(await cooldown()).toMatchObject({ category: "quota_exhausted" });
+    // Another agent's retry for the same kind of failure is left alone.
+    const other = await seed([]);
+    const otherRetry = await quotaRetry(other, null);
+    // A connection pool wait rechecks only on a reply, as before.
+    const [poolSource] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "cancelled",
+      invocationSource: "automation", triggerDetail: "system", errorCode: "ai_connection_pool_exhausted",
+      contextSnapshot: { issueId: f.issueId } }).returning();
+    const [poolWait] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "scheduled_retry",
+      invocationSource: "automation", triggerDetail: "system", retryOfRunId: poolSource.id,
+      scheduledRetryReason: "ai_connection_pool_wait", scheduledRetryAt: new Date(Date.now() + 60 * 60_000),
+      contextSnapshot: { issueId: f.issueId } }).returning();
+    // A reply does not release the quota retry.
+    expect(await releaseProviderLimitWaits(db, { companyId: f.companyId, agentId: f.agentId, reason: "user_reply", runId: retry.id })).toEqual([]);
+    expect((await heartbeat.promoteDueScheduledRetries(new Date())).runIds).not.toContain(retry.id);
+
+    const before = Date.now();
+    await agentService(db).update(f.agentId, { runtimeConfig: { aiConnection: { mode: "shared", provider: "anthropic", grantId: randomUUID() } } },
+      { recordRevision: { createdByUserId: `limit-user-${f.companyId}` } });
+
+    const [released] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry.id));
+    expect(released.status).toBe("scheduled_retry");
+    expect(released.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(released.scheduledRetryAt!.getTime()).toBeGreaterThanOrEqual(before - 1000);
+    expect(released.contextSnapshot).not.toHaveProperty("providerQuotaRetryNotBefore");
+    expect(released.contextSnapshot).not.toHaveProperty("transientRetryNotBefore");
+    expect(released.contextSnapshot).toMatchObject({ issueId: f.issueId, providerLimitRecheck: { reason: "ai_connection_changed" } });
+    const activity = await db.select().from(activityLog).where(eq(activityLog.runId, retry.id));
+    expect(activity).toEqual([expect.objectContaining({ action: "issue.scheduled_retry_retry_now", entityId: f.issueId,
+      details: expect.objectContaining({ source: "provider_limit_recheck", reason: "ai_connection_changed" }) })]);
+    const [untouched] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, otherRetry.id));
+    expect(untouched.scheduledRetryAt!.getTime()).toBe(otherRetry.scheduledRetryAt!.getTime());
+    expect(untouched.contextSnapshot).toHaveProperty("providerQuotaRetryNotBefore");
+    const [heldPool] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, poolWait.id));
+    expect(heldPool.scheduledRetryAt!.getTime()).toBe(poolWait.scheduledRetryAt!.getTime());
+    expect(await releaseProviderLimitWaits(db, { companyId: f.companyId, agentId: f.agentId, reason: "user_reply" })).toEqual([poolWait.id]);
+
+    // The retry is due now, and the old account's limit no longer holds the agent's work.
+    expect(await cooldown()).toBeNull();
+    expect((await heartbeat.promoteDueScheduledRetries(new Date())).runIds).toContain(retry.id);
+    const [promoted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry.id));
+    expect(promoted.status).toBe("queued");
+  }, 60_000);
+
+  it("releases a provider quota retry when the account it failed on is revoked, and only that account's", async () => {
+    const revoked = randomUUID(), kept = randomUUID();
+    const f = await seed([]);
+    const onRevoked = await quotaRetry(f, revoked);
+    const onKept = await quotaRetry(f, kept);
+    expect(await releaseProviderLimitWaits(db, { companyId: f.companyId, reason: "ai_connection_revoked", grantIds: [revoked] }))
+      .toEqual([onRevoked.id]);
+    const [held] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, onKept.id));
+    expect(held.scheduledRetryAt!.getTime()).toBe(onKept.scheduledRetryAt!.getTime());
   }, 60_000);
 });
