@@ -8,6 +8,7 @@ import { emailChannelService } from "./email-channels.js";
 import { emailConnectionService } from "./email-connections.js";
 import { grantConnectionAgentTools } from "./connection-agent-access.js";
 import { agentService } from "./agents.js";
+import { isScopeLimitedConnectionHealth } from "./connection-permission-errors.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logActivity } from "./activity-log.js";
@@ -402,7 +403,7 @@ export function connectionIntentService(db: Db) {
       && installedIds.has(connection.id) && permittedIds.has(connection.id)
       && connection.status === "active" && connection.enabled
       && (["mcp_remote", "local_stdio"].includes(connection.transport) || Boolean(restConnectorFor(connection)))
-      && !isToolConnectionAttentionHealth(connection.healthStatus) ? connection : null;
+      && (!isToolConnectionAttentionHealth(connection.healthStatus) || isScopeLimitedConnectionHealth(connection)) ? connection : null;
     if (input.serviceSlug === "github") {
       const selection = await resolveManagedGitHubIdentitySelection(db, input.companyId, {
         agentId: input.agentId, responsibleUserId: input.responsibleUserId,
@@ -939,7 +940,7 @@ export function connectionIntentService(db: Db) {
         sourceSlugForConnection(connection, inventory.applicationsById) === app.slug
         && (!options.connectionId || connection.id === options.connectionId)
         && connection.connectionPurpose !== "ai" && connection.status === "active" && connection.enabled
-        && !isToolConnectionAttentionHealth(connection.healthStatus));
+        && (!isToolConnectionAttentionHealth(connection.healthStatus) || isScopeLimitedConnectionHealth(connection)));
       const eligible = (await Promise.all(matching.map(async connection => {
         const { grants } = await access.listConnectionGrants(connection.id, context.run.companyId);
         return grants.some(grant => grant.status === "active" && (

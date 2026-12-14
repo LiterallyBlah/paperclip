@@ -3764,6 +3764,65 @@ rl.on("line", (line) => {
     expect(updated!.healthStatus).toBe("degraded");
   });
 
+  it("fails only the call that needs an ungranted scope and keeps the connection's other tools usable", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const { connection, catalogEntry } = await createRemoteMcpTool(db, company.id, {
+      url: "https://8.8.8.8/mcp", toolName: "list_posts", riskLevel: "read",
+    });
+    await db.insert(toolCatalogEntries).values({
+      ...catalogEntry, id: randomUUID(), name: `list_channels-${randomUUID()}`, toolName: "list_channels",
+      title: "List channels", versionHash: randomUUID(),
+    });
+    await allowAllToolsForAgent(db, company.id, agent.id);
+    const gateway = createTestToolGatewayService(db, {
+      remoteHttpRequest: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { id?: unknown; method?: string; params?: { name?: string } };
+        if (body.method === "tools/call" && body.params?.name === "list_posts") {
+          return Response.json({ error: "insufficient_scope" }, {
+            status: 403, headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="insights:read"' },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id ?? null, result: { content: [{ type: "text", text: "channels" }] } });
+      },
+    });
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+    const remoteTools = async () => (await gateway.listToolsForSession(session.token))
+      .filter((entry) => entry.providerType === "mcp_remote_http");
+    const before = await remoteTools();
+    const posts = before.find((entry) => entry.name.endsWith(":list-posts"))!;
+    const channels = before.find((entry) => entry.name.endsWith(":list-channels"))!;
+    expect(posts).toBeTruthy();
+    expect(channels).toBeTruthy();
+
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: posts.name, parameters: { key: "k", value: "v" } }))
+      .rejects.toMatchObject({ status: 403, reasonCode: "oauth_insufficient_scope", message: expect.stringContaining("Reconnect") });
+    // The reconnect signal stays on the connection for the UI...
+    const [flagged] = await db.select().from(toolConnections).where(eq(toolConnections.id, connection.id));
+    expect(flagged!.healthStatus).toBe("degraded");
+    // ...but the catalog is not hidden and a tool the grant covers still runs.
+    expect((await remoteTools()).map((entry) => entry.name)).toEqual(expect.arrayContaining([posts.name, channels.name]));
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: channels.name, parameters: { key: "k", value: "v" } }))
+      .resolves.toMatchObject({ status: "completed" });
+    // The failing tool still fails with the scope error, not tool_not_found.
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: posts.name, parameters: { key: "k", value: "v" } }))
+      .rejects.toMatchObject({ reasonCode: "oauth_insufficient_scope" });
+  });
+
+  it("hides a connection whose health was degraded for a reason other than a missing scope", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const { connection } = await createRemoteMcpTool(db, company.id, { url: "https://8.8.8.8/mcp", healthStatus: "degraded" });
+    await db.update(toolConnections).set({ healthMessage: "AWS credentials could not be prepared. Try again." })
+      .where(eq(toolConnections.id, connection.id));
+    await allowAllToolsForAgent(db, company.id, agent.id);
+    const gateway = createTestToolGatewayService(db, {});
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+    expect((await gateway.listToolsForSession(session.token)).filter((entry) => entry.providerType === "mcp_remote_http")).toEqual([]);
+  });
+
   it("uses the responsible user's identity directly and requires delegation only without one", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
