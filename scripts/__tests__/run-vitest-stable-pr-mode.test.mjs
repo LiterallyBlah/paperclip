@@ -11,7 +11,7 @@ import {
   resolveServerParallelWorkers,
   resolveWorkspaceParallelWorkers,
 } from "../ci/vitest-workers.mjs";
-import { partitionWorkspaceProjects, selectWorkspaceProjectsShard } from "../ci/workspaces-b-shard.mjs";
+import { partitionWorkspaceProjects, selectWorkspaceProjectsShard, WORKSPACES_B_PROJECT_DURATIONS_MS } from "../ci/workspaces-b-shard.mjs";
 import { discoverWorkspacePackagePaths, ensureAllWorkspaceLinksCurrent } from "../ensure-workspace-package-links.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -307,8 +307,20 @@ test("general-workspaces-b 2-shard split partitions projects cleanly without Vit
 
   assert.equal(shard0.workspacesVitestShard, null);
   assert.equal(shard1.workspacesVitestShard, null);
-  assert.deepEqual(shard0.workspaceProjects, ["@paperclipai/adapter-utils"]);
-  assert.ok(shard1.workspaceProjects.length === unsharded.workspaceProjects.length - 1);
+  // adapter-utils dominates the lane, so it anchors shard 0 and every other
+  // heavy project lands on shard 1. Exact membership of the small packages
+  // depends on the weight table, so assert the balance rule instead of a
+  // fixed list (a new package must not break this test).
+  assert.ok(shard0.workspaceProjects.includes("@paperclipai/adapter-utils"));
+  assert.ok(!shard1.workspaceProjects.includes("@paperclipai/adapter-utils"));
+  for (const heavy of ["@paperclipai/plugin-daytona", "@paperclipai/adapter-claude-local", "@paperclipai/adapter-codex-local"]) {
+    assert.ok(shard1.workspaceProjects.includes(heavy), `${heavy} must share a shard with the other non-adapter-utils projects`);
+  }
+  const [w0, w1] = partitionWorkspaceProjects(unsharded.workspaceProjects, 2).map((s) => s.totalWeight);
+  assert.ok(Math.abs(w0 - w1) / Math.max(w0, w1) < 0.15, `2-shard weights must balance within 15% (got ${w0} vs ${w1})`);
+  for (const project of unsharded.workspaceProjects) {
+    assert.ok(project in WORKSPACES_B_PROJECT_DURATIONS_MS, `${project} has no measured weight in WORKSPACES_B_PROJECT_DURATIONS_MS`);
+  }
 
   const combined = [...shard0.workspaceProjects, ...shard1.workspaceProjects].sort();
   assert.deepEqual(combined, [...unsharded.workspaceProjects].sort(), "2-shard partition must cover every project exactly once");
