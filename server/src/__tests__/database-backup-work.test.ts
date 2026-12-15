@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { installDatabaseWorkSignals } from "../../../packages/db/src/work-signals.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
-import { registerDatabaseBackupWork } from "../services/database-backup-work.js";
+import { initialDatabaseBackupAt, registerDatabaseBackupWork } from "../services/database-backup-work.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 
 const coordinators: ReturnType<typeof createDeliveryWorkCoordinator>[] = [];
@@ -151,5 +151,78 @@ describe("automatic database backup scheduling", () => {
     await vi.advanceTimersByTimeAsync(intervalMs);
     expect(next.run).toHaveBeenCalledOnce();
     expect(s.run).not.toHaveBeenCalled();
+  });
+});
+
+describe("automatic database backup schedule anchored to the newest backup", () => {
+  const day = 24 * 60 * 60 * 1000;
+  const hour = 60 * 60 * 1000;
+  const startupDelayMs = 60_000;
+
+  it("a restart 23 h after the newest backup runs at its mtime + 24 h, not now + 24 h", async () => {
+    const s = setup(), now = Date.now();
+    const newest = now - 23 * hour;
+    await registerDatabaseBackupWork(s.coordinator, {
+      intervalMs: day, run: s.run, startupDelayMs, newestBackupAt: () => newest,
+    }).ready;
+    expect(s.coordinator.nextWakeAt()).toBe(newest + day);
+    await vi.advanceTimersByTimeAsync(hour - 1);
+    expect(s.run).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s.run).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["30 h old", (now: number) => now - 30 * hour],
+    ["missing", () => null],
+  ])("runs shortly after start when the newest backup is %s", async (_label, newestFor) => {
+    const s = setup(), now = Date.now();
+    const newest = newestFor(now);
+    await registerDatabaseBackupWork(s.coordinator, {
+      intervalMs: day, run: s.run, startupDelayMs, newestBackupAt: () => newest,
+    }).ready;
+    expect(s.coordinator.nextWakeAt()).toBe(now + startupDelayMs);
+    await vi.advanceTimersByTimeAsync(startupDelayMs);
+    expect(s.run).toHaveBeenCalledOnce();
+    expect(s.coordinator.nextWakeAt()).toBe(now + startupDelayMs + day);
+  });
+
+  it("an unreadable backup directory is treated as no backup", async () => {
+    const s = setup(), now = Date.now();
+    await registerDatabaseBackupWork(s.coordinator, {
+      intervalMs: day, run: s.run, startupDelayMs, newestBackupAt: () => { throw new Error("EACCES"); },
+    }).ready;
+    expect(s.coordinator.nextWakeAt()).toBe(now + startupDelayMs);
+  });
+
+  it("a newest backup with a future mtime does not push the schedule out", () => {
+    const now = Date.now();
+    expect(initialDatabaseBackupAt(now, day, now + 5 * day, startupDelayMs)).toBe(now + day);
+  });
+
+  it("restarts every 12 h still give one backup per 24 h", async () => {
+    let s = setup();
+    const start = Date.now();
+    let newest: number | null = start - 23 * hour;
+    const runTimes: number[] = [];
+    for (let restart = 0; restart < 6; restart++) {
+      if (restart > 0) {
+        const t = Date.now();
+        s = setup();
+        vi.setSystemTime(t);
+      }
+      s.run.mockImplementation(async () => {
+        newest = Date.now();
+        runTimes.push(newest);
+        return {};
+      });
+      await registerDatabaseBackupWork(s.coordinator, {
+        intervalMs: day, run: s.run, startupDelayMs, newestBackupAt: () => newest,
+      }).ready;
+      await vi.advanceTimersByTimeAsync(12 * hour);
+      await s.coordinator.stop();
+    }
+    expect(Date.now() - start).toBe(72 * hour);
+    expect(runTimes).toEqual([start + hour, start + 25 * hour, start + 49 * hour]);
   });
 });

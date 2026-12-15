@@ -130,15 +130,22 @@ function monthlyRetentionCutoff(nowMs: number, monthlyMonths: number): number {
  * - Daily tier: keep ALL backups from the last `dailyDays` days
  * - Weekly tier: keep the NEWEST backup per calendar week for `weeklyWeeks` weeks
  * - Monthly tier: keep the NEWEST backup per calendar month for `monthlyMonths` months
+ *   (`monthlyMonths: 0` disables the monthly tier)
  * - Everything else is deleted
  */
-function pruneOldBackups(backupDir: string, retention: BackupRetentionPolicy, filenamePrefix: string): number {
+export function pruneOldBackups(
+  backupDir: string,
+  retention: BackupRetentionPolicy,
+  filenamePrefix: string,
+  now: number = Date.now(),
+): number {
   if (!existsSync(backupDir)) return 0;
 
-  const now = Date.now();
   const dailyCutoff = now - Math.max(1, retention.dailyDays) * 24 * 60 * 60 * 1000;
   const weeklyCutoff = now - Math.max(1, retention.weeklyWeeks) * 7 * 24 * 60 * 60 * 1000;
-  const monthlyCutoff = monthlyRetentionCutoff(now, retention.monthlyMonths);
+  const monthlyCutoff = retention.monthlyMonths > 0
+    ? monthlyRetentionCutoff(now, retention.monthlyMonths)
+    : Number.POSITIVE_INFINITY;
 
   type BackupEntry = { name: string; fullPath: string; mtimeMs: number };
   const entries: BackupEntry[] = [];
@@ -233,6 +240,28 @@ function removeFileQuietly(filePath: string): void {
   } catch {
     // Preserve the original backup failure if cleanup also fails.
   }
+}
+
+/**
+ * Modification time of the newest finished backup archive for the prefix, or
+ * null when there is none. `.partial` files from an unfinished run are
+ * ignored. Used to anchor the automatic backup schedule across restarts.
+ */
+export function newestFinishedBackupMtimeMs(backupDir: string, filenamePrefix = "paperclip"): number | null {
+  if (!existsSync(backupDir)) return null;
+  let newest: number | null = null;
+  for (const name of readdirSync(backupDir)) {
+    if (!name.startsWith(`${filenamePrefix}-`)) continue;
+    if (!name.endsWith(".sql.gz") && !name.endsWith(".sql")) continue;
+    try {
+      const stat = statSync(resolve(backupDir, name));
+      if (!stat.isFile()) continue;
+      if (newest === null || stat.mtimeMs > newest) newest = stat.mtimeMs;
+    } catch {
+      // Removed concurrently by pruning; skip.
+    }
+  }
+  return newest;
 }
 
 /**

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  backupRetentionPolicySchema,
   instanceExperimentalSettingsSchema,
   patchInstanceExperimentalSettingsSchema,
   instanceExperimentalSettingsWithManagedSchema,
@@ -220,5 +221,16 @@ describe("instance experimental settings validators", () => {
     ).toEqual({
       enableApps: true,
     });
+  });
+});
+
+describe("backupRetentionPolicySchema", () => {
+  it("accepts monthlyMonths 0 to disable the monthly tier", () => {
+    expect(backupRetentionPolicySchema.parse({ dailyDays: 3, weeklyWeeks: 1, monthlyMonths: 0 }))
+      .toEqual({ dailyDays: 3, weeklyWeeks: 1, monthlyMonths: 0 });
+  });
+
+  it("still rejects values outside the presets", () => {
+    expect(backupRetentionPolicySchema.safeParse({ dailyDays: 3, weeklyWeeks: 1, monthlyMonths: 2 }).success).toBe(false);
   });
 });

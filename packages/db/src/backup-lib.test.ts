@@ -8,6 +8,8 @@ import {
   cleanupStalePartialBackups,
   createBufferedTextFileWriter,
   createGzipTextFileWriter,
+  newestFinishedBackupMtimeMs,
+  pruneOldBackups,
   runDatabaseBackup,
   runDatabaseRestore,
 } from "./backup-lib.js";
@@ -170,6 +172,68 @@ describe("cleanupStalePartialBackups", () => {
       path.basename(fresh),
     ].sort());
     expect(cleanupStalePartialBackups(path.join(dir, "missing"), 0)).toBe(0);
+  });
+});
+
+describe("pruneOldBackups", () => {
+  const day = 24 * 60 * 60 * 1000;
+  const now = Date.parse("2026-12-12T12:00:00Z");
+
+  function seedDailyBackups(dir: string, count: number): string[] {
+    const names: string[] = [];
+    for (let k = 0; k < count; k++) {
+      const at = new Date(now - k * day - 60 * 60 * 1000);
+      const name = `paperclip-day${String(k).padStart(2, "0")}.sql.gz`;
+      fs.writeFileSync(path.join(dir, name), "x");
+      fs.utimesSync(path.join(dir, name), at, at);
+      names.push(name);
+    }
+    return names;
+  }
+
+  it("3 daily + 1 weekly + monthly 0 keeps the last 3 days and the newest per week inside 7 days", () => {
+    const dir = createTempDir("paperclip-prune-3-1-0-");
+    const names = seedDailyBackups(dir, 40);
+    const partial = "paperclip-day99.sql.gz.partial";
+    fs.writeFileSync(path.join(dir, partial), "x");
+    fs.utimesSync(path.join(dir, partial), new Date(0), new Date(0));
+    const deleted = pruneOldBackups(dir, { dailyDays: 3, weeklyWeeks: 1, monthlyMonths: 0 }, "paperclip", now);
+    // Days 0-2 are inside the daily tier. Day 3 (Wed 9 Dec) is the newest of
+    // ISO week 50 and day 6 (Sun 6 Dec) the newest of week 49 inside 7 days.
+    const kept = [names[0], names[1], names[2], names[3], names[6], partial];
+    expect(fs.readdirSync(dir).sort()).toEqual(kept.sort());
+    expect(deleted).toBe(40 - 5);
+  });
+
+  it("monthly 1 still keeps one older backup per month", () => {
+    const dir = createTempDir("paperclip-prune-3-1-1-");
+    const names = seedDailyBackups(dir, 40);
+    pruneOldBackups(dir, { dailyDays: 3, weeklyWeeks: 1, monthlyMonths: 1 }, "paperclip", now);
+    const remaining = fs.readdirSync(dir);
+    expect(remaining).toContain(names[7]);
+    expect(remaining).toContain(names[12]);
+    expect(remaining).not.toContain(names[39]);
+  });
+});
+
+describe("newestFinishedBackupMtimeMs", () => {
+  it("returns the newest finished archive and ignores partials and other prefixes", () => {
+    const dir = createTempDir("paperclip-newest-");
+    const files: Array<[string, number]> = [
+      ["paperclip-a.sql.gz", 1_000_000],
+      ["paperclip-b.sql.gz", 3_000_000],
+      ["paperclip-c.sql.gz.partial", 9_000_000],
+      ["other-d.sql.gz", 8_000_000],
+    ];
+    for (const [name, ms] of files) {
+      fs.writeFileSync(path.join(dir, name), "x");
+      fs.utimesSync(path.join(dir, name), new Date(ms), new Date(ms));
+    }
+    expect(newestFinishedBackupMtimeMs(dir, "paperclip")).toBe(3_000_000);
+    expect(newestFinishedBackupMtimeMs(path.join(dir, "missing"), "paperclip")).toBeNull();
+    fs.rmSync(path.join(dir, "paperclip-a.sql.gz"));
+    fs.rmSync(path.join(dir, "paperclip-b.sql.gz"));
+    expect(newestFinishedBackupMtimeMs(dir, "paperclip")).toBeNull();
   });
 });
 
