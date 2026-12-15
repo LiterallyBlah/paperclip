@@ -4646,7 +4646,7 @@ export function heartbeatService(
           ...(options.trigger ? { trigger: options.trigger } : {}) });
       }
     }
-    return blocker ?? agentExecutionStopBlocker(db, agentIds);
+    return blocker ?? agentExecutionStopBlocker(db, agentIds, { purpose: options.purpose });
   }
 
   async function stopInvocationsForAgents(agentIds: string[], reason: string, options: StopInvocationOptions = {}) {
