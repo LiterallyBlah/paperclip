@@ -76,7 +76,7 @@ describe("Muse local browser login", () => {
     const retry = vi.fn();
     const container = await render(<LocalProviderLoginInstructions adapterType="muse_local" login={{ isolated: true, preparing: false, status: "sign_in_required", error: "Muse approval expired", retry }} />);
     expect(container.querySelector('[role="alert"]')?.textContent).toBe("Muse approval expired");
-    const restart = [...container.querySelectorAll("button")].find(button => button.textContent === "Start sign-in again")!;
+    const restart = [...container.querySelectorAll("button")].find(button => button.textContent === "Restart sign-in")!;
     await act(() => restart.click());
     expect(retry).toHaveBeenCalledOnce();
     expect(container.textContent).not.toMatch(/Codex CLI|Run this in a terminal/);

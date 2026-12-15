@@ -771,7 +771,9 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
       // Verify specific edge-case items made it into (or were excluded from) both views.
       const feedSubjectIds = new Set(feed.items.map((item) => item.subject.id));
       expect(feedSubjectIds.has(activeQuestionId)).toBe(true);
-      expect(feedSubjectIds.has(historicalQuestionId)).toBe(false);
+      // Fork BLA-7926 (#121): a pending question nobody answered stays in the
+      // inbox after a later user comment; only deferral removes it.
+      expect(feedSubjectIds.has(historicalQuestionId)).toBe(true);
       expect(feedSubjectIds.has(archivedReviewId)).toBe(false);
       expect(feedSubjectIds.has(snoozedReviewId)).toBe(false);
       expect(feedSubjectIds.has(idleSlackReviewId)).toBe(false);

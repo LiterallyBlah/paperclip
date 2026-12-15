@@ -15,6 +15,8 @@ const stub = `
     return { backupFile: "test.sql.gz", sizeBytes: 24, prunedCount: 0 };
   }
   export function formatDatabaseBackupResult(result) { return result.backupFile; }
+  // Fork RR1 isolation (f1d7d118b): db-backup.ts also imports the embedded password helper.
+  export function embeddedPostgresPasswordUri() { return "paperclip"; }
 `;
 registerHooks({
   resolve(specifier, context, nextResolve) {

@@ -109,6 +109,9 @@ describeEmbeddedPostgres("task watchdog reconciliation", () => {
       issueNumber,
       parentId: overrides.parentId,
       createdAt: new Date(Date.now() - 60 * 60 * 1000),
+      // Fork BLA-10426/#139: a subtree updated inside the 15 s hand-off settle
+      // window is "settling", not stopped; seed settled fixtures.
+      updatedAt: new Date(Date.now() - 60 * 60 * 1000),
     });
     return id;
   }
@@ -148,7 +151,7 @@ describeEmbeddedPostgres("task watchdog reconciliation", () => {
       status: "done", assigneeAgentId: null, assigneeUserId: "watchdog-reviewer",
     }).where(eq(issues.id, first!.watchdogIssueId!));
     await service.reconcileTaskWatchdogs({ companyId });
-    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, childId));
+    await db.update(issues).set({ status: "blocked", updatedAt: new Date(Date.now() - 60 * 60 * 1000) }).where(eq(issues.id, childId));
 
     expect(await service.reconcileTaskWatchdogs({ companyId })).toMatchObject({ triggered: 1 });
     const [reopened] = await db.select().from(issues).where(eq(issues.id, first!.watchdogIssueId!));

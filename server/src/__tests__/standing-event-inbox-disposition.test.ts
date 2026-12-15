@@ -5,6 +5,7 @@ import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueR
 import { recoveryService } from "../services/recovery/service.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { LEGACY_DISPOSITION_SUPPRESSION_KEY } from "../services/legacy-execution-recovery.js";
+import { DISPOSITION_REPAIR_MAX_ATTEMPTS } from "../services/recovery/disposition-repair.js";
 
 const INBOX_POLICY = { mode: "normal", commentRequired: true, stages: [], standingEventInbox: true };
 
@@ -41,16 +42,25 @@ describe("standing event inbox disposition", () => {
       const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand", status: "succeeded", runtimeMode: "legacy", contextSnapshot: { issueId, wakeReason: "issue_commented", ...context }, livenessState: "advanced", finishedAt: new Date() }).returning();
       return run;
     }
-    /** Drives the unmarked base loop to exhaustion: two repair attempts, then board escalation. */
+    /**
+     * Drives the unmarked base loop to exhaustion: repair attempts until the
+     * budget runs out, then board escalation. Upstream v2026.1214.0 gives a new
+     * episode DISPOSITION_REPAIR_MAX_ATTEMPTS (5) instead of the legacy cap (2).
+     */
     async function exhaust() {
       expect(await recovery().reconcileLegacyContinuation(runId)).toBe("queued");
       const first = (await runs()).find(r => r.id !== runId)!;
       await finish(first);
-      expect(await recovery().reconcileLegacyContinuation(first.id)).toBe("queued");
-      const second = (await runs()).find(r => r.status === "scheduled_retry")!;
-      await finish(second);
-      expect(await recovery().reconcileLegacyContinuation(second.id)).toBe("escalated");
-      return { first, second };
+      let last = first;
+      for (let attempt = 2; attempt <= DISPOSITION_REPAIR_MAX_ATTEMPTS + 1; attempt += 1) {
+        const outcome = await recovery().reconcileLegacyContinuation(last.id);
+        if (outcome === "escalated") return { first, second: last };
+        expect(outcome).toBe("queued");
+        const next = (await runs()).find(r => r.status === "scheduled_retry" || r.status === "queued")!;
+        await finish(next);
+        last = next;
+      }
+      throw new Error("repair loop did not escalate within its budget");
     }
     return { companyId, agentId, issueId, runId, recovery, runs, wakes, actions, issue, mark, finish, quietRun, exhaust };
   }
@@ -60,7 +70,7 @@ describe("standing event inbox disposition", () => {
     await f.exhaust();
     expect((await f.issue()).status).toBe("blocked");
     const escalated = (await f.actions()).find(a => a.status === "escalated" || a.status === "active")!;
-    expect(escalated).toMatchObject({ kind: "deliberate_wait_without_target", ownerType: "board", attemptCount: 2 });
+    expect(escalated).toMatchObject({ kind: "deliberate_wait_without_target", ownerType: "board", attemptCount: DISPOSITION_REPAIR_MAX_ATTEMPTS });
     // The exhausted escalation is settled and the inbox goes back to
     // in_progress; the next delivered notice produces another quiet run.
     await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() }).where(eq(issueRecoveryActions.id, escalated.id));
