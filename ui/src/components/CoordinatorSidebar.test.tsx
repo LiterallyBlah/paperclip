@@ -360,8 +360,11 @@ describe("Coordinator collection reads", () => {
   it("keeps a newer resolved count when returning to a cached navigation summary", async () => {
     const key = coordinatorAttentionSummaryQueryKey("company", "reviewer");
     client.setQueryDefaults(key, { staleTime: Infinity });
-    client.setQueryData(key, summary([pending("old")]), { updatedAt: 1 });
-    client.setQueryData(coordinatorAttentionQueryKey("company", "reviewer", "mine"), feed([]), { updatedAt: 2 });
+    // Upstream #23946 gives the summary read its own off-surface staleTime, so
+    // the cached summary must be fresh for the read to be skipped.
+    const now = Date.now();
+    client.setQueryData(key, summary([pending("old")]), { updatedAt: now - 1 });
+    client.setQueryData(coordinatorAttentionQueryKey("company", "reviewer", "mine"), feed([]), { updatedAt: now });
     await renderSidebar();
     expect(decisionLink().querySelector('[data-slot="badge"]')).toBeNull();
     expect(fixture.summary).not.toHaveBeenCalled();

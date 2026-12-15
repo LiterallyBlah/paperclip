@@ -233,12 +233,25 @@ describeEmbeddedPostgres("execution stage participant guard (routes, real databa
     await expectRefused(userHeld, userHeld.as.agent("manager"), "user-held/policy_cleared(manager)", null, "policy_cleared");
   });
 
-  it("allows the board, the participant user, the participant agent and its manager", async () => {
+  it("allows the board and the participant user; upstream #17503 locks stage removal for agents", async () => {
+    // Upstream v2026.1214.0 #17503: only the board may remove execution-policy
+    // stages. It supersedes BLA-1616's participant-agent and manager allowance.
+    for (const [label, actorApp] of [
+      ["participant agent", (s: Seeded) => s.as.agent("reviewer")],
+      ["manager of participant agent", (s: Seeded) => s.as.agent("manager")],
+    ] as const) {
+      const s = await seed({ holder: "agent" });
+      const before = await readIssue(s);
+      const res = await request(actorApp(s)).patch(`/api/issues/${s.issueId}`).send({ executionPolicy: null });
+      expect(res.status, `${label}: ${JSON.stringify(res.body)}`).toBe(403);
+      expect(res.body.code, label).toBe("execution_stage_removal_locked");
+      const after = await readIssue(s);
+      expect(after.executionPolicy, label).toEqual(before.executionPolicy);
+      expect(after.executionState, label).toEqual(before.executionState);
+    }
     const cases: Array<[string, (s: Seeded) => express.Express, "user" | "agent"]> = [
       ["board", (s) => s.as.board(), "user"],
       ["participant user", (s) => s.as.reviewerUser(), "user"],
-      ["participant agent", (s) => s.as.agent("reviewer"), "agent"],
-      ["manager of participant agent", (s) => s.as.agent("manager"), "agent"],
     ];
     for (const [label, actorApp, holder] of cases) {
       const s = await seed({ holder });

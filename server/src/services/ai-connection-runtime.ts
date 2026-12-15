@@ -57,7 +57,7 @@ export const AI_AUTH_ENV_KEYS = [
   "COPILOT_GITHUB_TOKEN",
   "PAPERCLIP_AI_PROVIDER_KEY", "PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_CODEX_PROVIDERS",
   "PAPERCLIP_OPENROUTER_PROXY_URL", "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
-  "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI",
+  "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI",
   "GEMINI_HOME", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_ACCESS_TOKEN", "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
   "HERMES_HOME", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
   "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL",
@@ -73,6 +73,8 @@ export const AI_AUTH_ENV_KEYS = [
   "META_API_KEY",
   "MUSE_API_KEY",
   "MUSE_AUTH_PATH",
+  "GROQ_API_KEY",
+  "OPENCODE_API_KEY",
   "CODEX_HOME",
   "GROK_HOME",
   "CLAUDE_CONFIG_DIR",
@@ -97,6 +99,9 @@ export const AI_CREDENTIAL_ENV_KEYS: ReadonlySet<string> = new Set([
   "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
   "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
   "CODEX_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "GROK_API_KEY", "OPENCODE_AUTH_JSON",
+  // v2026.1214.0 (#23387) credential keys, plus fork/pre-existing token keys that were masked by name only.
+  "GOOGLE_GENERATIVE_AI_API_KEY", "GROQ_API_KEY", "OPENCODE_API_KEY",
+  "META_API_KEY", "MUSE_API_KEY", "GOOGLE_CLOUD_ACCESS_TOKEN", "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
 ]);
 export const AI_CONFIG_ENV_KEYS: readonly string[] = AI_AUTH_ENV_KEYS.filter((key) => !AI_CREDENTIAL_ENV_KEYS.has(key));
 export function stripAiAuthBindings(env: unknown): Record<string, unknown> {
@@ -173,10 +178,21 @@ while :; do
   for relative in "$@"; do
     file="$directory/$relative"
     if test -f "$file"; then
-      grep -Eq "$pattern" "$file"
-      result=$?
-      if test "$result" -eq 0; then exit 42; fi
-      if test "$result" -ne 1; then exit 43; fi
+      if test "$relative" = ".codex/config.toml"; then
+        awk -v pattern="$pattern" '
+          /^[[:space:]]*#/ { next }
+          $0 ~ pattern { found=1 }
+          END { if (found) exit 42 }
+        ' "$file"
+        result=$?
+        if test "$result" -eq 42; then exit 42; fi
+        if test "$result" -ne 0; then exit 43; fi
+      else
+        grep -Eq "$pattern" "$file"
+        result=$?
+        if test "$result" -eq 0; then exit 42; fi
+        if test "$result" -ne 1; then exit 43; fi
+      fi
     fi
   done
   parent=$(dirname "$directory")
@@ -210,9 +226,12 @@ done`,
     for (const relative of files) {
       try {
         const content = await readFile(path.join(directory, relative), "utf8");
+        const inspected = relative === ".codex/config.toml"
+          ? content.split(/\r?\n/).filter(line => !/^\s*#/.test(line)).join("\n")
+          : content;
         if (
           /apiKeyHelper|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|model_provider\s*=|env_key\s*=|experimental_bearer_token|cli_auth_credentials_store/.test(
-            content,
+            inspected,
           )
         ) {
           throw projectAuthConflict([relative]);
@@ -331,7 +350,7 @@ export async function prepareManagedAiRuntime(
         `paperclip-ai-${input.companyId}-${selection.grant.id}-`,
       ),
     );
-    if (harness === "antigravity_runtime") home = await realpath(home);
+    home = await realpath(home);
     const providerHome = path.join(home, "provider");
     await mkdir(providerHome, { mode: 0o700 });
     // BLA-433 (B2): server-written binding marker. The isolated launcher hands
@@ -385,6 +404,11 @@ export async function prepareManagedAiRuntime(
       env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
         provider: { openrouter: { options: { apiKey: value, headers: OPENROUTER_ATTRIBUTION_HEADERS } } },
       });
+      env.OPENCODE_DISABLE_PROJECT_CONFIG = "true";
+    } else if (!routing && harness === "opencode_local" && selection.attribution.method === "api_key") {
+      if (input.binding.provider === "google") {
+        env.GOOGLE_GENERATIVE_AI_API_KEY = value;
+      }
       env.OPENCODE_DISABLE_PROJECT_CONFIG = "true";
     }
     if (input.binding.provider === "muse" && selection.attribution.method === "subscription") {

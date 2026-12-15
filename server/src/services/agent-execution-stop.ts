@@ -8,13 +8,23 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
 import { isSettledLegacyStartupCancellation } from "./legacy-startup-cancellation.js";
 import { isAdministrativelyReconciledStop } from "./administrative-stop-reconciliation.js";
+import { isSshLeaseAwaitingRemoteProof, leaseBlocksAsUnreleased } from "./ssh-remote-stop-proof.js";
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
 export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
   return (await agentExecutionStopBlocker(db, agentIds)) === null;
 }
 
-export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Promise<string | null> {
+export type AgentExecutionStopPurpose = "pause" | "stop";
+
+/**
+ * `pause`: a paused agent admits no runs, so an SSH lease of a terminal run
+ * that only lacks remote-stop evidence does not hold the pause (BLA-10627).
+ * The local ssh client must still be gone. Resume settles that evidence
+ * (`settleSshRemoteStopProof`) before the agent admits runs again.
+ */
+export async function agentExecutionStopBlocker(db: Db, agentIds: string[],
+  options: { purpose?: AgentExecutionStopPurpose } = {}): Promise<string | null> {
   if (!agentIds.length) return null;
   const runs = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
   const runIds = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
@@ -24,7 +34,10 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
   ));
   const deferred = leases.find(lease => lease.status === "active" && readLeaseReleaseDeferral(lease.metadata));
   if (deferred) return `environment_lease_release_deferred:${readLeaseReleaseDeferral(deferred.metadata)!.reason}`;
-  if (leases.some(lease => (!lease.releasedAt && !(lease.status === "retained" && lease.cleanupStatus === "success")) || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed")) return "environment_lease_unreleased";
+  const pauseDeferredSsh = new Set(options.purpose === "pause"
+    ? leases.filter(lease => isSshLeaseAwaitingRemoteProof(lease, runs.find(run => run.id === lease.heartbeatRunId))).map(lease => lease.id)
+    : []);
+  if (leases.some(lease => !pauseDeferredSsh.has(lease.id) && leaseBlocksAsUnreleased(lease))) return "environment_lease_unreleased";
   const coordinators = await db.select().from(nativeRunFinalizations)
     .where(inArray(nativeRunFinalizations.runId, runIds));
   const now = new Date();
@@ -45,7 +58,10 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     if (!["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return "run_not_terminal";
     if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()) return "run_controller_lease_held";
     const runLeases = leases.filter(lease => lease.heartbeatRunId === run.id);
-    if (runLeases.some(lease => lease.provider && lease.provider !== "local")) {
+    const remoteLeases = runLeases.filter(lease => lease.provider && lease.provider !== "local");
+    const sshPauseDeferred = remoteLeases.every(lease => lease.provider === "ssh")
+      && remoteLeases.some(lease => pauseDeferredSsh.has(lease.id));
+    if (runLeases.some(lease => lease.provider && lease.provider !== "local") && !sshPauseDeferred) {
       if (run.status === "cancelled" && !runLeases.every(hasRemoteTerminationReceipt)) return "remote_stop_unconfirmed";
       continue;
     }
@@ -59,6 +75,8 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
       }
     }
     if (processAlive || groupAlive) return "run_process_alive";
+    // The local ssh client is gone; remote evidence is settled on resume.
+    if (sshPauseDeferred) continue;
     if (run.status !== "cancelled" || !run.startedAt) continue;
     if (run.runtimeMode === "native" && !run.processPid && !run.processGroupId &&
         !await hasNativeLocalProcessStop(db, run.companyId, run.id) &&

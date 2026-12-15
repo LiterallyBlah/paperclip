@@ -104,6 +104,7 @@ export async function deliverAgentUnblockNotification(input: {
     contextSnapshot: { wakeReason: "issue_unblock_requested"; issueId: string; taskId: string };
   }) => Promise<unknown>;
   markNotified: (notifiedAt: Date) => Promise<unknown>;
+  onError: (error: unknown) => Promise<unknown>;
   now?: () => Date;
   /** The agent that made the change. It is never woken for its own hand-back. */
   actorAgentId?: string | null;
@@ -128,46 +129,58 @@ export async function deliverAgentUnblockNotification(input: {
   if (owner === "board" || (owner && !("agentId" in owner))) return false;
   if (!owner || (input.actorAgentId && owner.agentId === input.actorAgentId)) {
     if (!input.listHandBackOwners || !input.handBackWakeup) return false;
-    let candidates = await input.listHandBackOwners();
-    if (!owner && input.listLiveIssueIds) {
-      // BLA-6807: a blocker that is already running, or has a wake or retry
-      // queued, is not stalled, so its owner has nothing to do yet. With no
-      // stalled blocker, nobody is woken and the task is not marked notified.
-      const blockerIds = [...new Set(candidates.filter(c => c.relation === "blocker").map(c => c.issueId))];
-      let live: Set<string> | null = new Set<string>();
-      if (blockerIds.length) live = await input.listLiveIssueIds(blockerIds).catch(() => null);
-      if (!live) return false;
-      candidates = candidates.filter(c => c.relation !== "blocker" || !live.has(c.issueId));
+    // Upstream #20425: the issue update has committed; a failed wake or marker
+    // write costs only this notification, never the PATCH result.
+    try {
+      let candidates = await input.listHandBackOwners();
+      if (!owner && input.listLiveIssueIds) {
+        // BLA-6807: a blocker that is already running, or has a wake or retry
+        // queued, is not stalled, so its owner has nothing to do yet. With no
+        // stalled blocker, nobody is woken and the task is not marked notified.
+        const blockerIds = [...new Set(candidates.filter(c => c.relation === "blocker").map(c => c.issueId))];
+        let live: Set<string> | null = new Set<string>();
+        if (blockerIds.length) live = await input.listLiveIssueIds(blockerIds).catch(() => null);
+        if (!live) return false;
+        candidates = candidates.filter(c => c.relation !== "blocker" || !live.has(c.issueId));
+      }
+      const targets = pickBlockedHandBackOwners({ actorAgentId: input.actorAgentId,
+        selfOwnedDescriptor: Boolean(owner), candidates });
+      const blockedTransitionAt = issue.blockedTransitionAt.toISOString();
+      for (const target of targets) {
+        await input.handBackWakeup(target.agentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: ISSUE_BLOCKER_HANDBACK_WAKE_REASON,
+          idempotencyKey: `${ISSUE_BLOCKER_HANDBACK_WAKE_REASON}:${target.issueId}:${issue.id}:${blockedTransitionAt}`,
+          requestedByActorType: "system",
+          requestedByActorId: ISSUE_BLOCKER_HANDBACK_ACTOR_ID,
+          payload: { issueId: target.issueId, blockedIssueId: issue.id, action: issue.unblockDescriptor?.action ?? null },
+          contextSnapshot: { wakeReason: ISSUE_BLOCKER_HANDBACK_WAKE_REASON, issueId: target.issueId, taskId: target.issueId,
+            blockerHandback: { blockedIssueId: issue.id, blockedTransitionAt, relation: target.relation } },
+        });
+      }
+      if (!targets.length) return false;
+      await input.markNotified((input.now ?? (() => new Date()))());
+      return true;
+    } catch (error) {
+      await input.onError(error);
+      return false;
     }
-    const targets = pickBlockedHandBackOwners({ actorAgentId: input.actorAgentId,
-      selfOwnedDescriptor: Boolean(owner), candidates });
-    const blockedTransitionAt = issue.blockedTransitionAt.toISOString();
-    for (const target of targets) {
-      await input.handBackWakeup(target.agentId, {
-        source: "automation",
-        triggerDetail: "system",
-        reason: ISSUE_BLOCKER_HANDBACK_WAKE_REASON,
-        idempotencyKey: `${ISSUE_BLOCKER_HANDBACK_WAKE_REASON}:${target.issueId}:${issue.id}:${blockedTransitionAt}`,
-        requestedByActorType: "system",
-        requestedByActorId: ISSUE_BLOCKER_HANDBACK_ACTOR_ID,
-        payload: { issueId: target.issueId, blockedIssueId: issue.id, action: issue.unblockDescriptor?.action ?? null },
-        contextSnapshot: { wakeReason: ISSUE_BLOCKER_HANDBACK_WAKE_REASON, issueId: target.issueId, taskId: target.issueId,
-          blockerHandback: { blockedIssueId: issue.id, blockedTransitionAt, relation: target.relation } },
-      });
-    }
-    if (!targets.length) return false;
-    await input.markNotified((input.now ?? (() => new Date()))());
-    return true;
   }
 
-  await input.wakeup(owner.agentId, {
-    source: "automation",
-    triggerDetail: "system",
-    reason: "issue_unblock_requested",
-    idempotencyKey: `issue-unblock:${issue.id}:${issue.blockedTransitionAt.toISOString()}`,
-    payload: { issueId: issue.id, action: issue.unblockDescriptor!.action },
-    contextSnapshot: { wakeReason: "issue_unblock_requested", issueId: issue.id, taskId: issue.id },
-  });
-  await input.markNotified((input.now ?? (() => new Date()))());
+  try {
+    await input.wakeup(owner.agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_unblock_requested",
+      idempotencyKey: `issue-unblock:${issue.id}:${issue.blockedTransitionAt.toISOString()}`,
+      payload: { issueId: issue.id, action: issue.unblockDescriptor!.action },
+      contextSnapshot: { wakeReason: "issue_unblock_requested", issueId: issue.id, taskId: issue.id },
+    });
+    await input.markNotified((input.now ?? (() => new Date()))());
+  } catch (error) {
+    await input.onError(error);
+    return false;
+  }
   return true;
 }

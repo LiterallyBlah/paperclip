@@ -1522,9 +1522,10 @@ function AskUserQuestionsCard({
             >
               {/* The eyebrow and the pick chip share one row; the prompt
                   (rendered Markdown, possibly with tables and code) uses the
-                  full card width below it. */}
-              <div className="flex items-start justify-between gap-3">
-                <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+                  full card width below it. The row wraps at narrow widths
+                  (upstream #23918). */}
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
                   Question {index + 1}
                 </div>
                 <TaskField
@@ -1562,7 +1563,7 @@ function AskUserQuestionsCard({
 
               <div className="mt-3 space-y-3">
                 <div
-                  className="grid gap-3"
+                  className="grid grid-cols-1 gap-3"
                   role={question.selectionMode === "single" ? "radiogroup" : "group"}
                   aria-labelledby={`${interaction.id}-${question.id}-prompt`}
                   aria-required={question.selectionMode === "single" && question.required ? true : undefined}
@@ -1663,6 +1664,7 @@ function AskUserQuestionsCard({
                   ) : null}
                 <Button
                   size="sm"
+                  data-wrap-label
                   disabled={!onSubmitInteractionAnswers || !canSubmit || working || cancelling}
                   onClick={() => void handleSubmit()}
                 >
@@ -3329,8 +3331,9 @@ function RequestConfirmationCard({
           {/* The card header no longer names the request, so its title is the
               ask and the prompt the one line under it. */}
           <CompactDecisionAsk><PromptText>{compactAsk}</PromptText></CompactDecisionAsk>
-          {compactAsk !== interaction.payload.prompt ? <div data-decision-note className="text-sm text-muted-foreground"><PromptText>{interaction.payload.prompt}</PromptText></div>
-            : <CompactDecisionNote note={compactDecisionNote(interaction, [interaction.payload.prompt, interaction.payload.detailsMarkdown])} />}
+          <CompactDecisionNote note={compactAsk !== interaction.payload.prompt
+            ? interaction.payload.prompt
+            : compactDecisionNote(interaction, [interaction.payload.prompt, interaction.payload.detailsMarkdown])} />
           <DecisionPanel>
             {!artifactRow && target && isDisplayableRequestConfirmationTarget(target) ? (
               <NeedsYouPanelRow icon={<FileText />} title={requestConfirmationTargetLabel(target)} meta={targetMeta} href={targetHref ?? undefined} />
@@ -4713,7 +4716,7 @@ function IssueThreadInteractionCardContent({
     // denial with the same audience the header states (PAP-17287).
     <InteractionAudienceContext.Provider value={audience}>
       <CompactArtifactRowContext.Provider value={compactDecision ? artifactRow : null}>
-      <div data-presentation={presentationVariant} className={compactDecision ? cn("coordinator-decision-content space-y-4", ANALYTICS_MASK_CLASS) : cn("rounded-lg border p-5 shadow-none", styles.shell, ANALYTICS_MASK_CLASS)}>
+      <div data-presentation={presentationVariant} className={compactDecision ? cn("coordinator-decision-content min-w-0 space-y-4 wrap-anywhere", ANALYTICS_MASK_CLASS) : cn("min-w-0 rounded-lg border p-5 shadow-none wrap-anywhere", styles.shell, ANALYTICS_MASK_CLASS)}>
         {compactDecision ? <>
           {!bodyNamesDecision ? <CompactDecisionAsk><PromptText>{compactTitle}</PromptText></CompactDecisionAsk> : null}
           {/* Questions and confirmations put the note under their ask (UI1). */}

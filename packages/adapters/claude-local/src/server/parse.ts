@@ -437,8 +437,6 @@ export function detectClaudeLoginRequired(input: {
   stderr: string;
 }): { requiresLogin: boolean; loginUrl: string | null } {
   const parsed = input.parsed ?? null;
-  const resultText = asString(parsed?.result, "").trim();
-
   // The login-prompt markers match only Claude's own failure output: the parsed
   // terminal fields (result, error, errors) and stderr of a failed result, or,
   // when there is no terminal result, stderr and the non-JSON stdout lines. Stream-json events
@@ -447,13 +445,27 @@ export function detectClaudeLoginRequired(input: {
   const failedResult = parsed !== null && claudeResultIndicatesAuthFailure(parsed);
   const successResult = parsed !== null && !failedResult &&
     asString(parsed.subtype, "").trim().toLowerCase() === "success";
+  // A turn-budget stop can carry the model's last answer in result. Keep that
+  // prose out of both auth scans, while retaining explicit provider errors (#17229).
+  const terminalText = failedResult
+    ? collectClaudeTerminalText(isClaudeMaxTurnsResult(parsed) ? { ...parsed, result: "" } : parsed)
+    : "";
+  const isPlainLine = (line: string) => {
+    try {
+      JSON.parse(line);
+      return false;
+    } catch {
+      return true;
+    }
+  };
   const stdoutLines = input.stdout.split(/\r?\n/);
   // At the capture cap the first line may be the tail of a cut record.
   if (input.stdout.length >= MAX_CAPTURE_BYTES) stdoutLines.shift();
-  const plainStdout = stdoutLines.filter((line) => !line.trim().startsWith("{"));
+  const plainStdout = stdoutLines.filter((line) => !line.trim().startsWith("{") && isPlainLine(line));
+  const stderrLines = input.stderr.split(/\r?\n/).filter(isPlainLine);
   const promptLines = (failedResult
-    ? [collectClaudeTerminalText(parsed ?? {}), input.stderr]
-    : successResult ? [] : [...plainStdout, input.stderr])
+    ? [terminalText, ...stderrLines]
+    : successResult ? [] : [...plainStdout, ...stderrLines])
     .join("\n")
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -463,10 +475,10 @@ export function detectClaudeLoginRequired(input: {
   // The token-failure markers match only against the parsed terminal fields of
   // a failed run. The raw stdout is untrusted, so a model that prints a token
   // phrase, or a successful run that repeats one, does not flip the classifier.
-  const tokenFailure =
-    parsed !== null &&
-    claudeResultIndicatesAuthFailure(parsed) &&
-    CLAUDE_AUTH_TOKEN_FAILURE_RE.test(collectClaudeTerminalText(parsed));
+  const tokenFailure = failedResult && CLAUDE_AUTH_TOKEN_FAILURE_RE.test(terminalText);
+  // A structured 401 on the terminal result is provider auth evidence (#17229).
+  const unauthorizedStatus = parsed !== null &&
+    (asNumber(parsed.api_error_status, 0) === 401 || asNumber(parsed.error_status, 0) === 401);
 
   // The CLI marks its own authentication error on a complete stream event with
   // top-level metadata, which tool output and assistant text cannot set. It
@@ -481,7 +493,7 @@ export function detectClaudeLoginRequired(input: {
   // An edge or CDN rejection (an HTML challenge page or a non-credential 403
   // before authentication) is not a credential failure. It overrides the
   // decisions above only after they are made and never adds a login signal.
-  const authSignal = loginPrompt || tokenFailure || cliAuthError;
+  const authSignal = loginPrompt || tokenFailure || cliAuthError || unauthorizedStatus;
   const edgeFailure = authSignal
     && detectClaudeEdgeFailure({ parsed, stdout: input.stdout, stderr: input.stderr }) !== null;
 

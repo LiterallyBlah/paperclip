@@ -80,10 +80,10 @@ function quote(value: string): string {
 
 export function sshLaunchCommand(): string {
   return `sh -c ${quote([
-    'if [ -f /etc/profile ]; then . /etc/profile </dev/null >/dev/null 2>&1 || true; fi',
-    'if [ -f "$HOME/.profile" ]; then . "$HOME/.profile" </dev/null >/dev/null 2>&1 || true; fi',
-    'if [ -f "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile" </dev/null >/dev/null 2>&1 || true; elif [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc" </dev/null >/dev/null 2>&1 || true; fi',
-    'if [ -f "$HOME/.zprofile" ]; then . "$HOME/.zprofile" </dev/null >/dev/null 2>&1 || true; fi',
+    'if [ -f /etc/profile ]; then command . /etc/profile </dev/null >/dev/null 2>&1 || true; fi',
+    'if [ -f "$HOME/.profile" ]; then command . "$HOME/.profile" </dev/null >/dev/null 2>&1 || true; fi',
+    'if [ -f "$HOME/.bash_profile" ]; then command . "$HOME/.bash_profile" </dev/null >/dev/null 2>&1 || true; elif [ -f "$HOME/.bashrc" ]; then command . "$HOME/.bashrc" </dev/null >/dev/null 2>&1 || true; fi',
+    'if [ -f "$HOME/.zprofile" ]; then command . "$HOME/.zprofile" </dev/null >/dev/null 2>&1 || true; fi',
     `if command -v python3 >/dev/null 2>&1; then exec python3 -c ${quote(pythonLauncher)}; elif command -v node >/dev/null 2>&1; then exec node -e ${quote(nodeLauncher)}; else echo 'SSH execution requires python3 or node on the target' >&2; exit 127; fi`,
   ].join('\n'))}`;
 }

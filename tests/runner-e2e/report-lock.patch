@@ -1,5 +1,5 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index d388bc2..985881e 100644
+index dc647d6fa..8d6dcac1d 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
 @@ -8308,6 +8308,7 @@ packages:

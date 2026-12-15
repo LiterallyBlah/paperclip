@@ -1838,10 +1838,11 @@ describe("Inbox toolbar", () => {
     });
 
     await vi.waitFor(() => expect(apiMocks.issuesList).toHaveBeenCalledTimes(1));
+    // Upstream #23564 pages Recent through useInboxTouchedIssues, which passes the query's abort signal.
     expect(apiMocks.issuesList).toHaveBeenCalledWith("company-1", expect.objectContaining({
       touchedByUserId: "me", projection: "index",
       includeLiveDescendantSummary: true, limit: 100, sortField: "updated", sortDir: "desc",
-    }));
+    }), expect.objectContaining({ signal: expect.anything() }));
 
     act(() => {
       root.unmount();
