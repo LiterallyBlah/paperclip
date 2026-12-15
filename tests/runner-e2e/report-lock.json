@@ -1,6 +1,6 @@
 {
-  "inputSha256": "f47176419e462f4a44b99634a85cd1cafeba926b1dd06ac97459a08e13ac8135",
-  "outputSha256": "983284b889823b2574857b82a27adeeca0564a8d287257feacbf9729aa595f19",
-  "patchSha256": "b4ace583fa41661767d24f4a51b179c73a74f2d53771c054544d731d7188cd80",
-  "basis": "Generated with the trusted master lockfile refresh. Review this offline correction and its hashes with the dependency changes."
+  "inputSha256": "9d090e0724a6c75e22a9d3a16dbb3d744d59e0936f46001d724f2d11a820cbad",
+  "outputSha256": "83fdc64a3ba6cbf6fce5d6e196743f396bc60861b92cf7a38acb10e30c92f1c0",
+  "patchSha256": "93886f8d8a6de4725b09759be9489159ce17b9b8c10b40aee4bb3c0a1534cee7",
+  "basis": "Re-pinned for BLA-10829 to the merged lock (upstream v2026.1214.0 lock plus the fork's reviewed workspace links and postgres patch). As in BLA-4810/BLA-7676, the correction restores upstream's opencode-ai cpu metadata dropped by the merge's lock resolution."
 }
