@@ -99,6 +99,9 @@ export const AI_CREDENTIAL_ENV_KEYS: ReadonlySet<string> = new Set([
   "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
   "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
   "CODEX_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "GROK_API_KEY", "OPENCODE_AUTH_JSON",
+  // v2026.1214.0 (#23387) credential keys, plus fork/pre-existing token keys that were masked by name only.
+  "GOOGLE_GENERATIVE_AI_API_KEY", "GROQ_API_KEY", "OPENCODE_API_KEY",
+  "META_API_KEY", "MUSE_API_KEY", "GOOGLE_CLOUD_ACCESS_TOKEN", "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
 ]);
 export const AI_CONFIG_ENV_KEYS: readonly string[] = AI_AUTH_ENV_KEYS.filter((key) => !AI_CREDENTIAL_ENV_KEYS.has(key));
 export function stripAiAuthBindings(env: unknown): Record<string, unknown> {

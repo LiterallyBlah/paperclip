@@ -4,7 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { createAgentIdentityRedactor, runSecretEnvValues, runSecretRedactionForms } from "../services/agent-identity-redaction.js";
 import { createHeartbeatRunOutput } from "../services/heartbeat/run-output.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
-import { AI_AUTH_ENV_KEYS, AI_CONFIG_ENV_KEYS } from "../services/ai-connection-runtime.js";
+import { AI_AUTH_ENV_KEYS, AI_CONFIG_ENV_KEYS, AI_CREDENTIAL_ENV_KEYS } from "../services/ai-connection-runtime.js";
 
 // Synthetic fixtures only. None of these is, or resembles, a real credential.
 const BOUND_SECRET = 'synthetic-bound-"quoted"\\value-0001';
@@ -101,6 +101,12 @@ async function startOutput(redactor = prepareRedactor(), declaredKeys: Set<strin
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe("run secret value redaction", () => {
+  it("registers values for every managed AI key or token, not only its name", () => {
+    const credentialShaped = AI_AUTH_ENV_KEYS.filter((key) => /(_API_KEY|_TOKEN|_AUTH_JSON)$/.test(key));
+    expect(credentialShaped.filter((key) => !AI_CREDENTIAL_ENV_KEYS.has(key))).toEqual([]);
+    for (const key of AI_CREDENTIAL_ENV_KEYS) expect(AI_AUTH_ENV_KEYS).toContain(key);
+  });
+
   it("collects only declared, non-trivial secret values with their JSON-escaped forms", () => {
     const redactor = prepareRedactor();
     expect(redactor.values).toEqual(expect.arrayContaining([
