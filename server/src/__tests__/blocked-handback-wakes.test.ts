@@ -51,6 +51,7 @@ describe.skipIf(!support.supported)("blocked hand-backs wake the named next owne
     const handBackWakeup = vi.fn(async (_agentId: string, _options: unknown) => undefined);
     const markNotified = vi.fn(async () => undefined);
     const delivered = await deliverAgentUnblockNotification({ issue, wakeup, handBackWakeup, markNotified, actorAgentId,
+      onError: async () => {},
       listHandBackOwners: () => listBlockedHandBackOwners(db, issue),
       listLiveIssueIds });
     return { delivered, wakeup, handBackWakeup, markNotified };

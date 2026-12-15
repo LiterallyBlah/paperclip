@@ -1424,16 +1424,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
       if (staleness.outcome === "cancelled" || staleness.outcome === "deferred") {
         applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
-        // Upstream #21256 releases only on issue_assignee_changed; the fork
-        // (f5e3b6fac) drains on every withdrawal except an execution hold.
         if (staleness.outcome === "cancelled" && staleness.errorCode !== "execution_reconciliation_required") {
-          // The withdrawn run may be the holder that other wakes for this
-          // issue were deferred behind. Drain them now, like the mention-gate
-          // cancellation above; nothing else would wake them. A refusal by an
-          // existing execution hold leaves its saved wakes to that hold.
-          await releaseIssueExecutionAndPromote(run, {
-            suppressImmediateRecovery: true, deferredPostCommitEffects,
-          }).catch((err) => {
+          await releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true, deferredPostCommitEffects }).catch((err) => {
             logger.warn({ err, runId: run.id, issueId }, "claimQueuedRun: new owner's wake will be promoted by recovery");
           });
         }

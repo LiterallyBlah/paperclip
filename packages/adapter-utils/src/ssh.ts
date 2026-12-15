@@ -1598,6 +1598,8 @@ export async function syncDirectoryFromSsh(input: {
   preserveLocalEntries?: string[];
   /** Local entry-name patterns ("any-depth/name" or "name") kept untouched at any depth. */
   preserveLocalAnyDepth?: readonly string[];
+  /** Upstream name (#23068): local entry names kept at any depth. Merged with preserveLocalAnyDepth. */
+  preserveLocalNamesAtAnyDepth?: readonly string[];
   onProgress?: RuntimeProgressSink;
   progressLabel?: string;
 }): Promise<void> {
@@ -1698,7 +1700,10 @@ export async function syncDirectoryFromSsh(input: {
     });
     await progress?.finish();
 
-    await clearLocalDirectory(input.localDir, input.preserveLocalEntries, input.preserveLocalAnyDepth);
+    await clearLocalDirectory(input.localDir, input.preserveLocalEntries, [
+      ...(input.preserveLocalAnyDepth ?? []),
+      ...(input.preserveLocalNamesAtAnyDepth ?? []),
+    ]);
     await copyDirectoryContents(stagingDir, input.localDir);
   } catch (error) {
     await progress?.fail();
@@ -1908,8 +1913,9 @@ async function restoreWorkspaceRootFromSsh(input: {
       remoteDir,
       localDir: input.localDir,
       exclude: [".git", ".paperclip-runtime", ...SSH_WORKSPACE_LOCAL_ONLY_EXCLUDES, ...projectRepositoryEntries],
-      preserveLocalEntries: [".git", ...projectRepositoryEntries],
-      preserveLocalAnyDepth: SSH_WORKSPACE_LOCAL_ONLY_EXCLUDES,
+      preserveLocalEntries: projectRepositoryEntries,
+      // Nested .git metadata (worktree links) is kept at any depth (#23068).
+      preserveLocalAnyDepth: [".git", ...SSH_WORKSPACE_LOCAL_ONLY_EXCLUDES],
       onProgress: input.onProgress,
       progressLabel: input.progressLabel,
     });
