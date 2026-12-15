@@ -11,7 +11,11 @@ import {
 
 const support = await getEmbeddedPostgresTestSupport();
 const run = promisify(execFile);
-const fixture = fileURLToPath(new URL("./__fixtures__/postgres-connection-recovery.mjs", import.meta.url));
+// POSTGRES_RECOVERY_FIXTURE points at a copy of the fixture placed beside a
+// release's node_modules/postgres, to check an npm-assembled release's driver
+// (DOWNSTREAM.md, bla8017 driver patch).
+const fixture = process.env.POSTGRES_RECOVERY_FIXTURE
+  ?? fileURLToPath(new URL("./__fixtures__/postgres-connection-recovery.mjs", import.meta.url));
 
 describe.skipIf(!support.supported)("postgres connection recovery", () => {
   let database: EmbeddedPostgresTestDatabase;
