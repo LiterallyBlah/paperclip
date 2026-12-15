@@ -1,4 +1,5 @@
 import { subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
+import { INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "../services/connection-permission-errors.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -1162,6 +1163,24 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     await expect(select(f.agent.id)).resolves.toMatchObject({ configured: false });
     expect(await access.listConnectionInstalls(f.connection.id, f.company.id)).toEqual([]);
     expect((await access.getConnection(f.connection.id, f.company.id))?.config?.mcpAgentAccessConfigured).toBe(true);
+  });
+
+  it("keeps a connection usable when only an ungranted scope degraded it", async () => {
+    const f = await accessFixture("github");
+    await db.update(connectionGrants).set({ kind: "user", subjectUserId: "grant-user" })
+      .where(eq(connectionGrants.connectionId, f.connection.id));
+    await toolAccessService(db).finishGalleryAppConnection(f.company.id, f.connection.id, {
+      enabledCatalogEntryIds: f.catalog.map(tool => tool.id), askFirstCatalogEntryIds: [], access: "all_agents",
+    }, { actorType: "user", actorId: "grant-user" });
+    const usable = () => f.service.usableConnectionForAgent({ companyId: f.company.id, agentId: f.agent.id,
+      responsibleUserId: "grant-user", serviceSlug: "github" });
+    await expect(usable()).resolves.toMatchObject({ id: f.connection.id });
+    await db.update(toolConnections).set({ healthStatus: "degraded", healthMessage: INSUFFICIENT_CONNECTION_SCOPE_MESSAGE })
+      .where(eq(toolConnections.id, f.connection.id));
+    await expect(usable()).resolves.toMatchObject({ id: f.connection.id });
+    await db.update(toolConnections).set({ healthMessage: "Vercel Connect could not resolve this credential." })
+      .where(eq(toolConnections.id, f.connection.id));
+    await expect(usable()).resolves.toBeNull();
   });
 
   it("keeps installations with a separate narrow profile when account completion is additive", async () => {
