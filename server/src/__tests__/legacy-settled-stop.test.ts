@@ -33,6 +33,7 @@ import { agentExecutionStopBlocker } from "../services/agent-execution-stop.js";
 import { createAgentLifecycle, configureAgentLifecycle } from "../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { legacyControllerBootId } from "../services/legacy-controller-lease.js";
+import { isSettledLegacyRunWithoutLiveExecution } from "../services/legacy-settled-stop.js";
 import { sweepAgentStopBlockers } from "../services/legacy-stop-blocker-sweep.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -183,6 +184,151 @@ describeEmbeddedPostgres("settled legacy runs in an agent's history do not wedge
       acquiredAt: ago(31), releasedAt: ago(30), cleanupStatus: "success",
       metadata: { agentId }, lastUsedAt: ago(30), updatedAt: ago(30), createdAt: ago(31) });
     expect(await agentExecutionStopBlocker(db, [agentId], { purpose: "pause" })).toBeNull();
+  });
+
+  // BLA-11699. Copies live Oracle run 179ba452 (17 Nov): a hermes_gateway legacy run cancelled
+  // by controller lease loss after the gateway returned its own terminal response.
+  describe("settled hermes_gateway run with a recorded gateway terminal response", () => {
+    const gatewayBoot = "88d6bbbe-65da-4d99-8eb3-bb9c43c6c031";
+    async function settledGatewayRun(companyId: string, agentId: string, extra: Partial<typeof heartbeatRuns.$inferInsert> = {}) {
+      const recordedAt = ago(30).toISOString();
+      return settledLegacyRun(companyId, agentId, {
+        controllerBootId: gatewayBoot, exitCode: 0, errorCode: "cancelled", sessionIdAfter: "session-1",
+        runnerProfileJson: { adapterDispatch: { adapterType: "hermes_gateway" } },
+        resultJson: {
+          run_id: "run_4310a66e5b9e496eab3b7075d50b5af6", status: "completed", last_event: "run.completed",
+          output: "done", usage: { inputTokens: 10, outputTokens: 2 }, stopReason: "cancelled",
+          cancellation: { reason: "Legacy controller lease lost (renewal_deadline)", source: "controller_lease",
+            expected: false, initiator: { type: "system" }, recordedAt },
+        },
+        ...extra });
+    }
+    const pause = (agentId: string) => agentExecutionStopBlocker(db, [agentId], { purpose: "pause" });
+    // A marker on this host says nothing about a remote run, so even "alive" must not matter.
+    const pauseIgnoringHost = (agentId: string) =>
+      agentExecutionStopBlocker(db, [agentId], { purpose: "pause", localRunMarkerCheck: () => "unavailable" });
+
+    it("no longer blocks a pause or stop, without consulting the local host", async () => {
+      const { companyId, agentId } = await seed("Oracle");
+      await settledGatewayRun(companyId, agentId);
+      expect(await pauseIgnoringHost(agentId)).toBeNull();
+      expect(await agentExecutionStopBlocker(db, [agentId])).toBeNull();
+    });
+
+    it.each(["completed", "cancelled", "failed"])("clears with gateway status %s", async (status) => {
+      const { companyId, agentId } = await seed("Oracle");
+      const runId = await settledGatewayRun(companyId, agentId);
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      await db.update(heartbeatRuns).set({ exitCode: status === "completed" ? 0 : 1,
+        resultJson: { ...run!.resultJson, status } }).where(eq(heartbeatRuns.id, runId));
+      expect(await pause(agentId)).toBeNull();
+    });
+
+    it("lifecycle: pausing reaches paused with that run in the agent's history", async () => {
+      const { companyId, agentId } = await seed("Oracle");
+      await db.update(agents).set({ lifecycleState: "ready" }).where(eq(agents.id, agentId));
+      await settledGatewayRun(companyId, agentId);
+      const work = configureAgentLifecycle(db, {
+        requiredPluginIds: async () => [], runPlugin: async () => "complete",
+        runHost: createLifecycleDriver(db, {} as never, {}).runHost,
+      });
+      try {
+        await createAgentLifecycle(db).pauseAgent(agentId);
+        await work.process(agentId);
+        const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+        expect(agent).toMatchObject({ lifecycleState: "paused", status: "paused" });
+      } finally { await work.stop(); }
+    });
+
+    it("still blocks with exitCode null", async () => {
+      const { companyId, agentId } = await seed("Oracle");
+      await settledGatewayRun(companyId, agentId, { exitCode: null });
+      expect(await pause(agentId)).toBe("legacy_stop_unproven");
+    });
+
+    // The new rule never passes these. Note: the gate's older plain-settled rule (BLA-10627 era)
+    // already clears a settled gateway run with no terminal proof on base a5e983b2, because
+    // `runUsedConversationAdapter` treats it as not a conversation run; out of scope here.
+    it("the new rule rejects a run without a terminal gateway status", async () => {
+      const { companyId, agentId } = await seed("Oracle");
+      for (const status of [undefined, "running", "queued", ""]) {
+        await db.delete(heartbeatRuns);
+        const runId = await settledGatewayRun(companyId, agentId);
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        const { status: _status, ...rest } = run!.resultJson as Record<string, unknown>;
+        const [updated] = await db.update(heartbeatRuns).set({ resultJson: status === undefined ? rest : { ...rest, status } })
+          .where(eq(heartbeatRuns.id, runId)).returning();
+        expect(await isSettledLegacyRunWithoutLiveExecution(db, updated!, [], { localRunMarkerCheck: () => "gone" })).toBe(false);
+      }
+    });
+
+    it("still blocks on a configuration-failure marker without a gateway status", async () => {
+      const { companyId, agentId } = await seed("Oracle");
+      await settledGatewayRun(companyId, agentId, { resultJson: { run_id: "run_1",
+        connectionFailure: { provider: "hermes_gateway", operation: "configuration" } } });
+      expect(await pause(agentId)).toBe("legacy_stop_unproven");
+    });
+
+    it("still blocks without the gateway run id", async () => {
+      const { companyId, agentId } = await seed("Oracle");
+      await settledGatewayRun(companyId, agentId, { resultJson: { status: "completed", run_id: "  " } });
+      expect(await pause(agentId)).toBe("legacy_stop_unproven");
+    });
+
+    it("still blocks on the current boot or with no recorded boot", async () => {
+      const { companyId, agentId } = await seed("Oracle");
+      await settledGatewayRun(companyId, agentId, { controllerBootId: legacyControllerBootId });
+      expect(await pause(agentId)).toBe("legacy_stop_unproven");
+      await db.update(heartbeatRuns).set({ controllerBootId: gatewayBoot }).where(eq(heartbeatRuns.agentId, agentId));
+      expect(await agentExecutionStopBlocker(db, [agentId], { purpose: "pause", currentControllerBootIds: [gatewayBoot] }))
+        .toBe("legacy_stop_unproven");
+      await db.update(heartbeatRuns).set({ controllerBootId: null }).where(eq(heartbeatRuns.agentId, agentId));
+      expect(await pause(agentId)).toBe("legacy_stop_unproven");
+    });
+
+    it("still blocks with a held controller lease", async () => {
+      const { companyId, agentId } = await seed("Oracle");
+      await settledGatewayRun(companyId, agentId, { controllerLeaseExpiresAt: new Date(Date.now() + 60_000) });
+      expect(await pause(agentId)).toBe("run_controller_lease_held");
+    });
+
+    it("still blocks when not settled", async () => {
+      const { companyId, agentId } = await seed("Oracle");
+      await settledGatewayRun(companyId, agentId, { executionStage: "executing" });
+      expect(await pause(agentId)).toBe("legacy_stop_unproven");
+    });
+
+    async function gatewayLease(companyId: string, agentId: string, runId: string, lease: Partial<typeof environmentLeases.$inferInsert>) {
+      const environmentId = randomUUID();
+      await db.insert(environments).values({ id: environmentId, name: `env ${environmentId}`,
+        driver: lease.provider === "local" ? "local" : "sandbox", status: "active", config: {} });
+      await db.insert(environmentLeases).values({ id: randomUUID(), companyId, environmentId, heartbeatRunId: runId,
+        status: "released", leasePolicy: "ephemeral", provider: "local", acquiredAt: ago(31), releasedAt: ago(30),
+        cleanupStatus: "success", metadata: { agentId }, lastUsedAt: ago(30), updatedAt: ago(30), createdAt: ago(31),
+        ...lease });
+    }
+
+    it("a released local lease does not stop it clearing", async () => {
+      const { companyId, agentId } = await seed("Oracle");
+      const runId = await settledGatewayRun(companyId, agentId);
+      await gatewayLease(companyId, agentId, runId, {});
+      expect(await pause(agentId)).toBeNull();
+    });
+
+    it("still blocks with an unreleased local lease", async () => {
+      const { companyId, agentId } = await seed("Oracle");
+      const runId = await settledGatewayRun(companyId, agentId);
+      await gatewayLease(companyId, agentId, runId, { status: "active", releasedAt: null, cleanupStatus: null });
+      expect(await pause(agentId)).not.toBeNull();
+    });
+
+    it("still blocks with a non-local lease and no remote receipt", async () => {
+      const { companyId, agentId } = await seed("Oracle");
+      const runId = await settledGatewayRun(companyId, agentId);
+      await gatewayLease(companyId, agentId, runId, { status: "expired", provider: "e2b", providerLeaseId: "sbx-1",
+        metadata: { driver: "sandbox", agentId } });
+      expect(await pause(agentId)).toBe("remote_stop_unconfirmed");
+    });
   });
 
   describe("sweep", () => {

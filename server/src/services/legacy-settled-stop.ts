@@ -8,20 +8,23 @@
 // `pausing` (BLA-11608). This predicate accepts such a run on real evidence
 // only, and writes nothing:
 // - it is terminal and its execution stage is `settled`;
-// - its recorded adapter runs on this host (a `hermes_gateway` run executes
-//   remotely, so a local scan proves nothing; it keeps its own stop proof);
+// - its recorded adapter runs on this host, and no process on this host
+//   carries the run's `PAPERCLIP_RUN_ID` marker; or its adapter is
+//   `hermes_gateway` (remote, so a local scan proves nothing) and the gateway's
+//   own terminal response is recorded: `exitCode` set, a terminal gateway
+//   `resultJson.status` and the gateway `resultJson.run_id` (BLA-11699);
 // - its controller boot is recorded and is not a current boot, and its
 //   controller lease is not held;
 // - every lease of the run is local and released (non-local leases keep their
 //   remote-receipt rule, BLA-10627; the gate handles them before this check);
-// - no process on this host carries the run's `PAPERCLIP_RUN_ID` marker
-//   (the shared local descendant matcher). If the host cannot be scanned the
-//   run keeps blocking.
+// The local marker scan uses the shared descendant matcher; if the host cannot
+// be scanned the run keeps blocking.
 // The caller only asks for runs with no recorded pid or process group, or
 // whose recorded ones are absent. A run owned by the current boot keeps the
 // strict receipt rule.
 import fs from "node:fs";
 import { findRunMarkedProcesses } from "@paperclipai/adapter-utils/run-descendants";
+import { hasHermesGatewayTerminalStopProof } from "@paperclipai/hermes-paperclip-adapter/gateway/server";
 import type { Db, environmentLeases, heartbeatRuns } from "@paperclipai/db";
 import { historicalAdapterType, isConversationAdapter } from "./conversation-continuation.js";
 import { legacyControllerBootId } from "./legacy-controller-lease.js";
@@ -62,6 +65,16 @@ export async function isSettledLegacyRunWithoutLiveExecution(
       || leaseBlocksAsUnreleased(lease))) return false;
   // Only reached for conversation adapters (others clear through the plain settled rule).
   const adapterType = await historicalAdapterType(db, run);
-  if (!adapterType || !isConversationAdapter(adapterType) || adapterType === "hermes_gateway") return false;
+  if (adapterType === "hermes_gateway") return hasRecordedGatewayTerminalResponse(run);
+  if (!adapterType || !isConversationAdapter(adapterType)) return false;
   return (options.localRunMarkerCheck ?? defaultLocalRunMarkerCheck)(run.id) === "gone";
+}
+
+/** The gateway answered this run with its own terminal result (BLA-11699). Status only:
+ * a configuration-failure marker without a gateway run is not a terminal response. */
+function hasRecordedGatewayTerminalResponse(run: Run): boolean {
+  const result = run.resultJson;
+  return run.exitCode !== null && run.exitCode !== undefined
+    && typeof result?.run_id === "string" && result.run_id.trim().length > 0
+    && typeof result.status === "string" && hasHermesGatewayTerminalStopProof({ status: result.status });
 }
