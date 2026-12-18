@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -20,6 +20,9 @@ import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { recordLegacyStartupCancellationSettled } from "./legacy-startup-cancellation.js";
 import { PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+// BLA-11625 clears settled gone-boot runs on a host scan. These cases test
+// the receipt paths alone; the scan path is covered in legacy-settled-stop.test.ts.
+vi.mock("./legacy-settled-stop.js", () => ({ isSettledLegacyRunWithoutLiveExecution: async () => false }));
 
 /** This worker's live process group (field 5 of /proc/self/stat). */
 const ownProcessGroup = () => Number(readFileSync("/proc/self/stat", "utf8").replace(/^.*\) /s, "").split(" ")[2]);
