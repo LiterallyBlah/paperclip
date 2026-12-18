@@ -87,6 +87,8 @@ export interface HeartbeatExecutionConfigurationInput {
   config: {
     sourceWorkspaceConfig: Record<string, unknown>;
     aiBinding: AiConnectionBinding | undefined;
+    /** Whether the binding came from a task AI connection pin or the agent. */
+    aiConnectionSource?: "task_pin" | "agent";
   };
   policy: Pick<HeartbeatWorkspacePreparationInput["policy"],
     "trustPreset" | "useIsolatedTaskDirectory" | "requestedExecutionWorkspaceMode"> & { explicitTaskDirectory: boolean };
@@ -294,7 +296,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     // Managed runs set these from the connection (bindings for them are stripped
     // or rejected above); they are configuration, so mask names but not values.
     for (const key of AI_CONFIG_ENV_KEYS) nameOnlySecretKeys.add(key);
-    context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
+    context.aiConnection = { ...managedAiRuntime.attribution, source: input.config.aiConnectionSource ?? "agent", accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
     await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiConnection: context.aiConnection, ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}), ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}) })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
   } else if (isAgentUsingCloudTrialInference(agent.runtimeConfig)) {
     const cloudTrialRuntime = await time("configuration_ai_runtime", () =>

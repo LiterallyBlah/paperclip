@@ -1359,6 +1359,13 @@ function sanitizeImportedIssueAssigneeAdapterOverrides(value: unknown) {
   const next = clonePortableRecord(value);
   if (!next) return null;
   delete next.modelProfile;
+  // A task AI connection pin names a connection in the source company; it
+  // never applies to the imported company and needs that company's authority.
+  if (isPlainRecord(next.adapterConfig) && "aiConnection" in next.adapterConfig) {
+    const { aiConnection: _pin, ...adapterConfig } = next.adapterConfig;
+    if (Object.keys(adapterConfig).length > 0) next.adapterConfig = adapterConfig;
+    else delete next.adapterConfig;
+  }
   return Object.keys(next).length > 0 ? next : null;
 }
 
