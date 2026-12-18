@@ -380,9 +380,17 @@ describe("guarded remote HTTP fetch (PAP-17098 DNS rebinding)", () => {
     // This is why the headers deadline is a hard timer rather than
     // `req.setTimeout`: an idle timeout never fires against this peer, because
     // every trickled header line resets it.
+    //
+    // The peer answers only once the request has arrived, as a real server
+    // does. Since Node 24.24 the HTTP client hangs up (`ECONNRESET`, "socket
+    // hang up") on response bytes that arrive before its request is written, so
+    // a peer that speaks first never reaches the headers deadline at all.
     const raw = netCreateServer((socket) => {
-      socket.write("HTTP/1.1 200 OK\r\n");
-      const beat = setInterval(() => socket.write("x-pad: keepalive\r\n"), 25);
+      let beat: ReturnType<typeof setInterval> | undefined;
+      socket.once("data", () => {
+        socket.write("HTTP/1.1 200 OK\r\n");
+        beat = setInterval(() => socket.write("x-pad: keepalive\r\n"), 25);
+      });
       const stop = () => clearInterval(beat);
       socket.on("close", stop);
       socket.on("error", stop);
