@@ -69,6 +69,7 @@ import {
   parseClaudeStreamJson,
 } from "./parse.js";
 import { buildClaudeProbePermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
+import { applyClaudeAutoCompactWindowDefault } from "./auto-compact.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
 import {
   claudeCliVersionAtLeast,
@@ -165,11 +166,19 @@ export function buildClaudeAcpConfig(
     config.acpWarmHandleIdleMs ??
     DEFAULT_ACP_ENGINE_WARM_HANDLE_IDLE_MS;
 
+  // Same auto-compact window default as the CLI lane (BLA-11889); the ACP
+  // engine passes config.env to the Claude child process.
+  const childEnv = applyClaudeAutoCompactWindowDefault(
+    Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
+    config,
+  );
+  const mergedEnv: Record<string, unknown> = { ...env, ...childEnv };
+
   return {
     ...config,
     model,
     // ACP reads ANTHROPIC_MODEL at startup; keep it aligned with CLI precedence.
-    ...(model ? { env: { ...env, ANTHROPIC_MODEL: model } } : {}),
+    env: model ? { ...mergedEnv, ANTHROPIC_MODEL: model } : mergedEnv,
     agent: "claude",
     mode,
     permissionMode,
