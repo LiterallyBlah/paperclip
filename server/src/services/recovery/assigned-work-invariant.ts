@@ -150,7 +150,9 @@ export type AssignedWorkFacts = {
   };
   /** Non-terminal runs (queued, running, scheduled_retry) for this task. */
   activeRuns: Array<{ id: string; status: string; scheduledRetryAt: Date | null; owner: RunOwnerVerdict;
-    queuedStall?: { personWork: boolean; replacement: boolean; queuedSince: Date } | null }>;
+    queuedStall?: { personWork: boolean; replacement: boolean; queuedSince: Date } | null;
+    /** The run's agent and start: identify the run a block was set from. */
+    agentId?: string | null; startedAt?: Date | null }>;
   latestRun: {
     id: string;
     status: string;
@@ -240,8 +242,13 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
   // fails closed: during a deploy overlap another server may still own it.
   const stalledQueued = issue.status === "blocked" ? undefined
     : facts.activeRuns.find(run => run.status === "queued" && run.queuedStall);
+  // The assignee's run that was already running when the task was blocked is
+  // the run that set the block (or is finishing after it). It will not
+  // continue the task, so it is not a live run behind the block. Only a
+  // separate queued run, or one started after the block, is.
+  const blockingRun = blockedFromOwnRun(facts);
   const live = facts.activeRuns.find(run => (run.status === "queued" || run.status === "running")
-    && run.owner !== "gone" && run.owner !== "stalled" && !(stalledQueued && run.queuedStall));
+    && run.owner !== "gone" && run.owner !== "stalled" && !(stalledQueued && run.queuedStall) && run !== blockingRun);
   if (live) {
     if (issue.status === "blocked" && !waitingReason(facts, now)) {
       return { kind: "violation", reason: "blocked_with_live_run", runId: live.id, stale: false };
@@ -269,6 +276,11 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
   const waiting = waitingReason(facts, now);
   if (waiting) return { kind: "ok", clause: "waiting", reason: waiting };
 
+  // The block came from inside a run that is still running. Its own activity
+  // entry, which names the assignee as the one who blocked, can commit just
+  // after the status. Look again shortly instead of lifting the agent's block.
+  if (blockingRun) return { kind: "settling", recheckAt: new Date(now.getTime() + SETTLING_GRACE_MS) };
+
   // The saved files must be recovered first, and the queue has not reached
   // them in time. A continuation wake would only wait behind the same hold.
   if (facts.savedWorkRecovery) return { kind: "violation", reason: "saved_work_recovery_overdue", stale: false };
@@ -287,6 +299,18 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
     return { kind: "violation", reason: "retry_offered", stale: false };
   }
   return { kind: "violation", reason: "no_pending_path", stale: false };
+}
+
+/** The assignee's own run, running since before the task was blocked, when a
+ * recovery path did not set the block (a recovery block behind a running run
+ * is still lifted). */
+function blockedFromOwnRun(facts: AssignedWorkFacts): AssignedWorkFacts["activeRuns"][number] | undefined {
+  const { issue } = facts;
+  if (issue.status !== "blocked" || facts.blockedBy === "system") return undefined;
+  const blockedAt = (issue.blockedTransitionAt ?? issue.updatedAt).getTime();
+  return facts.activeRuns.find(run => run.status === "running" && run.agentId === issue.assigneeAgentId
+    && run.startedAt != null && run.startedAt.getTime() <= blockedAt
+    && run.owner !== "gone" && run.owner !== "stalled");
 }
 
 function pendingIntent(facts: AssignedWorkFacts, now: Date, queuedRunStalled = false): PendingIntent | null {

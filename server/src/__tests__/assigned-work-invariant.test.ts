@@ -454,6 +454,56 @@ describePostgres("assigned-work invariant sweep", () => {
     expect(queue.calls).toHaveLength(1);
   }, 60_000);
 
+  it("an agent's own block from inside its running run stays blocked, before its activity lands and after the run ends (BLA-11932)", async () => {
+    const f = await seedCompany();
+    const queue = wakeQueue();
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
+    const startedAt = new Date(Date.now() - 10 * 60_000);
+    const blockedAt = new Date(Date.now() - 1_000);
+    const issueId = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt, updatedAt: blockedAt,
+      unblockDescriptor: { owner: { agentId: f.agentId }, action: "Resume when the dependency lands." } });
+    // The run that set the block: still running, its lease held by this server.
+    const own = await f.run(issueId, { status: "running", errorCode: null, livenessState: null, finishedAt: null, startedAt,
+      createdAt: startedAt, controllerLeaseExpiresAt: new Date(Date.now() + 60_000) });
+    const status = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0].status;
+
+    // The moment between the status commit and the agent's activity entry:
+    // the calling run is not a separate live run, so nothing is lifted.
+    const first = await sweep.checkIssue({ companyId: f.companyId, issueId });
+    expect(first?.verdict.kind).not.toBe("violation");
+    expect(first?.outcome).not.toBe("repaired");
+    expect(await status()).toBe("blocked");
+
+    // The agent's update entry lands, then the run finishes.
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId, agentId: f.agentId,
+      runId: own.id, action: "issue.updated", entityType: "issue", entityId: issueId,
+      details: { status: "blocked", changes: { status: { from: "in_progress", to: "blocked" } } }, createdAt: blockedAt });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "ok" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(Date.now() - 5 * 60_000), controllerLeaseExpiresAt: null })
+      .where(eq(heartbeatRuns.id, own.id));
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId }))
+      .toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "assignee_declared_block" } });
+    expect(await status()).toBe("blocked");
+    expect(queue.calls).toHaveLength(0);
+  }, 60_000);
+
+  it("a separate queued run still lifts an unattributed block, even while the blocking run is still running (BLA-11932)", async () => {
+    const f = await seedCompany();
+    const queue = wakeQueue();
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
+    const startedAt = new Date(Date.now() - 10 * 60_000);
+    const blockedAt = new Date(Date.now() - 2_000);
+    const issueId = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt, updatedAt: blockedAt });
+    await f.run(issueId, { status: "running", errorCode: null, livenessState: null, finishedAt: null, startedAt,
+      createdAt: startedAt, controllerLeaseExpiresAt: new Date(Date.now() + 60_000) });
+    const separate = await f.run(issueId, { status: "queued", errorCode: null, livenessState: null, startedAt: null, finishedAt: null,
+      createdAt: new Date(blockedAt.getTime() + 1_000) });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId }))
+      .toMatchObject({ outcome: "repaired", verdict: { reason: "blocked_with_live_run", runId: separate.id } });
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("todo");
+    expect(queue.calls).toHaveLength(0);
+  }, 60_000);
+
   it("continues past a dismissed ordinary question while retaining a governed question's gate", async () => {
     const f = await seedCompany();
     const ordinary = await f.issue(), governed = await f.issue();
