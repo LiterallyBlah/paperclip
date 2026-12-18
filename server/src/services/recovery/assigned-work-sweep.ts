@@ -226,7 +226,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const [activeRuns, latestRuns, wakes, chatWakes, nativePending, handoffs, goals, interactions, approvalRows,
       blockerRows, resolvedBlockerRows, childRows, actionMap, agentRows, companyRows, onboardingRows, blockActivity, interruptions,
       savedWorkRows] = await Promise.all([
-      database.select({ ...runColumns, createdAt: heartbeatRuns.createdAt, stalledQueued: queuedRunStalledSql(aliasedRun("heartbeat_runs"), at),
+      database.select({ ...runColumns, createdAt: heartbeatRuns.createdAt, startedAt: heartbeatRuns.startedAt, stalledQueued: queuedRunStalledSql(aliasedRun("heartbeat_runs"), at),
         replacesStalledRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'replacesStalledRunId'`,
         explicitUserContinuation: sql<boolean>`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'explicitUserContinuation') = 'object'` })
         .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
@@ -438,6 +438,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const ownedRuns: AssignedWorkFacts["activeRuns"] = [];
       for (const run of activeRuns.filter(row => row.issueId === issue.id)) {
         ownedRuns.push({ id: run.id, status: run.status, scheduledRetryAt: run.scheduledRetryAt,
+          agentId: run.agentId, startedAt: run.startedAt ? new Date(run.startedAt) : null,
           owner: stalledRunIds.has(run.id) && run.status === "running" ? "stalled" : await runOwner(run as RunRow, at, proveOwners),
           queuedStall: run.stalledQueued ? { personWork: personQueuedIds.has(run.id) || Boolean(run.explicitUserContinuation),
             replacement: Boolean(run.replacesStalledRunId), queuedSince: new Date(run.createdAt) } : null });
