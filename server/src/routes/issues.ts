@@ -374,6 +374,7 @@ import {
   assertNoAgentHostWorkspaceCommandMutation,
   collectIssueWorkspaceCommandPaths,
 } from "./workspace-command-authz.js";
+import { taskAiConnectionPinAuthz } from "./task-ai-connection-pin-authz.js";
 import { shouldWakeAssigneeOnCheckout } from "./issues-checkout-wakeup.js";
 import {
   formatAttachmentSize,
@@ -3834,6 +3835,7 @@ export function issueRoutes(
   const svc = issueService(db);
   const runRedactions = createRunSecretRedactionRegistry(db);
   const access = accessService(db);
+  const taskAiConnectionPins = taskAiConnectionPinAuthz(db);
   const secretProposals = createSecretProposalsService(db);
   async function secretProposalCardReadiness(
     req: Request,
@@ -14649,6 +14651,8 @@ export function issueRoutes(
         req,
         collectIssueWorkspaceCommandPaths(req.body),
       );
+      await taskAiConnectionPins.assertPinWrite(req, { companyId, existingOverrides: null,
+        nextOverrides: req.body.assigneeAdapterOverrides, assigneeAgentId: req.body.assigneeAgentId });
       const sanitizedBody = await sanitizeIssueCreateAttribution(
         db,
         req,
@@ -15268,6 +15272,8 @@ export function issueRoutes(
         req,
         collectIssueWorkspaceCommandPaths(req.body),
       );
+      await taskAiConnectionPins.assertPinWrite(req, { companyId: parent.companyId, existingOverrides: null,
+        nextOverrides: req.body.assigneeAdapterOverrides, assigneeAgentId: req.body.assigneeAgentId });
       const sanitizedBody = await sanitizeIssueCreateAttribution(
         db,
         req,
@@ -15620,6 +15626,8 @@ export function issueRoutes(
           req,
           collectIssueWorkspaceCommandPaths(childBody),
         );
+        await taskAiConnectionPins.assertPinWrite(req, { companyId: sourceIssue.companyId, existingOverrides: null,
+          nextOverrides: childBody.assigneeAdapterOverrides, assigneeAgentId: childBody.assigneeAgentId });
         if (childBody.assigneeAgentId || childBody.assigneeUserId) {
           await assertCanAssignTasks(req, sourceIssue.companyId, {
             projectId: childBody.projectId ?? sourceIssue.projectId ?? null,
@@ -16478,6 +16486,9 @@ export function issueRoutes(
         req,
         collectIssueWorkspaceCommandPaths(req.body),
       );
+      await taskAiConnectionPins.assertPinWrite(req, { companyId: existing.companyId, existingOverrides: existing.assigneeAdapterOverrides,
+        nextOverrides: req.body.assigneeAdapterOverrides,
+        assigneeAgentId: req.body.assigneeAgentId !== undefined ? req.body.assigneeAgentId : existing.assigneeAgentId });
 
       if (req.actor.type === "agent" && req.body.onBehalfOfUserId != null) {
         await auditAgentIssueCommentAttributionSpoof({

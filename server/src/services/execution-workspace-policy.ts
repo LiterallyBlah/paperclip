@@ -409,7 +409,9 @@ export function parseIssueAssigneeAdapterOverrides(
 ): ParsedIssueAssigneeAdapterOverrides | null {
   const parsed = parseObject(raw);
   const parsedAdapterConfig = Object.fromEntries(
-    Object.entries(parseObject(parsed.adapterConfig)).filter(([key]) => key !== "homeMode"),
+    // `aiConnection` is a task AI connection pin. The run resolver applies it to
+    // the run's binding (task-ai-connection-pin.ts); it is not adapter config.
+    Object.entries(parseObject(parsed.adapterConfig)).filter(([key]) => key !== "homeMode" && key !== "aiConnection"),
   );
   const adapterConfig =
     Object.keys(parsedAdapterConfig).length > 0 ? parsedAdapterConfig : null;

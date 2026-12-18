@@ -333,6 +333,7 @@ import {
 import { retainManagedClaudeTranscripts } from "./managed-claude-transcripts.js";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection } from "@paperclipai/shared";
 import { aiConnectionRouterService, AiConnectionModelUnavailable, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
+import { resolveRunAiConnection, withRunAiConnection, type RunAiConnectionResolution } from "./task-ai-connection-pin.js";
 import {
   getExecutionBlocker,
 } from "./execution-blocker.js";
@@ -2306,6 +2307,17 @@ export function heartbeatService(
         ? await db.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
           .from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, dispatchIssueId))).then(rows => rows[0] ?? null)
         : null;
+      // A task may pin its assignee's AI connection. Every run-time read of the
+      // agent's binding below (provider-limit holds, pool routing, account
+      // selection, session fingerprints) sees the effective binding.
+      const dispatchPinTask = dispatchIssueId
+        ? await db.select({ assigneeAgentId: issues.assigneeAgentId, assigneeAdapterOverrides: issues.assigneeAdapterOverrides })
+          .from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, dispatchIssueId))).then(rows => rows[0] ?? null)
+        : null;
+      let runAiConnection: RunAiConnectionResolution = await resolveRunAiConnection(db, {
+        agent: loadedAgent, issue: dispatchPinTask, responsibleUserId: run.responsibleUserId ?? null,
+      });
+      agent = withRunAiConnection(loadedAgent, runAiConnection);
       if (await deferRunForProviderLimit(run, agent, {
         resumingAdmittedRun: !!runOptions.nativeLeaseOwner,
         conversation: isConversation(conversationIdentity),
@@ -2822,6 +2834,20 @@ export function heartbeatService(
         if ("homeMode" in homeConfig) config = { ...config, homeMode: homeConfig.homeMode };
       }
       const persistedRouterPoolId = routerHasPersistedInput ? readNonEmptyString(parseObject(context.aiRouterSelection).poolId) : null;
+      // The task is loaded and checked out now, so this is the authoritative pin decision.
+      runAiConnection = await resolveRunAiConnection(db, {
+        agent: { ...agent, runtimeConfig: loadedAgent.runtimeConfig },
+        issue: issueContext, responsibleUserId,
+      });
+      agent = withRunAiConnection({ ...agent, runtimeConfig: loadedAgent.runtimeConfig }, runAiConnection);
+      if (runAiConnection.pinIgnored) {
+        context.aiConnectionPinIgnored = runAiConnection.pinIgnored;
+        await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message: "Task AI connection pin ignored; using the agent's own AI connection", payload: { reason: runAiConnection.pinIgnored.reason, detail: runAiConnection.pinIgnored.message } });
+      } else {
+        delete context.aiConnectionPinIgnored;
+        if (runAiConnection.source === "task_pin") await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "Using the task-pinned AI connection" });
+      }
+      await db.update(heartbeatRuns).set({ contextSnapshot: sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'aiConnectionPinIgnored') || ${JSON.stringify(runAiConnection.pinIgnored ? { aiConnectionPinIgnored: runAiConnection.pinIgnored } : {})}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
       const taskEnvironmentId = parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId ?? null;
       const sshAuthentication = routerHasPersistedInput ? null : await resolveSshAuthenticationBeforeRouting({
         agentDefaultEnvironmentId: agent.defaultEnvironmentId,
@@ -3012,7 +3038,7 @@ export function heartbeatService(
         run, agent,
         task: { issueId, context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest,
           adoptingLiveRunner: adoptsLiveRemoteRunner({ run, restartRecovery: runOptions.nativeRestartRecovery, leaseOwner: runOptions.nativeLeaseOwner }) },
-        config: { sourceWorkspaceConfig: workspaceSelection.sourceWorkspaceConfig, aiBinding },
+        config: { sourceWorkspaceConfig: workspaceSelection.sourceWorkspaceConfig, aiBinding, aiConnectionSource: runAiConnection.source },
         policy: { trustPreset, useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
           explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
         environment: workspaceSelection,
