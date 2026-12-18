@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues, toolConnections } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, connectionGrantMembers, createDb, heartbeatRunEvents, heartbeatRuns, issues, toolConnections } from "@paperclipai/db";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { aiConnectionService } from "../services/ai-connections.js";
@@ -85,21 +85,27 @@ describePostgres("task AI connection pins through run preparation", () => {
     if (home) await rm(home, { recursive: true, force: true });
   });
 
-  async function seed(pin: (accounts: { a: { connectionId: string; grantId: string }; b: { connectionId: string; grantId: string } }) => unknown) {
+  async function seed(pin: (accounts: { a: { connectionId: string; grantId: string }; b: { connectionId: string; grantId: string } }) => unknown,
+    options: { agentAccount?: "personal" | "shared" } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     const userId = `pin-user-${companyId}`;
     await db.insert(authUsers).values({ id: userId, name: "Pin user", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Pin fixture", issuePrefix: `P${companyId.slice(0, 6)}` });
     await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
     const keyA = `fixture-key-a-${companyId}`, keyB = `fixture-key-b-${companyId}`;
-    const save = (name: string, key: string) => aiConnectionService(db).save(companyId, userId, {
-      provider: "openai", method: "api_key", ownership: "personal", name, apiKey: key, agentIds: [], allAgents: true,
+    const agentAccount = options.agentAccount ?? "personal";
+    const save = (name: string, key: string, ownership: "personal" | "shared") => aiConnectionService(db).save(companyId, userId, {
+      provider: "openai", method: "api_key", ownership, name, apiKey: key, agentIds: [], allAgents: true,
     }, key);
-    const a = await save("Account A", keyA);
-    const b = await save("Account B", keyB);
-    const binding = (account: { connectionId: string; grantId: string }) => ({ provider: "openai", method: "api_key", mode: "delegated", connectionId: account.connectionId, grantId: account.grantId });
+    const a = await save("Account A", keyA, agentAccount);
+    if (agentAccount === "shared") {
+      await db.insert(connectionGrantMembers).values({ companyId, grantId: a.grantId, subjectType: "user", subjectId: userId });
+    }
+    const b = await save("Account B", keyB, "personal");
+    const binding = (account: { connectionId: string; grantId: string }, mode: "shared" | "delegated" = "delegated") =>
+      ({ provider: "openai", method: "api_key", mode, connectionId: account.connectionId, grantId: account.grantId });
     await db.insert(agents).values({ id: agentId, companyId, name: "Pinned runner", adapterType, status: "idle",
-      adapterConfig: { model: "agent-model" }, runtimeConfig: { aiConnection: binding(a) } });
+      adapterConfig: { model: "agent-model" }, runtimeConfig: { aiConnection: binding(a, agentAccount === "shared" ? "shared" : "delegated") } });
     const pinValue = pin({ a, b });
     await db.insert(issues).values({ id: issueId, companyId, title: "Pinned task", status: "todo", assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: 1,
       assigneeAdapterOverrides: pinValue === undefined ? null : { adapterConfig: { aiConnection: pinValue === "B" ? binding(b) : pinValue } } });
@@ -125,6 +131,20 @@ describePostgres("task AI connection pins through run preparation", () => {
     expect(input?.observedHome).toEqual(expect.any(String));
     expect(input?.config).not.toHaveProperty("aiConnection");
     expect(events.some(event => event.message === "Using the task-pinned AI connection")).toBe(true);
+  }, 30_000);
+
+  it("runs a delegated (personal) pin over the agent's shared connection", async () => {
+    const f = await seed(() => "B", { agentAccount: "shared" });
+    const { finished, input } = await run(f);
+    expect(finished.status, finished.error ?? undefined).toBe("succeeded");
+    expect(finished.contextSnapshot?.aiConnection).toMatchObject({ connectionId: f.b.connectionId, grantId: f.b.grantId, mode: "delegated", source: "task_pin" });
+    expect(finished.contextSnapshot).not.toHaveProperty("aiConnectionPinIgnored");
+    expect(input?.observedKey).toBe(f.keyB);
+    // Without the pin, the same agent runs on its shared account.
+    await db.update(issues).set({ status: "todo", assigneeAdapterOverrides: null }).where(eq(issues.id, f.issueId));
+    const unpinned = await run(f);
+    expect(unpinned.finished.contextSnapshot?.aiConnection).toMatchObject({ connectionId: f.a.connectionId, mode: "shared", source: "agent" });
+    expect(unpinned.input?.observedKey).toBe(f.keyA);
   }, 30_000);
 
   it("uses the agent's connection when the task has no pin", async () => {
