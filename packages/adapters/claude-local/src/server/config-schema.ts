@@ -4,6 +4,7 @@ import {
   DEFAULT_ACP_ENGINE_NON_INTERACTIVE_PERMISSIONS,
   DEFAULT_ACP_ENGINE_WARM_HANDLE_IDLE_MS,
 } from "@paperclipai/adapter-utils/acpx-engine/constants";
+import { DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW } from "./auto-compact.js";
 
 const acpVisible = { visibleWhen: { key: "engine", values: ["acp"] } };
 
@@ -21,6 +22,13 @@ export function getConfigSchema(): AdapterConfigSchema {
           { value: "acp", label: "ACP" },
         ],
         hint: "Default uses ACP. If ACP is unavailable, the run fails with a setup error. Choose CLI explicitly to use it.",
+      },
+      {
+        key: "autoCompactWindow",
+        label: "Auto-compact window (tokens)",
+        type: "number",
+        default: DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW,
+        hint: "Context size at which Claude Code compacts the session (sets CLAUDE_CODE_AUTO_COMPACT_WINDOW). 0 leaves Claude Code's own default. An explicit CLAUDE_CODE_AUTO_COMPACT_WINDOW or CLAUDE_AUTOCOMPACT_PCT_OVERRIDE in env wins.",
       },
       {
         key: "agentCommand",

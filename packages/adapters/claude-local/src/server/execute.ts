@@ -107,6 +107,7 @@ import { resolveClaudeDesiredSkillNames } from "./skills.js";
 import { isBedrockModelId } from "./models.js";
 import { prepareClaudePromptBundle } from "./prompt-cache.js";
 import { buildClaudeExecutionPermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
+import { applyClaudeAutoCompactWindowDefault } from "./auto-compact.js";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER, resolveClaudeModel, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
   createClaudeAcpExecutor,
@@ -317,6 +318,9 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     if (isPaperclipRuntimeEnvKey(key) && key in env) continue;
     env[key] = value;
   }
+  // Bound Claude Code's context before it auto-compacts (BLA-11889). Subagents
+  // inherit this env. Explicit agent env wins; adapterConfig autoCompactWindow tunes it.
+  applyClaudeAutoCompactWindowDefault(env, config);
 
   if (isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL)) {
     env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? process.env.ANTHROPIC_CUSTOM_HEADERS);

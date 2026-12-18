@@ -1,0 +1,3 @@
+{"ts": "2026-12-18T07:00:00Z", "stream": "stderr", "chunk": "noise\n"}
+{"ts": "2026-12-18T07:00:01Z", "stream": "stdout", "chunk": "{\"type\": \"assistant\", \"message\": {\"id\": \"x1\", \"usage\": {\"input_tokens\": 100, \"cache_read_input_tokens\": 20000, \"cache_creation_input_tokens\": 1000}, \"content\": []}}\n{\"type\": \"assistant\", \"message\": {\"id\": \"x2\", \"usage\": {\"input_tokens\": 100, \"cache_read_input_tokens\": 25000, \"cache_creation_input_tokens\": 1000}, \"content\": []}}\n"}
+not json

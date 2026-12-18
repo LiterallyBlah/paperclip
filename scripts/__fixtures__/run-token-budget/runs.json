@@ -1,0 +1,52 @@
+[
+ {
+  "id": "run-big-call",
+  "agentId": "a1",
+  "issueId": "i1",
+  "status": "succeeded",
+  "createdAt": "2026-12-18T07:00:00Z",
+  "startedAt": "2026-12-18T07:00:00Z",
+  "logRef": "c1/a1/run-big-call.ndjson",
+  "logCompressed": false
+ },
+ {
+  "id": "run-big-total",
+  "agentId": "a2",
+  "issueId": "i2",
+  "status": "failed",
+  "createdAt": "2026-12-18T08:00:00Z",
+  "startedAt": "2026-12-18T08:00:00Z",
+  "logRef": "c1/a2/run-big-total.ndjson",
+  "logCompressed": false
+ },
+ {
+  "id": "run-small",
+  "agentId": "a2",
+  "issueId": "i3",
+  "status": "succeeded",
+  "createdAt": "2026-12-18T09:00:00Z",
+  "startedAt": "2026-12-18T09:00:00Z",
+  "logRef": "c1/a2/run-small.ndjson",
+  "logCompressed": false
+ },
+ {
+  "id": "run-outside",
+  "agentId": "a1",
+  "issueId": "i1",
+  "status": "succeeded",
+  "createdAt": "2026-12-17T09:00:00Z",
+  "startedAt": "2026-12-17T09:00:00Z",
+  "logRef": "c1/a1/run-big-call.ndjson",
+  "logCompressed": false
+ },
+ {
+  "id": "run-live",
+  "agentId": "a1",
+  "issueId": "i1",
+  "status": "running",
+  "createdAt": "2026-12-18T09:30:00Z",
+  "startedAt": "2026-12-18T09:30:00Z",
+  "logRef": "c1/a1/run-big-call.ndjson",
+  "logCompressed": false
+ }
+]
