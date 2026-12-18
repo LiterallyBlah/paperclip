@@ -23,7 +23,7 @@
 // from the environment. --connection matches the agent's current
 // runtimeConfig.aiConnection.connectionId (or adapterConfig.aiConnection).
 
-import { createReadStream, existsSync, readFileSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -424,7 +424,18 @@ export async function main(argv = process.argv.slice(2), io = { log: console.log
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Compare real paths: the installed copy is run through the /opt/paperclip/app
+// symlink, and import.meta.url is always the resolved path (BLA-11915).
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
   main().then((code) => {
     process.exitCode = code;
   });
