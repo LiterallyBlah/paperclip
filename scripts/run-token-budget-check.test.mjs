@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -94,4 +97,21 @@ test("helpers", () => {
   analyser.add({ type: "assistant", message: { usage: { input_tokens: 5 } } });
   analyser.add({ type: "assistant", message: { usage: { input_tokens: 7 } } });
   assert.equal(analyser.result().calls, 2, "events without a message id are each counted");
+});
+
+test("runs main when started through a symlinked directory (BLA-11915)", () => {
+  // Mirrors the install: /opt/paperclip/app -> releases/<id>, run as app/tools/<script>.
+  const dir = mkdtempSync(path.join(os.tmpdir(), "run-token-budget-link-"));
+  try {
+    const link = path.join(dir, "app");
+    symlinkSync(here, link, "dir");
+    const result = spawnSync(process.execPath, [path.join(link, "run-token-budget-check.mjs"), ...offline], {
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /Runs analysed: 3; flagged: 2/);
+    assert.match(result.stdout, /Per-agent medians:/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
