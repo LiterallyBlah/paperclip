@@ -108,6 +108,7 @@ import { isBedrockModelId } from "./models.js";
 import { prepareClaudePromptBundle } from "./prompt-cache.js";
 import { buildClaudeExecutionPermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
 import { applyClaudeAutoCompactWindowDefault } from "./auto-compact.js";
+import { claudeResumeCapExceeded } from "./resume-cap.js";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER, resolveClaudeModel, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
   createClaudeAcpExecutor,
@@ -840,7 +841,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       // Refreshing tools does not invalidate the saved conversation.
       hasMatchingSessionCwd &&
       hasMatchingExecutionTarget;
-    const sessionId = canResumeSession ? runtimeSessionId : null;
+    // BLA-12057: a session whose last main-thread call already carried a large
+    // context costs more to resume than to restart with the fresh-session hand-off.
+    const resumeCap = canResumeSession ? claudeResumeCapExceeded(config, runtimeSessionParams) : null;
+    const sessionId = canResumeSession && !resumeCap ? runtimeSessionId : null;
+    if (resumeCap) {
+      await onLog(
+        "stdout",
+        `[paperclip] Claude session "${runtimeSessionId}" ended at ${resumeCap.lastContextTokens} context tokens (resume cap ${resumeCap.threshold}); starting a fresh session.\n`,
+      );
+    }
     if (runtimeSessionId && !isValidUuid) {
       await onLog(
         "stdout",
@@ -1230,6 +1240,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           cwd,
           promptBundleKey: promptBundle.bundleKey,
           mcpServerIdentity: runtimeMcpIdentity,
+          ...(parsedStream.lastMainContextTokens ? { lastContextTokens: parsedStream.lastMainContextTokens } : {}),
           ...(executionTargetIsRemote
             ? {
                 remoteExecution: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
@@ -1506,7 +1517,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       return toAdapterResult(retry, { fallbackSessionId: null, clearSessionOnMissingSession: true });
     }
 
-    return toAdapterResult(initial, { fallbackSessionId: !sshSessionState || sshSessionState.canResume ? runtimeSessionId || runtime.sessionId : null });
+    return toAdapterResult(initial, {
+      // A capped session must not come back as the fallback when the fresh attempt reports no session id.
+      fallbackSessionId: resumeCap ? null : !sshSessionState || sshSessionState.canResume ? runtimeSessionId || runtime.sessionId : null,
+    });
   } finally {
     try {
       await providerStop.collectBeforeRestore();

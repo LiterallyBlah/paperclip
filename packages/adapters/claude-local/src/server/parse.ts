@@ -125,6 +125,9 @@ export function createClaudeStreamParser() {
   const messageUsage = new Map<string, UsageSummary>();
   let anonymousMessage = 0;
   const observedTotals = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
+  // Context of the last main-thread model call (input + cache_read +
+  // cache_creation). Agent-tool subagent calls carry a parent_tool_use_id.
+  let lastMainContextTokens: number | null = null;
 
   return (stdout: string) => {
     for (const rawLine of stdout.split(/\r?\n/)) {
@@ -164,6 +167,10 @@ export function createClaudeStreamParser() {
           observedTotals.outputTokens += next.outputTokens - (previous?.outputTokens ?? 0);
           observedTotals.cachedInputTokens += next.cachedInputTokens - (previous?.cachedInputTokens ?? 0);
           messageUsage.set(key, next);
+          const parentToolUseId = asString(event.parent_tool_use_id, "");
+          if (!parentToolUseId) {
+            lastMainContextTokens = next.inputTokens + next.cachedInputTokens;
+          }
         }
         const content = Array.isArray(message.content) ? message.content : [];
         for (const entry of content) {
@@ -193,6 +200,7 @@ export function createClaudeStreamParser() {
         summary: assistantTexts.join("\n\n").trim(),
         resultJson: null as Record<string, unknown> | null,
         promptBlockedReason,
+        lastMainContextTokens,
       };
     }
 
@@ -218,6 +226,7 @@ export function createClaudeStreamParser() {
       summary,
       resultJson: finalResult,
       promptBlockedReason,
+      lastMainContextTokens,
     };
   };
 }

@@ -5,6 +5,7 @@ import {
   DEFAULT_ACP_ENGINE_WARM_HANDLE_IDLE_MS,
 } from "@paperclipai/adapter-utils/acpx-engine/constants";
 import { DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW } from "./auto-compact.js";
+import { DEFAULT_CLAUDE_RESUME_MAX_CONTEXT_TOKENS } from "./resume-cap.js";
 
 const acpVisible = { visibleWhen: { key: "engine", values: ["acp"] } };
 
@@ -29,6 +30,13 @@ export function getConfigSchema(): AdapterConfigSchema {
         type: "number",
         default: DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW,
         hint: "Context size at which Claude Code compacts the session (sets CLAUDE_CODE_AUTO_COMPACT_WINDOW). 0 leaves Claude Code's own default. An explicit CLAUDE_CODE_AUTO_COMPACT_WINDOW or CLAUDE_AUTOCOMPACT_PCT_OVERRIDE in env wins.",
+      },
+      {
+        key: "resumeMaxContextTokens",
+        label: "Resume cap (tokens)",
+        type: "number",
+        default: DEFAULT_CLAUDE_RESUME_MAX_CONTEXT_TOKENS,
+        hint: "Start a fresh session (with the Paperclip hand-off) instead of resuming when the previous run's last main-thread call carried more context than this. 0 always resumes.",
       },
       {
         key: "agentCommand",
