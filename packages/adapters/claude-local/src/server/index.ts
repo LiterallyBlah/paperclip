@@ -74,6 +74,10 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
+function readPositiveInteger(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
+}
+
 function remoteSessionMetadata(record: Record<string, unknown>): Record<string, unknown> {
   const remoteExecution = normalizeAdapterExecutionTargetSessionIdentity(record.remoteExecution);
   const conversationId = readNonEmptyString(record.sshClaudeConversationId);
@@ -102,6 +106,7 @@ export const sessionCodec: AdapterSessionCodec = {
     const workspaceId = readNonEmptyString(record.workspaceId) ?? readNonEmptyString(record.workspace_id);
     const repoUrl = readNonEmptyString(record.repoUrl) ?? readNonEmptyString(record.repo_url);
     const repoRef = readNonEmptyString(record.repoRef) ?? readNonEmptyString(record.repo_ref);
+    const lastContextTokens = readPositiveInteger(record.lastContextTokens);
     return {
       sessionId,
       ...remoteSessionMetadata(record),
@@ -111,6 +116,7 @@ export const sessionCodec: AdapterSessionCodec = {
       ...(workspaceId ? { workspaceId } : {}),
       ...(repoUrl ? { repoUrl } : {}),
       ...(repoRef ? { repoRef } : {}),
+      ...(lastContextTokens ? { lastContextTokens } : {}),
     };
   },
   serialize(params: Record<string, unknown> | null) {
@@ -128,6 +134,7 @@ export const sessionCodec: AdapterSessionCodec = {
     const workspaceId = readNonEmptyString(params.workspaceId) ?? readNonEmptyString(params.workspace_id);
     const repoUrl = readNonEmptyString(params.repoUrl) ?? readNonEmptyString(params.repo_url);
     const repoRef = readNonEmptyString(params.repoRef) ?? readNonEmptyString(params.repo_ref);
+    const lastContextTokens = readPositiveInteger(params.lastContextTokens);
     return {
       sessionId,
       ...remoteSessionMetadata(params),
@@ -137,6 +144,7 @@ export const sessionCodec: AdapterSessionCodec = {
       ...(workspaceId ? { workspaceId } : {}),
       ...(repoUrl ? { repoUrl } : {}),
       ...(repoRef ? { repoRef } : {}),
+      ...(lastContextTokens ? { lastContextTokens } : {}),
     };
   },
   getDisplayId(params: Record<string, unknown> | null) {
