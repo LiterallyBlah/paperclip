@@ -2055,6 +2055,9 @@ export function createToolGatewayService(
       // retryably while it is down, so a stale error must not hide the tools.
       or(
         inArray(toolConnections.healthStatus, ["ok", "healthy"]),
+        // A call that needed a scope the grant lacks fails on its own; the
+        // tools the granted scopes cover stay usable.
+        and(eq(toolConnections.healthStatus, "degraded"), eq(toolConnections.healthMessage, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE)),
         eq(toolConnections.credentialPolicy, "per_user"),
         eq(toolConnections.transport, "plugin"),
         sql`(exists (select 1 from ${connectionGrants} where ${connectionGrants.companyId} = ${companyId}
