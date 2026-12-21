@@ -3655,6 +3655,13 @@
       "when": 1796564642214,
       "tag": "0523_recovery_coordinator_agent",
       "breakpoints": true
+    },
+    {
+      "idx": 524,
+      "version": "7",
+      "when": 1797888374346,
+      "tag": "0524_routine_assignee_adapter_overrides",
+      "breakpoints": true
     }
   ]
 }
