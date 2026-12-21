@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, routineRevisions, routineRuns, routines,
 } from "@paperclipai/db";
@@ -26,6 +26,7 @@ describePostgres("routine assignee adapter overrides", () => {
   let pinned: { adapterConfig: Record<string, unknown> };
 
   beforeAll(async () => {
+    vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
     database = await startEmbeddedPostgresTestDatabase("paperclip-routine-overrides-");
     db = createDb(database.connectionString);
     await db.insert(authUsers).values({ id: userId, name: "Board", email: "routine-override@example.test", createdAt: new Date(), updatedAt: new Date() });
@@ -48,7 +49,7 @@ describePostgres("routine assignee adapter overrides", () => {
       return { id: run!.id };
     } } });
   }, 60_000);
-  afterAll(async () => { await database?.cleanup(); });
+  afterAll(async () => { vi.unstubAllEnvs(); await database?.cleanup(); });
 
   function app(actor: Express.Request["actor"]) {
     const instance = express();
