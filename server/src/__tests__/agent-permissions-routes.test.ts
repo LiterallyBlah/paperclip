@@ -668,6 +668,107 @@ describe("agent permission routes", () => {
     expect(JSON.stringify(updateCallArgs?.adapterConfig ?? {})).not.toContain("***REDACTED***");
   }, 20_000);
 
+  describe("redaction placeholders written back on save", () => {
+    const storedPlain = "stored-plain-value";
+    const secretRef = {
+      type: "secret_ref",
+      secretId: "44444444-4444-4444-8444-444444444444",
+      version: 2,
+    };
+
+    async function boardApp() {
+      mockAgentService.getById.mockResolvedValue({
+        ...baseAgent,
+        adapterConfig: {
+          env: {
+            EXISTING_VALUE: { type: "plain", value: storedPlain },
+            LEGACY_STRING: "stored-string-value",
+            SECRET_REFERENCE: secretRef,
+          },
+        },
+      });
+      mockAgentService.update.mockResolvedValue(baseAgent);
+      return createApp({
+        type: "board",
+        userId: "board-user",
+        source: "local_implicit",
+        isInstanceAdmin: true,
+        companyIds: [companyId],
+      });
+    }
+
+    it.each(["[REDACTED]", "***REDACTED***"])(
+      "keeps stored values when %s is written back for existing keys",
+      async (placeholder) => {
+        const app = await boardApp();
+        const patchRes = await requestApp(app, (baseUrl) =>
+          request(baseUrl).patch(`/api/agents/${agentId}`).send({
+            adapterConfig: {
+              env: {
+                EXISTING_VALUE: { type: "plain", value: placeholder },
+                LEGACY_STRING: placeholder,
+                SECRET_REFERENCE: secretRef,
+              },
+            },
+          }),
+        );
+
+        expect(patchRes.status).toBe(200);
+        const updateCallArgs = mockAgentService.update.mock.calls[0]?.[1] as
+          | { adapterConfig?: Record<string, unknown> }
+          | undefined;
+        expect(updateCallArgs?.adapterConfig?.env).toEqual({
+          EXISTING_VALUE: { type: "plain", value: storedPlain },
+          LEGACY_STRING: "stored-string-value",
+          SECRET_REFERENCE: secretRef,
+        });
+        expect(JSON.stringify(updateCallArgs?.adapterConfig ?? {})).not.toContain("REDACTED");
+      },
+      20_000,
+    );
+
+    it.each(["[REDACTED]", "***REDACTED***"])(
+      "rejects %s for a key with no stored value",
+      async (placeholder) => {
+        const app = await boardApp();
+        const patchRes = await requestApp(app, (baseUrl) =>
+          request(baseUrl).patch(`/api/agents/${agentId}`).send({
+            adapterConfig: {
+              env: {
+                EXISTING_VALUE: { type: "plain", value: placeholder },
+                NEW_VALUE: { type: "plain", value: placeholder },
+              },
+            },
+          }),
+        );
+
+        expect(patchRes.status).toBe(400);
+        expect(patchRes.body.error).toContain("NEW_VALUE");
+        expect(mockAgentService.update).not.toHaveBeenCalled();
+      },
+      20_000,
+    );
+
+    it("stores ordinary values that merely contain a placeholder", async () => {
+      const app = await boardApp();
+      const patchRes = await requestApp(app, (baseUrl) =>
+        request(baseUrl).patch(`/api/agents/${agentId}`).send({
+          adapterConfig: {
+            env: { NEW_VALUE: { type: "plain", value: "prefix [REDACTED] suffix" } },
+          },
+        }),
+      );
+
+      expect(patchRes.status).toBe(200);
+      const updateCallArgs = mockAgentService.update.mock.calls[0]?.[1] as
+        | { adapterConfig?: Record<string, unknown> }
+        | undefined;
+      expect(updateCallArgs?.adapterConfig?.env).toEqual({
+        NEW_VALUE: { type: "plain", value: "prefix [REDACTED] suffix" },
+      });
+    }, 20_000);
+  });
+
   it("redacts company agent list for authenticated company members without agent admin permission", async () => {
     mockAccessService.canUser.mockResolvedValue(false);
     mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({

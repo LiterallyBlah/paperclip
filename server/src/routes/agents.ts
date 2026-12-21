@@ -494,6 +494,20 @@ async function withHireRunLock<T>(key: string, fn: () => Promise<T>): Promise<T>
   }
 }
 
+// Every mask the server or UI emits in place of a plain env value:
+// redactAgentAdapterConfig / the agent detail UI use "***REDACTED***" and the
+// request-log redactor uses "[REDACTED]".
+const REDACTED_ENV_PLACEHOLDERS: ReadonlySet<string> = new Set([REDACTED_EVENT_VALUE, "[REDACTED]"]);
+
+function isRedactedPlainEnvValue(value: unknown): boolean {
+  if (typeof value === "string") return REDACTED_ENV_PLACEHOLDERS.has(value);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const binding = value as Record<string, unknown>;
+  return binding.type === "plain"
+    && typeof binding.value === "string"
+    && REDACTED_ENV_PLACEHOLDERS.has(binding.value);
+}
+
 export function agentRoutes(
   db: Db,
   options: {
@@ -2949,19 +2963,19 @@ export function agentRoutes(
     existingConfig: Record<string, unknown>,
   ): Record<string, unknown> {
     const requestedEnv = asRecord(requestedConfig.env);
-    const existingEnv = asRecord(existingConfig.env);
-    if (!requestedEnv || !existingEnv) return requestedConfig;
+    if (!requestedEnv) return requestedConfig;
+    const existingEnv = asRecord(existingConfig.env) ?? {};
 
+    // A plain env value that is exactly a redaction mask is a display
+    // placeholder written back by a client, never a real value: keep the
+    // stored value, or reject when there is nothing stored to keep.
     const restoredEnv = { ...requestedEnv };
     for (const [key, value] of Object.entries(requestedEnv)) {
-      const binding = asRecord(value);
-      if (
-        binding?.type === "plain"
-        && binding.value === REDACTED_EVENT_VALUE
-        && Object.prototype.hasOwnProperty.call(existingEnv, key)
-      ) {
-        restoredEnv[key] = existingEnv[key];
+      if (!isRedactedPlainEnvValue(value)) continue;
+      if (!Object.prototype.hasOwnProperty.call(existingEnv, key)) {
+        throw badRequest(`Environment value for "${key}" is a redaction placeholder; enter the real value`);
       }
+      restoredEnv[key] = existingEnv[key];
     }
     return { ...requestedConfig, env: restoredEnv };
   }
@@ -3232,8 +3246,7 @@ export function agentRoutes(
         // Permit testing a prospective adapter switch, but do not transfer
         // hidden values from the saved adapter into an unrelated harness.
         if (!canRestoreEnv && Object.values(parseObject(inputAdapterConfig.env)).some(value => {
-          const binding = asRecord(value);
-          return binding?.type === "plain" && binding.value === REDACTED_EVENT_VALUE;
+          return isRedactedPlainEnvValue(value);
         })) {
           throw unprocessable("Re-enter environment values when testing a different adapter");
         }
