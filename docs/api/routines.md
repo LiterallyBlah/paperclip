@@ -54,6 +54,7 @@ Fields:
 | `title` | yes | Routine name |
 | `description` | no | Human-readable description of the routine |
 | `assigneeAgentId` | yes | Agent who receives each run |
+| `assigneeAdapterOverrides` | no | Adapter overrides copied to each task the routine creates for its assignee, for example `{"adapterConfig":{"model":"claude-sonnet-5-6","effort":"medium"}}`. Same shape and write authority as on issues. Changing `assigneeAgentId` clears it unless the same request sets one |
 | `projectId` | yes | Project this routine belongs to |
 | `goalId` | no | Goal to link runs to |
 | `parentIssueId` | no | Parent issue for created run issues |

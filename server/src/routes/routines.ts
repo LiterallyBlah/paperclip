@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { executionWorkspaces, issues, projects, projectWorkspaces, routineRevisions, type Db } from "@paperclipai/db";
@@ -30,6 +31,8 @@ import { agentPersonInCompany } from "./agent-person-authz.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { badRequest, forbidden, HttpError, notFound, unauthorized, unprocessable, unsupportedMediaType } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
+import { taskAiConnectionPinAuthz } from "./task-ai-connection-pin-authz.js";
+import { assertNoAgentHostWorkspaceCommandMutation, collectIssueWorkspaceCommandPaths } from "./workspace-command-authz.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 /** Filters for the routine list; all are applied in the query, before any limit. */
@@ -53,6 +56,7 @@ export function routineRoutes(
   });
   const documentAnnotationsSvc = documentAnnotationService(db);
   const access = accessService(db);
+  const aiConnectionPins = taskAiConnectionPinAuthz(db);
   const routineDocumentKey = "description";
 
   function parseBooleanQuery(value: unknown) {
@@ -134,6 +138,31 @@ export function routineRoutes(
       if (!membership || membership.status !== "active" || membership.membershipRole === "viewer") return false;
     }
     return access.canUser(companyId, req.actor.userId, "tasks:assign");
+  }
+
+  /**
+   * A routine's `assigneeAdapterOverrides` become its tasks' overrides, so
+   * writing them needs what writing them on a task needs. `undefined` leaves
+   * them unchanged. Overrides belong to one assignee: when the assignee
+   * changes there is nothing to carry over, so a pin the request repeats is
+   * checked for the new assignee as a new pin.
+   */
+  async function assertAdapterOverridesWrite(req: Request, input: {
+    companyId: string;
+    existing: { assigneeAgentId: string | null; assigneeAdapterOverrides?: unknown } | null;
+    nextOverrides: unknown;
+    assigneeAgentId: string | null;
+  }) {
+    assertNoAgentHostWorkspaceCommandMutation(
+      req,
+      collectIssueWorkspaceCommandPaths({ assigneeAdapterOverrides: input.nextOverrides }),
+    );
+    await aiConnectionPins.assertPinWrite(req, {
+      companyId: input.companyId,
+      existingOverrides: input.existing?.assigneeAgentId === input.assigneeAgentId ? input.existing.assigneeAdapterOverrides : null,
+      nextOverrides: input.nextOverrides,
+      assigneeAgentId: input.assigneeAgentId,
+    });
   }
 
   function assertCanManageCompanyRoutine(req: Request, companyId: string, assigneeAgentId?: string | null) {
@@ -425,6 +454,12 @@ export function routineRoutes(
     await assertTargetParentIssueReadable(req, companyId, req.body.parentIssueId);
     await assertBoardCanAssignTasks(req, companyId);
     assertCanManageCompanyRoutine(req, companyId, req.body.assigneeAgentId);
+    await assertAdapterOverridesWrite(req, {
+      companyId,
+      existing: null,
+      nextOverrides: req.body.assigneeAdapterOverrides,
+      assigneeAgentId: req.body.assigneeAgentId ?? null,
+    });
     const created = await svc.create(companyId, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -738,6 +773,12 @@ export function routineRoutes(
       await assertBoardCanAssignTasks(req, routine.companyId);
       await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId && !assigneeWillChange);
     }
+    await assertAdapterOverridesWrite(req, {
+      companyId: routine.companyId,
+      existing: routine,
+      nextOverrides: req.body.assigneeAdapterOverrides,
+      assigneeAgentId: assigneeWillChange ? req.body.assigneeAgentId : routine.assigneeAgentId,
+    });
     const actsFor = req.actor.type === "agent" ? await agentActsForRoutinePerson(req, routine) : null;
     const updated = await svc.update(routine.id, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
@@ -800,7 +841,7 @@ export function routineRoutes(
         eq(routineRevisions.id, req.params.revisionId as string),
       ));
     const restoredRoutine = (targetRevision?.snapshot as {
-      routine?: { projectId?: unknown; parentIssueId?: unknown };
+      routine?: { projectId?: unknown; parentIssueId?: unknown; assigneeAgentId?: string | null; assigneeAdapterOverrides?: unknown };
     } | undefined)?.routine;
     const restoredProjectId = restoredRoutine?.projectId;
     if (restoredProjectId && restoredProjectId !== routine.projectId) {
@@ -815,6 +856,20 @@ export function routineRoutes(
     // person it acts for must be allowed to assign. (The service refuses any agent restore that would
     // hand the routine to another agent.)
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
+    // Restoring overrides the routine does not have now is a write of them.
+    if (restoredRoutine) {
+      const restoredAssigneeAgentId = restoredRoutine.assigneeAgentId ?? null;
+      const restoredOverrides = restoredRoutine.assigneeAdapterOverrides ?? null;
+      if (restoredAssigneeAgentId !== routine.assigneeAgentId
+        || !isDeepStrictEqual(restoredOverrides, routine.assigneeAdapterOverrides ?? null)) {
+        await assertAdapterOverridesWrite(req, {
+          companyId: routine.companyId,
+          existing: routine,
+          nextOverrides: restoredOverrides,
+          assigneeAgentId: restoredAssigneeAgentId,
+        });
+      }
+    }
     // The restore body was never validated; keep that, and read only the optional guard.
     const { baseRevisionId } = restoreRoutineRevisionSchema.parse(
       req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {},

@@ -581,6 +581,7 @@ function routineRevisionSnapshotRoutine(routine: RoutineRow): RoutineRevisionSna
     title: routine.title,
     description: routine.description,
     assigneeAgentId: routine.assigneeAgentId,
+    assigneeAdapterOverrides: routine.assigneeAdapterOverrides ?? null,
     priority: routine.priority as RoutineRevisionSnapshotV1["routine"]["priority"],
     status: routine.status as RoutineRevisionSnapshotV1["routine"]["status"],
     concurrencyPolicy: routine.concurrencyPolicy as RoutineRevisionSnapshotV1["routine"]["concurrencyPolicy"],
@@ -2013,6 +2014,11 @@ export function routineService(
             status: "todo",
             priority: input.routine.priority,
             assigneeAgentId,
+            // The override was authorised for the routine's own assignee, so a
+            // run handed to another agent does not carry it.
+            assigneeAdapterOverrides: assigneeAgentId === input.routine.assigneeAgentId
+              ? input.routine.assigneeAdapterOverrides ?? null
+              : null,
             createdByAgentId: input.source === "manual" ? input.actor?.agentId ?? null : null,
             createdByUserId: manualRunnerUserId,
             responsibleUserId,
@@ -2527,6 +2533,7 @@ export function routineService(
             title: input.title,
             description: input.description ?? null,
             assigneeAgentId: input.assigneeAgentId ?? null,
+            assigneeAdapterOverrides: input.assigneeAdapterOverrides ?? null,
             priority: input.priority,
             status,
             concurrencyPolicy: input.concurrencyPolicy,
@@ -2674,6 +2681,9 @@ export function routineService(
           title: nextTitle,
           description: nextDescription,
           assigneeAgentId: nextAssigneeAgentId,
+          assigneeAdapterOverrides: patch.assigneeAdapterOverrides !== undefined
+            ? patch.assigneeAdapterOverrides
+            : nextAssigneeAgentId === locked.assigneeAgentId ? locked.assigneeAdapterOverrides : null,
           priority: patch.priority ?? locked.priority,
           status: nextStatus,
           concurrencyPolicy: patch.concurrencyPolicy ?? locked.concurrencyPolicy,
@@ -2743,6 +2753,7 @@ export function routineService(
             title: candidate.title,
             description: candidate.description,
             assigneeAgentId: candidate.assigneeAgentId,
+            assigneeAdapterOverrides: candidate.assigneeAdapterOverrides,
             priority: candidate.priority,
             status: candidate.status,
             concurrencyPolicy: candidate.concurrencyPolicy,
@@ -3148,6 +3159,7 @@ export function routineService(
             title: routineSnapshot.title,
             description: routineSnapshot.description,
             assigneeAgentId: routineSnapshot.assigneeAgentId,
+            assigneeAdapterOverrides: (routineSnapshot.assigneeAdapterOverrides ?? null) as Record<string, unknown> | null,
             priority: routineSnapshot.priority,
             status: routineSnapshot.status,
             concurrencyPolicy: routineSnapshot.concurrencyPolicy,
