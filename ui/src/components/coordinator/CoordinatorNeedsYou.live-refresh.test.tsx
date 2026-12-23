@@ -56,6 +56,12 @@ vi.mock("motion/react", () => ({
   motion: { div: ({ children, id, tabIndex }: { children: ReactNode; id?: string; tabIndex?: number }) => <div id={id} tabIndex={tabIndex}>{children}</div> },
 }));
 vi.mock("@/components/PropertiesPanel", () => ({ PROPERTIES_PANE_HEADER_SLOT_ID: "test-sidebar" }));
+// The written answer is the rich editor; a plain textarea stands in for it here.
+vi.mock("@/components/task-chat/TaskChatRichInput", () => ({
+  TaskChatRichInput: ({ value, onChange }: { value: string; onChange: (value: string) => void }) => (
+    <textarea value={value} onChange={(event) => onChange(event.target.value)} />
+  ),
+}));
 vi.mock("@/components/DecisionResolver", () => ({ DecisionResolver: () => null }));
 
 function questionFor(id: string): IssueThreadInteraction {

@@ -1002,7 +1002,8 @@ describeEmbeddedPostgres("issue review attention", () => {
       (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
     }
 
-    expect(consolidatedQueryCount).toBe(1);
+    // Upstream's one consolidated query plus the fork's live-blocker read.
+    expect(consolidatedQueryCount).toBe(2);
     expect(consolidatedWithHints.get(externalWaitIssueId)).toMatchObject({
       state: "covered",
       paths: [expect.objectContaining({ kind: "external_response", ref: fakeDecisionId })],

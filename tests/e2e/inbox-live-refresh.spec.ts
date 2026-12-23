@@ -47,8 +47,8 @@ test("an open Inbox card keeps its text and focus through sustained live events"
   const card = page.locator("article.coordinator-decision-card", { hasText: "Typed card" });
   await expect(card).toBeVisible({ timeout: 60_000 });
   await card.getByRole("radio", { name: /I'll describe it/ }).click();
-  // The option's own answer field is the rich editor, not a textarea.
-  const box = card.getByTestId("question-option-answer-composer").locator('[contenteditable="true"]');
+  // The option's own answer field is the rich editor, not a plain textarea.
+  const box = card.getByRole("textbox", { name: "editable markdown" });
   await box.click();
   let expected = "Half-typed answer:";
   await page.keyboard.type(expected);

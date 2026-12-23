@@ -4,6 +4,7 @@ import type { PaperclipQuestionResponse } from "@paperclipai/adapter-utils";
 import type { AskUserQuestionsInteraction } from "@paperclipai/shared";
 import { captureProductAnalyticsEvent } from "@/lib/analytics/product-analytics";
 import { clearDraft, loadStructuredDraft, saveStructuredDraft } from "./composer-draft";
+import { linkInteractionDraftStore } from "./interaction-drafts";
 
 export type QuestionView = "inbox" | "task";
 export type QuestionDraft = {
@@ -22,8 +23,20 @@ export function questionDraftKey(companyId: string | null | undefined, userId: s
 export function interactionQuestionDraftKey(interaction: AskUserQuestionsInteraction, userId?: string | null) {
   const decisionId = interaction.sourceRunId && interaction.payload.runtimeRequestId
     ? `runtime:${interaction.sourceRunId}:${interaction.payload.runtimeRequestId}` : interaction.id;
-  return questionDraftKey(interaction.companyId, userId, decisionId);
+  const key = questionDraftKey(interaction.companyId, userId, decisionId);
+  if (key) keysByInteraction.set(interaction.id, (keysByInteraction.get(interaction.id) ?? new Set()).add(key));
+  return key;
 }
+
+/** Fork: saved question drafts this page has shown, found by interaction id (see interaction-drafts). */
+const keysByInteraction = new Map<string, Set<string>>();
+
+linkInteractionDraftStore({
+  ids: () => [...keysByInteraction].filter(([, keys]) => [...keys].some(key => readDraft(key))).map(([id]) => id),
+  clear: (interactionId) => {
+    for (const key of keysByInteraction.get(interactionId) ?? []) if (readDraft(key)) retireQuestionDraft(key);
+  },
+});
 
 export function retireQuestionDraft(key?: string) {
   if (key) {

@@ -2529,7 +2529,7 @@ describe("IssueThreadInteractionCard drafts across refreshes", () => {
     act(() => {
       root?.render(
         <QueryClientProvider client={queryClient}><TooltipProvider><ThemeProvider>
-          <IssueThreadInteractionCard interaction={interaction} {...props} />
+          <IssueThreadInteractionCard currentUserId={issueThreadInteractionFixtureMeta.currentUserId} onSubmitInteractionAnswers={async () => undefined} interaction={interaction} {...props} />
         </ThemeProvider></TooltipProvider></QueryClientProvider>,
       );
     });

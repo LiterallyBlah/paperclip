@@ -202,6 +202,8 @@ describe("return to executor: resubmission and later decisions (criterion 3)", (
     expect(resubmitted.patch).toMatchObject({ status: "in_review", assigneeAgentId: reviewerAgentId, assigneeUserId: null });
     expect(resubmitted.patch.executionState).toEqual({
       ...pendingReviewState(),
+      // Reopening the stage is a new attempt (upstream #24330).
+      currentStageAttemptId: expect.any(String),
       reviewRequest: null,
     });
   });
@@ -216,7 +218,10 @@ describe("return to executor: resubmission and later decisions (criterion 3)", (
 
     expect(afterReturn.decision).toEqual(reference.decision);
     expect(afterReturn.decision).toMatchObject({ outcome: "changes_requested", stageId: reviewStageId });
-    expect(afterReturn.patch).toEqual(reference.patch);
+    const withoutAttempt = (patch: typeof reference.patch) => ({
+      ...patch, executionState: { ...patch.executionState as object, currentStageAttemptId: null },
+    });
+    expect(withoutAttempt(afterReturn.patch)).toEqual(withoutAttempt(reference.patch));
     // 2 + 1 reaches maxReviewRounds 3: the stage escalates to the managing agent.
     expect(afterReturn.patch).toMatchObject({ status: "in_review", assigneeAgentId: managerAgentId });
     expect(afterReturn.patch.executionState).toMatchObject({

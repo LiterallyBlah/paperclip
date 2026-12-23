@@ -29,6 +29,12 @@ const user = (userId: string) => ({ type: "user" as const, agentId: null, userId
 
 type Issue = Record<string, unknown> & { executionState: Record<string, unknown> | null };
 
+/** Each opened stage gets a random attempt id (upstream #24330); compare everything else. */
+function sameAttempt(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value, (key, entry) =>
+    key === "currentStageAttemptId" && typeof entry === "string" ? "attempt" : entry));
+}
+
 /** A user hold left by the cap escalation (no escalation marker, as written by the PRE release). */
 function userHeldIssue(overrides: Partial<Issue> = {}, stateOverrides: Record<string, unknown> = {}): Issue {
   return {
@@ -405,7 +411,7 @@ describe("BLA-501 new cap escalations with a delegate", () => {
     const withoutDelegate = transition(issue, {
       actor: { agentId: reviewerAgentId }, requestedStatus: "in_progress", commentBody: "rc", delegate: null,
     });
-    expect(withDelegate).toEqual(withoutDelegate);
+    expect(sameAttempt(withDelegate)).toEqual(sameAttempt(withoutDelegate));
     // Default route: the creator agent (BLA-293).
     expect(withDelegate.patch).toMatchObject({
       assigneeAgentId: creatorAgentId,
@@ -431,7 +437,7 @@ describe("BLA-501 new cap escalations with a delegate", () => {
       requestedAssigneePatch: {}, actor: { agentId: reviewerAgentId }, commentBody: "rc",
       reviewEscalationDelegateAgentId: delegate,
     });
-    expect(run(delegateAgentId)).toEqual(run(null));
+    expect(sameAttempt(run(delegateAgentId))).toEqual(sameAttempt(run(null)));
   });
 });
 
@@ -464,7 +470,7 @@ describe("BLA-501 default unchanged without a delegate", () => {
         return { error: (error as Error).message, status: (error as { status?: number }).status };
       }
     };
-    expect(outcome(null)).toEqual(outcome(undefined));
+    expect(sameAttempt(outcome(null))).toEqual(sameAttempt(outcome(undefined)));
   });
 
   it("without a delegate a resubmission after capped changes opens a configured-reviewer round", () => {

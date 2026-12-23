@@ -229,6 +229,7 @@ Branch `update/v2026.1221.0` merges upstream `v2026.1221.0` (`f5ed6c430eaae358e0
 - `connection-intent-delivery.ts`: upstream's current-task check runs first, then our shared-card recovery.
 - `routes/issues.ts`: our attention redaction runs on top of upstream's relation-edge redaction.
 - `IssueThreadInteractionCard.tsx` / `QuestionForm.tsx`: upstream's shared question draft (#24468, #24469) replaces our draft hook; our draft, Markdown and collapse tests pass on it.
+- `ui/src/lib/interaction-drafts.ts` / `question-draft.ts`: upstream keeps question answers in browser storage, which our clear-on-close and clear-on-access-denied paths did not reach. The question store now registers itself with ours, so both paths clear it too (`interaction-drafts.question.test.ts`).
 - App catalog: Muse Code is `a130`, catalog count 109.
 
 **Tests fitted (test-only):** `AttentionQueueRow.test.tsx` uses upstream's new wording ("or a user can respond"). The reviewed copies in `scripts/ci/fixtures/` match the fork's `setup-supertest.ts` and `isolated-test-home.ts`. `tests/runner-e2e/report-lock.{json,patch}` and `source-sdk-public-inputs.json` are re-pinned to the merged lock and tree.

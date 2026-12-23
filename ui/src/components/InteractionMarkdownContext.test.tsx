@@ -243,9 +243,9 @@ describe("Markdown decision context in the thread card", () => {
     const host = mount(<IssueThreadInteractionCard interaction={interaction} onSubmitInteractionAnswers={vi.fn()} />);
     const other = [...host.querySelectorAll("button")].find((b) => b.textContent === "Other")!;
     act(() => other.click());
-    const textarea = host.querySelector("textarea")!;
-    expect(textarea.hasAttribute("aria-label")).toBe(false);
-    const name = textarea
+    const field = host.querySelector("[data-question-answer]")!;
+    expect(field.hasAttribute("aria-label")).toBe(false);
+    const name = field
       .getAttribute("aria-labelledby")!
       .split(" ")
       .map((id) => document.getElementById(id)?.textContent?.trim())

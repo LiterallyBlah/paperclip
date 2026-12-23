@@ -4670,7 +4670,11 @@ describe("AI connection recovery delivery", () => {
       }
 
       if (mode === "automatic") {
-        await satisfiedConnectionIntentService(db).sweepPending();
+        // One sweep reads 50 cards and earlier cases leave more than that pending; rotate through them all.
+        const pending = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+          eq(issueThreadInteractions.kind, "connection_intent"), eq(issueThreadInteractions.status, "pending")));
+        const sweeper = satisfiedConnectionIntentService(db);
+        for (let seen = 0; seen <= pending.length; seen += 50) await sweeper.sweepPending();
       } else {
         const [agentRow] = await db.select().from(agents).where(eq(agents.id, runtimeAgentId));
         await intents.complete(card!.interactionId!, account.connectionId, userId, {
