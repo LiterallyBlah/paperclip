@@ -964,6 +964,21 @@ describe("plugin tool and bridge authz", () => {
     }));
   });
 
+  it("rejects a plugin stream subscription for a company outside the actor's access", async () => {
+    readyPlugin();
+    const subscribe = vi.fn();
+    const { app } = await createApp(boardActor(), {}, {
+      bridgeDeps: { workerManager: {}, streamBus: { subscribe, publish: vi.fn() } },
+    });
+
+    const res = await request(app)
+      .get(`/api/plugins/${pluginId}/bridge/stream/progress`)
+      .query({ companyId: companyB });
+
+    expect(res.status).toBe(403);
+    expect(subscribe).not.toHaveBeenCalled();
+  });
+
   it("allows agent-scoped plugin actions with authenticated actor context", async () => {
     readyPlugin();
     const call = vi.fn().mockResolvedValue({ ok: true });

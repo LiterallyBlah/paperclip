@@ -47,6 +47,7 @@ import { pluginCapabilityValidator } from "./plugin-capability-validator.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { announcePluginManifestChange } from "./plugin-manifest-revision.js";
 import type { PluginWorkerManager, WorkerStartOptions, WorkerToHostHandlers } from "./plugin-worker-manager.js";
+import { publishPluginStreamNotification, type PluginStreamBus } from "./plugin-stream-bus.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginJobScheduler } from "./plugin-job-scheduler.js";
 import type { PluginJobStore } from "./plugin-job-store.js";
@@ -404,6 +405,8 @@ export interface PluginInstallOptions {
 export interface PluginRuntimeServices {
   /** Worker process manager for spawning and managing plugin workers. */
   workerManager: PluginWorkerManager;
+  /** Stream bus that fans worker stream notifications out to SSE clients. */
+  streamBus?: PluginStreamBus;
   /** Event bus for registering plugin event subscriptions. */
   eventBus: PluginEventBus;
   /** Job scheduler for registering plugin cron jobs. */
@@ -2357,6 +2360,7 @@ export function pluginLoader(
 
     const {
       workerManager,
+      streamBus,
       eventBus,
       jobScheduler,
       jobStore,
@@ -2460,6 +2464,9 @@ export function pluginLoader(
         // set is exactly the plugin's configured companies — proactive access
         // never reaches an unconfigured company.
         proactiveCompanyScopes: configRows.map((row) => row.companyId),
+        onStreamNotification: streamBus
+          ? (method, params) => publishPluginStreamNotification(streamBus, pluginId, method, params)
+          : undefined,
       };
 
       if (prebuiltOnly) {
