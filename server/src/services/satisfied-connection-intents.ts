@@ -251,6 +251,28 @@ export type AiBlockedTaskRecovery = {
   actionIds: string[];
 };
 
+/** A person, or the assignee itself, made the latest block since this run began. Connection repair must not lift it. */
+export async function deliberatelyBlockedSinceRun(
+  db: Db,
+  task: Pick<Task, "id" | "companyId">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "startedAt" | "createdAt">,
+  assigneeAgentId: string | null,
+): Promise<boolean> {
+  const [latestBlockActivity] = await db.select({
+    actorType: activityLog.actorType,
+    actorId: activityLog.actorId,
+    agentId: activityLog.agentId,
+    details: activityLog.details,
+  }).from(activityLog).where(and(
+    eq(activityLog.companyId, task.companyId),
+    eq(activityLog.entityType, "issue"),
+    eq(activityLog.entityId, task.id),
+    gte(activityLog.createdAt, run.startedAt ?? run.createdAt),
+    blockedStatusDetailsSql(activityLog.details),
+  )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+  return Boolean(latestBlockActivity) && ["user", "assignee"].includes(attributeBlock(latestBlockActivity, assigneeAgentId));
+}
+
 /** The same recovery must own both automatic retirement and reopening a block. */
 export async function currentAiBlockedTaskRecovery(
   db: Db,
@@ -296,22 +318,7 @@ export async function currentAiBlockedTaskRecovery(
       eq(chatEndpoints.externalExecutionPolicy, "restricted"))).limit(1);
   if (restrictedChat) return null;
 
-  const blockFloor = latest.startedAt ?? latest.createdAt;
-  const [latestBlockActivity] = await db.select({
-    actorType: activityLog.actorType,
-    actorId: activityLog.actorId,
-    agentId: activityLog.agentId,
-    details: activityLog.details,
-  }).from(activityLog).where(and(
-    eq(activityLog.companyId, task.companyId),
-    eq(activityLog.entityType, "issue"),
-    eq(activityLog.entityId, task.id),
-    gte(activityLog.createdAt, blockFloor),
-    blockedStatusDetailsSql(activityLog.details),
-  )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
-  if (latestBlockActivity && ["user", "assignee"].includes(attributeBlock(latestBlockActivity, issue.assigneeAgentId))) {
-    return null;
-  }
+  if (await deliberatelyBlockedSinceRun(db, task, latest, issue.assigneeAgentId)) return null;
 
   const openActions = await db.select({
     id: issueRecoveryActions.id,

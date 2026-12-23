@@ -2,7 +2,7 @@ import { isAgentAwaitingSetup, requestAgentLifecycleRecheckInTransaction } from 
 import { agents, companies } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { connectionIntentService } from "./connection-intents.js";
-import { connectionContinuationPendingResponse, currentAiBlockedTaskRecovery, findSatisfiedConnection, satisfiedConnectionIntentService } from "./satisfied-connection-intents.js";
+import { connectionContinuationPendingResponse, currentAiBlockedTaskRecovery, deliberatelyBlockedSinceRun, findSatisfiedConnection, satisfiedConnectionIntentService } from "./satisfied-connection-intents.js";
 import { and, eq, isNull, lte, asc, notInArray, or, sql, desc } from "drizzle-orm";
 import { isRetiredSatisfiedConnectionIntent, connectionIntentPayloadSchema } from "@paperclipai/shared";
 import { isAiAuthenticationRepairable, isAiConnectionConfigurationFailure } from "./ai-auth-failure.js";
@@ -105,13 +105,14 @@ async function latestRunWaitingOnAiRepair(
 
 async function linkedConfigurationRecovery(
   db: Db,
-  issue: Pick<typeof issues.$inferSelect, "id" | "companyId">,
+  issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "assigneeAgentId">,
   sourceRunId: string | null | undefined,
 ) {
   const latest = await latestRunWaitingOnAiRepair(db, issue, sourceRunId, isAiConnectionConfigurationFailure);
   if (!latest) return null;
   const action = await issueRecoveryActionService(db).getActiveForIssue(issue.companyId, issue.id, db);
   if (!action || action.cause !== "configuration_incomplete" || action.evidence.latestRunId !== latest.id) return null;
+  if (await deliberatelyBlockedSinceRun(db, issue, latest, issue.assigneeAgentId)) return null;
   return { runId: latest.id, actionIds: [action.id] };
 }
 
