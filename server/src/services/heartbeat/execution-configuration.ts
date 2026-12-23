@@ -16,8 +16,9 @@ import { AI_CONNECTION_BUSY_RETRY_REASON, extractWakeCommentIds, isNonAssigneeWo
 import { createAgentIdentityRedactor, secretEnvironmentValues } from "../agent-identity-redaction.js";
 import { agentIdentityService, supportsManagedAgentIdentity } from "../agent-identity.js";
 import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "../ai-connection-configuration-failure.js";
+import { AI_AUTH_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings, AI_CONFIG_ENV_KEYS } from "../ai-connection-runtime.js";
+import { assertCompanyAiBillingPolicyAllowsConnection } from "../ai-billing-policy.js";
 import { HttpError } from "../../errors.js";
-import { AI_AUTH_ENV_KEYS, AI_CONFIG_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings } from "../ai-connection-runtime.js";
 import { getDefaultCloudTrialInferenceController } from "../cloud-trial-inference.js";
 import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
 import { managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
@@ -219,9 +220,18 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     );
 
   const isCloudTrial = !aiBinding && isAgentUsingCloudTrialInference(agent.runtimeConfig);
+  if (isCloudTrial) {
+    await assertCompanyAiBillingPolicyAllowsConnection(
+      db,
+      agent.companyId,
+      { method: "api_key", provider: "openrouter" },
+      { forRunAdmission: true },
+    );
+  }
   const stripAiEnv = Boolean(aiBinding) || isCloudTrial;
   const { resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest } =
     await time("configuration_secrets", () => resolveExecutionRunAdapterConfig({
+      db,
       managedAiCredentials: stripAiEnv,
       managedGitHubCredentials: !useHostGitHub,
       companyId: agent.companyId,

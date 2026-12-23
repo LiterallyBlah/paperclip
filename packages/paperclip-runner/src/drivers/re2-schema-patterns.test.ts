@@ -143,8 +143,9 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   // Measure both inputSchema UTF-8 bytes and full tool declaration UTF-8 bytes (name + description + inputSchema).
   const totalSchemaBytes = listed.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool.inputSchema), "utf8"), 0);
   const totalDeclarationBytes = listed.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool), "utf8"), 0);
-  expect(totalSchemaBytes).toBeLessThan(25_000);
-  expect(totalDeclarationBytes).toBeLessThan(35_000);
+  // The case tools take the catalog to 25.6 kB (35.6 kB with declarations), still far below the 82 kB client budget.
+  expect(totalSchemaBytes).toBeLessThan(26_500);
+  expect(totalDeclarationBytes).toBeLessThan(36_500);
   for (const tool of listed as Array<{ name: string; description?: string }>) {
     expect(Buffer.byteLength(tool.description ?? "", "utf8")).toBeLessThanOrEqual(120);
   }
@@ -197,7 +198,7 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   bridges.push(liveBridge);
   const liveListed = (await rpc(liveBridge, { id: 1, method: "tools/list" })).result.tools!;
   const liveTotalBytes = liveListed.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool), "utf8"), 0);
-  expect(liveTotalBytes).toBeLessThan(36_000);
+  expect(liveTotalBytes).toBeLessThan(40_500);
   const liveHumanInput = liveListed.find(tool => tool.name === "request_human_input")!;
   expect(Buffer.byteLength(JSON.stringify(liveHumanInput), "utf8")).toBeLessThan(2_500);
   expect(((liveHumanInput.inputSchema.properties as Record<string, { properties?: Record<string, unknown> }>).payload?.properties)).not.toHaveProperty("questions");

@@ -1872,11 +1872,6 @@ export function routineService(
       await assertAgentInteraction(tx, { companyId: input.routine.companyId, actorAgentId: interactionActorAgentId,
         actorCompanyId: interactionActorCompanyId,
         operation: "assign", targetAgentId: assigneeAgentId, parentIssueId: input.routine.parentIssueId,
-        // No row locks here. The issue insert (parent FK) and the assignee wakeup run on other
-        // pooled connections while this transaction holds the routine lock, so a parent or agent
-        // lock taken here makes them wait on this transaction. Postgres cannot see that as a
-        // deadlock; it ends only at lock_timeout (BLA-7676 manual runs, BLA-8227 scheduled runs).
-        // issueService.create re-checks an agent creator's assign + parent under its own locks.
         texts: [title, description ?? ""], lock: false });
 
       if (input.trigger && (input.source === "webhook" || input.source === "schedule")) {

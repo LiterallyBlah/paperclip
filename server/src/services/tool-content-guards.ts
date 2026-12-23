@@ -1,4 +1,4 @@
-import { containsSigV4PresignedUrl } from "@paperclipai/adapter-utils/command-redaction";
+import { containsTransferCapabilityUrl } from "@paperclipai/adapter-utils/command-redaction";
 import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata } from "@paperclipai/shared";
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { redactEventPayload, redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
@@ -41,10 +41,88 @@ function stableSerialize(value: unknown): string {
   return `{${entries.join(",")}}`;
 }
 
-function scanPromptInjection(value: unknown): string[] {
+function normalizePreservedSpanForPromptScan(span: string): [string, string] {
+  const separatorNormalized = span
+    .replace(/%20|%09|%0[ad]/gi, " ")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/[._~+\/=-]+/g, " ");
+  const lettersOnly = separatorNormalized.replace(/[^A-Za-z]+/g, " ");
+  return [separatorNormalized, lettersOnly];
+}
+
+function extractPreservedStringSpans(auditText: string, liveText: string): string[] {
+  if (auditText === liveText) return [];
+  if (auditText === REDACTED_EVENT_VALUE) return [liveText];
+  const anchors = auditText.split(REDACTED_EVENT_VALUE);
+  if (anchors.length <= 1) return [liveText];
+  const spans: string[] = [];
+  let cursor = 0;
+  for (let i = 0; i < anchors.length; i += 1) {
+    const anchor = anchors[i]!;
+    if (i === 0) {
+      if (!liveText.startsWith(anchor)) return [liveText];
+      cursor = anchor.length;
+      continue;
+    }
+    const isLast = i === anchors.length - 1;
+    let nextIndex: number;
+    if (anchor === "") {
+      nextIndex = isLast ? liveText.length : cursor;
+    } else if (isLast) {
+      if (!liveText.endsWith(anchor)) return [liveText];
+      nextIndex = liveText.length - anchor.length;
+    } else {
+      nextIndex = liveText.indexOf(anchor, cursor);
+    }
+    if (nextIndex < cursor) return [liveText];
+    if (nextIndex > cursor) {
+      spans.push(liveText.slice(cursor, nextIndex));
+    }
+    cursor = nextIndex + anchor.length;
+  }
+  return spans.length > 0 ? spans : [liveText];
+}
+
+function collectPreservedSpans(auditNode: unknown, liveNode: unknown, out: string[] = []): string[] {
+  if (Object.is(auditNode, liveNode)) return out;
+  if (typeof liveNode === "string") {
+    if (typeof auditNode === "string") {
+      for (const span of extractPreservedStringSpans(auditNode, liveNode)) {
+        if (span !== REDACTED_EVENT_VALUE) out.push(span);
+      }
+    } else {
+      out.push(liveNode);
+    }
+    return out;
+  }
+  if (Array.isArray(liveNode)) {
+    const auditArr = Array.isArray(auditNode) ? auditNode : [];
+    for (let i = 0; i < liveNode.length; i += 1) {
+      collectPreservedSpans(auditArr[i], liveNode[i], out);
+    }
+    return out;
+  }
+  if (isPlainObject(liveNode)) {
+    const auditObj = isPlainObject(auditNode) ? auditNode : {};
+    for (const [key, value] of Object.entries(liveNode)) {
+      collectPreservedSpans(auditObj[key], value, out);
+    }
+    return out;
+  }
+  return out;
+}
+
+function scanPromptInjection(value: unknown, options?: { normalizeSeparators?: boolean }): string[] {
   const text = typeof value === "string" ? value : stableSerialize(value);
+  const normalizedVariants = options?.normalizeSeparators
+    ? normalizePreservedSpanForPromptScan(text)
+    : null;
   return PROMPT_INJECTION_PATTERNS
-    .filter((pattern) => pattern.re.test(text))
+    .filter(
+      (pattern) =>
+        pattern.re.test(text) ||
+        (normalizedVariants !== null && normalizedVariants.some((variant) => pattern.re.test(variant))),
+    )
     .map((pattern) => pattern.code);
 }
 
@@ -116,11 +194,11 @@ function containsSensitiveToolArguments(canonicalArguments: string) {
     // Wrapping preserves recursive redaction for root arrays and strings too.
     const redacted = redactEventPayload({ value })?.value;
     const serialized = stableSerialize(value);
-    // Keep SigV4 presigned URLs classified as sensitive for request identity
+    // Keep transfer capability URLs classified as sensitive for request identity
     // hashing and approval encryption so side-effect idempotency keys stay
     // stable across display-redaction changes and bearer URLs stay encrypted.
     return (
-      containsSigV4PresignedUrl(serialized) ||
+      containsTransferCapabilityUrl(serialized) ||
       redactSensitiveText(stableSerialize(redacted)) !== serialized
     );
   } catch {
@@ -336,32 +414,66 @@ export function summarizeToolResultValue(value: unknown): ReturnType<typeof summ
   return { ...full, summary: `[content omitted: ${full.sizeBytes} bytes]` };
 }
 
+type LivePreserveOptions = { preserveTransferCapabilities: true; preserveNotionUploadGrant: boolean };
+
+/**
+ * `auditValue` is the fully redacted copy (stored, summarized, compared with
+ * the classifier input). `liveValue` is the copy returned to the caller; it
+ * differs only when validated short-lived transfer grants are preserved.
+ */
+function redactToolContent(value: unknown, preserve: LivePreserveOptions | null): { auditValue: unknown; liveValue: unknown } {
+  const auditValue = isPlainObject(value) ? redactEventPayload(value) : value;
+  const liveValue = preserve && isPlainObject(value) ? redactEventPayload(value, preserve) : auditValue;
+  return { auditValue, liveValue };
+}
+
 type PromptInjectionDetection = { findings: string[]; detectorMetadata: PromptInjectionDetectorMetadata };
 
+/** The one detector for a whole value, for each separate item, and for a result after items are withheld. */
 async function detectPromptInjection(
   value: unknown,
-  classifier?: (content: string) => Promise<PromptInjectionModelOutcome>,
+  classifier: ((content: string) => Promise<PromptInjectionModelOutcome>) | undefined,
+  preserve: LivePreserveOptions | null,
 ): Promise<PromptInjectionDetection> {
-  const redactedValue = isPlainObject(value) ? redactEventPayload(value) : value;
+  const { auditValue, liveValue } = redactToolContent(value, preserve);
   // Wrapping allows the existing recursive redactor to handle root arrays and
   // strings, without changing the tool return value or its historical hash.
   const outbound = redactSensitiveText(stableSerialize(redactEventPayload({ value })?.value));
   // A verdict cannot cover text hidden from the model but still delivered to
-  // the caller by the legacy return contract. Fall back before dispatch, so a
-  // secret-named field cannot conceal instructions behind a safe verdict.
+  // the caller by the legacy return contract. Compare against the fail-closed
+  // audit copy so validated short-lived transfer tokens are never sent to the
+  // external classifier while unredacted root strings/arrays still fail
+  // closed into the regex fallback.
   const outcome: PromptInjectionModelOutcome | undefined = classifier
-    ? outbound !== stableSerialize(redactedValue)
+    ? outbound !== stableSerialize(auditValue)
       ? { status: "unavailable", reason: "input_redaction_mismatch" }
       : await classifier(outbound)
     : undefined;
+  const liveSerialized = stableSerialize(liveValue);
+  const preservedSpans = preserve && liveSerialized !== outbound ? collectPreservedSpans(auditValue, liveValue) : [];
+  const preservedSpanFindings = preservedSpans.length > 0
+    ? scanPromptInjection(preservedSpans.join("\n"), { normalizeSeparators: true })
+    : [];
   if (outcome?.status === "classified") {
+    // Never send preserved live transfer credentials to an external classifier,
+    // but always locally screen the exact live return value and every preserved
+    // span whenever `liveValue` differs from the redacted outbound copy so
+    // hidden phrases inside preserved tokens cannot evade blocking.
+    const localLiveFindings = liveSerialized !== outbound
+      ? Array.from(new Set([...scanPromptInjection(liveValue), ...preservedSpanFindings]))
+      : [];
     return {
-      findings: outcome.findings,
-      detectorMetadata: { detector: "model", model: outcome.model, invocationId: outcome.invocationId, policyVersion: outcome.policyVersion },
+      findings: Array.from(new Set([...outcome.findings, ...localLiveFindings])),
+      detectorMetadata: {
+        detector: localLiveFindings.length > 0 && outcome.findings.length === 0 ? "regex" : "model",
+        model: outcome.model,
+        invocationId: outcome.invocationId,
+        policyVersion: outcome.policyVersion,
+      },
     };
   }
   return {
-    findings: scanPromptInjection(value),
+    findings: Array.from(new Set([...scanPromptInjection(value), ...preservedSpanFindings])),
     detectorMetadata: { detector: "regex", ...(outcome ? { fallbackReason: outcome.reason, model: outcome.model, invocationId: outcome.invocationId } : {}) },
   };
 }
@@ -449,14 +561,15 @@ function withheldItemPlaceholder(item: WithheldToolResultItem) {
  */
 async function withholdMatchingItems(
   value: unknown,
-  classifier?: (content: string) => Promise<PromptInjectionModelOutcome>,
+  classifier: ((content: string) => Promise<PromptInjectionModelOutcome>) | undefined,
+  preserve: LivePreserveOptions | null,
 ): Promise<{ value: Record<string, unknown>; withheldItems: WithheldToolResultItem[] } | null> {
   const list = toolResultItemList(value);
   if (!list) return null;
-  if ((await detectPromptInjection(list.outside, classifier)).findings.length > 0) return null;
+  if ((await detectPromptInjection(list.outside, classifier, preserve)).findings.length > 0) return null;
   const withheldItems: WithheldToolResultItem[] = [];
   for (const [index, block] of list.blocks.entries()) {
-    const { findings } = await detectPromptInjection(block, classifier);
+    const { findings } = await detectPromptInjection(block, classifier, preserve);
     if (findings.length > 0) withheldItems.push({ index, ...(itemRefOf(block) ? { ref: itemRefOf(block) } : {}), findings });
   }
   if (withheldItems.length === 0 || withheldItems.length === list.blocks.length) return null;
@@ -466,7 +579,7 @@ async function withholdMatchingItems(
     return withheld ? withheldItemPlaceholder(withheld) : block;
   }));
   // The delivered result must pass the same detector as a whole.
-  if ((await detectPromptInjection(rewritten, classifier)).findings.length > 0) return null;
+  if ((await detectPromptInjection(rewritten, classifier, preserve)).findings.length > 0) return null;
   return { value: rewritten, withheldItems };
 }
 
@@ -483,33 +596,56 @@ export async function validateToolContent(input: {
    * results (every Proton connector tool) stay content-free. Default false.
    */
   retainResultSummary?: boolean;
+  /**
+   * Enable Notion MCP single-file upload grant (`upload_headers.authorization`)
+   * preservation only for live results returned by a trusted Notion
+   * file-upload tool. Defaults to `false`.
+   */
+  preserveNotionUploadGrant?: boolean;
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
-  let redactedValue = isPlainObject(input.value) ? redactEventPayload(input.value) : input.value;
+  const preserveLiveCapabilities = input.direction === "result" && sensitiveMode === "redact";
+  const preserve: LivePreserveOptions | null = preserveLiveCapabilities
+    ? { preserveTransferCapabilities: true, preserveNotionUploadGrant: input.preserveNotionUploadGrant === true }
+    : null;
+  let { auditValue, liveValue } = redactToolContent(input.value, preserve);
   const summarize = input.direction === "result" && !input.retainResultSummary ? summarizeToolResultValue : summarizeToolValue;
-  let redactedSummary = summarize(redactedValue);
+  let redactedSummary = summarize(auditValue);
   const findings: string[] = [];
 
-  if (redactedSummary.redactedFields?.length) {
-    findings.push("sensitive_value");
-    if (sensitiveMode === "block") {
+  if (sensitiveMode === "block") {
+    if (redactedSummary.redactedFields?.length) {
+      findings.push("sensitive_value");
       throw new ToolContentValidationError("Tool content contains sensitive values", "sensitive_value_blocked", findings);
     }
+  } else if (preserveLiveCapabilities) {
+    // Only report `sensitive_value` when non-capability secrets were redacted
+    // from the live result. Validated short-lived transfer grants alone are
+    // intentionally preserved on live results while staying redacted in
+    // durable audit copies and classifier inputs.
+    const liveHasRedaction = isPlainObject(input.value)
+      ? stableSerialize(liveValue).includes(REDACTED_EVENT_VALUE)
+      : redactedSummary.redactedFields.length > 0;
+    if (liveHasRedaction) {
+      findings.push("sensitive_value");
+    }
+  } else if (redactedSummary.redactedFields?.length) {
+    findings.push("sensitive_value");
   }
 
   let promptFindings: string[] = [];
   let detectorMetadata: PromptInjectionDetectorMetadata | undefined;
   let withheldItems: WithheldToolResultItem[] | undefined;
   if (promptInjectionMode !== "ignore") {
-    ({ findings: promptFindings, detectorMetadata } = await detectPromptInjection(input.value, input.classifier));
+    ({ findings: promptFindings, detectorMetadata } = await detectPromptInjection(input.value, input.classifier, preserve));
   }
   if (promptFindings.length > 0) {
     findings.push(...promptFindings);
     if (promptInjectionMode === "block") {
       // A result made of separate items loses only the matching items; every
       // other result (and every request) is still blocked as a whole.
-      const confined = input.direction === "result" ? await withholdMatchingItems(input.value, input.classifier) : null;
+      const confined = input.direction === "result" ? await withholdMatchingItems(input.value, input.classifier, preserve) : null;
       if (!confined) {
         throw new ToolContentValidationError(
           "Tool result contained prompt-injection instructions and was blocked",
@@ -519,13 +655,14 @@ export async function validateToolContent(input: {
         );
       }
       withheldItems = confined.withheldItems;
-      redactedValue = redactEventPayload(confined.value);
-      redactedSummary = summarize(redactedValue);
+      ({ auditValue, liveValue } = redactToolContent(confined.value, preserve));
+      redactedSummary = summarize(auditValue);
     }
   }
 
   return {
-    value: redactedValue,
+    value: liveValue,
+    auditValue,
     summary: redactedSummary,
     findings,
     detectorMetadata,

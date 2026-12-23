@@ -209,6 +209,33 @@ The per-change disposition (kept, dropped with the upstream PR and test that cov
 
 **Arrives unchanged and in effect:** upstream #17503 (a non-board actor removing an execution-policy stage gets 403 `execution_stage_removal_locked`; this supersedes fork BLA-1616's allowance for the participant agent and its manager to clear a policy, and `execution-stage-participant-guard-bla1616.test.ts` now expects their 403), #24123 (credential-shaped text and registered secret values are redacted from task titles on write; an ordinary title is stored unchanged), #24142 (deleting a secret detaches it from runtime settings, kept in full beside our rotate route #62).
 
+## v2026.1221.0 base move
+
+Branch `update/v2026.1221.0` merges upstream `v2026.1221.0` (`f5ed6c430eaae358e0312eaaebfc5c9ea036c9d7`) into `blahsec-integration` (`2580f39a73ae`) as one real merge commit, not a rewrite of history. Merge base `39ab339c` (v2026.1214.0); the fork was 374 commits ahead and 292 behind.
+
+**Cases are kept against upstream.** Upstream #24563 (`c7bbfe500`) removes the Cases experiment. The merge commit takes that removal as it is, and the next commit, `Revert "Remove the Cases experiment and preserve its data (#24563)"`, puts Cases back whole: routes, services, pages, runner tools, heartbeat and recovery hand-off checks, `enableCases`, `cases.md` and the tests, plus the fork's own case links and hand-off rule. Where later upstream work met it, both sides stay: asset access must pass the case check **and** upstream's record-database check, the activity filter keeps both conditions, and the runner contract lists carry case and record operations. To follow upstream one day, revert that one commit. The Rust runner accepts a `case_handoff` finish again, so a runner binary built from the stock tag does not: a release that uses the native runner must build `paperclip-runnerd` from this branch and update its hash in `bin/release-manifest.json`.
+
+**Driver patch:** the npm packages `paperclipai@2026.1221.0` and `@paperclipai/db@2026.1221.0` now bundle `postgres@3.4.9` with `patches/postgres@3.4.9.patch` already applied (#23925, #23784). The `patches/release-npm/` ports are therefore not applied to this release. They stay for an assembly whose `postgres` comes from npm unpatched; check both bundled copies before you skip them.
+
+**Migrations.** Upstream adds `0521`–`0532`, which collide with ours. Ours move with **byte-identical content**: `0521_muse_subscription_provider` → `0533`, `0522_peaceful_arachne` → `0534`, `0523_recovery_coordinator_agent` → `0535`, `0524_routine_assignee_adapter_overrides` → `0536` (sha256 `8e6a5833…`, `b82424f5…`, `f5d4678d…`, `c2c899e3…`). The migrator matches by content hash, so it works whether or not a database already has the last one. Journal `when` for the four is `0532`'s plus 1000 to 4000. `0534_peaceful_arachne` stays in `MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS`. Locally, `check:migrations` needs `--base origin/blahsec-integration`.
+
+**Retired:** fork #124 (no row locks in the routine dispatch interaction check). Upstream #24670 (`07a2afcbd`) makes the same change. The fork's test passed on upstream's code before it was removed; upstream's two "with a parent task without deadlocking" cases in `routines-service.test.ts` cover it now.
+
+**Partly covered upstream:** `1212e6ccd6` + `0e8a093638` (decision controls for a user-held review stage). Upstream #24330 adds a decision card on the task page for the user who holds the stage, with a stage fence. That card is used there, and our task-page panel now shows only to other viewers (who must act, or a drifted assignment). The Decisions row controls and the Enter shortcut are still ours, so the row stays.
+
+**Adapted at merge:**
+- `tool-content-guards.ts`: our prompt-injection and value redaction run on upstream's split between the stored (audit) value and the live value.
+- `execution-blocker.ts`: our excluded-action, pre-admission-lost-run and own-native-resume rules sit on upstream's candidate split (`execution-blocker-candidates.ts`).
+- `connection-intent-delivery.ts`: upstream's current-task check runs first, then our shared-card recovery.
+- `routes/issues.ts`: our attention redaction runs on top of upstream's relation-edge redaction.
+- `IssueThreadInteractionCard.tsx` / `QuestionForm.tsx`: upstream's shared question draft (#24468, #24469) replaces our draft hook; our draft, Markdown and collapse tests pass on it.
+- `ui/src/lib/interaction-drafts.ts` / `question-draft.ts`: upstream keeps question answers in browser storage, which our clear-on-close and clear-on-access-denied paths did not reach. The question store now registers itself with ours, so both paths clear it too (`interaction-drafts.question.test.ts`).
+- App catalog: Muse Code is `a130`, catalog count 109.
+
+**Tests fitted (test-only):** `AttentionQueueRow.test.tsx` uses upstream's new wording ("or a user can respond"). The reviewed copies in `scripts/ci/fixtures/` match the fork's `setup-supertest.ts` and `isolated-test-home.ts`. `tests/runner-e2e/report-lock.{json,patch}` and `source-sdk-public-inputs.json` are re-pinned to the merged lock and tree.
+
+**CI on the merge PR:** as at 1202, 1207 and 1214, `policy` stops at "Validate migration ordering against target branch", because upstream's `0521`–`0532` sort below our former `0524`. Its later steps are run locally.
+
 ## Fork-only fixes on the v2026.1202.0 line
 
 Policy as above: search upstream first, carry the patch until an upstream release that fixes it becomes our base.

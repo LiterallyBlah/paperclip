@@ -14,6 +14,7 @@ import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-ret
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { reapRunDescendants } from "./run-descendant-reaper.js";
+import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { pendingCaseHandoffForRun, cancelCaseHandoffsForIssue, isCaseHandoffSourceReleased } from "./case-handoff-lifecycle.js";
 import { publishActivity, type ActivityPublication } from "../activity-log.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
@@ -28,7 +29,7 @@ import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-sta
 import { preserveNativeFailedWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { NativeWorkspaceFinalizationBusyError } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
-import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
+import { isProviderAccessRecoverySuppressed } from "../ai-auth-failure.js";
 import {
   nativeRetryCancellationCommitCondition,
   nativeRetryCancellationEligible,
@@ -57,8 +58,8 @@ import {
 import {
   admitExplicitNativeContinuation,
   isUserCommentContinuationReason,
-  undeliveredLegacyUserCommentIds,
 } from "../explicit-native-continuation.js";
+import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
 import {
@@ -302,8 +303,8 @@ function readNonEmptyString(value: unknown): string | null {
 }
 
 export type CancelRunOptions = {
-    /** Return null if a parked retry was promoted or settled before this cancellation. */
-    expectedStatus?: "scheduled_retry";
+    /** Cancel only the run in the state the caller authorized. */
+    expectedStatus?: "scheduled_retry" | "running";
     budgetEnforcement?: BudgetEnforcementScope;
     /** Optional board request identity, atomically reserved for native Stop. */
     cancellationRequestId?: string;
@@ -962,9 +963,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   async function resumeExecutionWaitComments(scope: DeferredReceiptRecoveryOptions = {}) {
     if ((await getSchedulingSuppression()).suppressed) return;
     await reconcileTaskChatRetryReceipts(db, scope);
+    const wakeupPayloadIssueUuidSql = sql`case when (${agentWakeupRequests.payload}->>'issueId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${agentWakeupRequests.payload}->>'issueId')::uuid end`;
     const retries = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
       .from(agentWakeupRequests).innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
-        sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`,
+        sql`${issues.id} = ${wakeupPayloadIssueUuidSql}`,
         eq(issues.assigneeAgentId, agentWakeupRequests.agentId)))
       .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
@@ -983,7 +985,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const waits = await db.select({ wake: agentWakeupRequests })
       .from(agentWakeupRequests)
       .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
-        sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`,
+        sql`${issues.id} = ${wakeupPayloadIssueUuidSql}`,
         eq(issues.assigneeAgentId, agentWakeupRequests.agentId)))
       .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
@@ -1041,7 +1043,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         errorCode: heartbeatRuns.errorCode,
         livenessState: heartbeatRuns.livenessState,
         resultJson: sql<Record<string, unknown>>`jsonb_build_object(
-          'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete'
+          'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
+          'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
         )`,
       }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
@@ -1051,9 +1054,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         companyId: run.companyId,
         runId: run.id,
         now: new Date(),
-        // A durable authentication card owns recovery. This covers the review path,
-        // while continuation classification blocks periodic generic retries.
-        suppressImmediateRecovery: options.suppressImmediateRecovery || isAiAuthenticationBlocked(source) || Boolean(sourceHandoff),
+        // A durable authentication card owns recovery. Uncarded auth or access
+        // failures also wait for the user instead of triggering immediate retries.
+        suppressImmediateRecovery: options.suppressImmediateRecovery || isProviderAccessRecoverySuppressed(source) || Boolean(sourceHandoff),
         ...(options.resumeStrandedQueue ? { resumeStrandedQueue: true } : {}),
       });
       if (options.deferredPostCommitEffects) {
@@ -1847,6 +1850,32 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             "failed to append run event for cancellation",
           );
         });
+        const hasLiveLocalExecution = Boolean(
+          control
+          || running
+          || activeRunExecutions.has(cancelled.id)
+          || adapterExecutionControls.has(cancelled.id)
+          || runningProcesses.has(cancelled.id),
+        );
+        // Only this controller boot can prove from its local execution sets
+        // that no startup teardown is still unwinding. A run owned by another
+        // boot (even with an expired lease) stays with ownership-based recovery.
+        const ownedByThisBoot = cancelled.controllerBootId === legacyControllerBootId;
+        if (
+          ownedByThisBoot
+          && !hasLiveLocalExecution
+          && !cancelled.processPid
+          && !cancelled.processGroupId
+          && !readNativeStartupCleanup(cancelled)
+        ) {
+          await releaseEnvironmentLeasesForRun({
+            runId: cancelled.id,
+            companyId: cancelled.companyId,
+            agentId: cancelled.agentId,
+            status: cancelled.status,
+            failureReason: cancelled.error ?? reason,
+          });
+        }
         await releaseIssueExecutionAndPromote(cancelled, {
           suppressImmediateRecovery: options.suppressImmediateRecovery,
         });

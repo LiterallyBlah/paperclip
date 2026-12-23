@@ -38,7 +38,7 @@ import {
 } from "./google-workspace-rest-dispatch.js";
 import { currentConnectionToolDefinition } from "./connectors/paperclip-defined-tools.js";
 import { composeConnectionInstructions } from "./connection-instructions.js";
-import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted } from "@paperclipai/shared";
+import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "./connection-permission-errors.js";
 import {
   extractGitHubTarget,
@@ -67,7 +67,7 @@ import { slackToolsForSession } from "./connectors/slack-catalog.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { executeSlackTool } from "./connectors/slack.js";
 import { githubGuestBotConnectionForSession, githubBotToolsForSession } from "./chat-github-tools.js";
-import { githubChatReviewService } from "./chat-github-reviews.js";
+import { githubChatReviewService, type StopSupersededGitHubReviewRun } from "./chat-github-reviews.js";
 import { runIdentityContexts } from "@paperclipai/db";
 import { executeSpekoVoiceTool, spekoToolsForSession } from "./voice/speko-agent-tools.js";
 import { captureRunIdentity } from "./run-identity.js";
@@ -674,6 +674,7 @@ type ConnectedToolErrorDetails = { toolCode?: string; retryable?: true; papercli
 
 type RemoteHttpExecutionResult = {
   result: unknown;
+  sourceTemplateKey?: string | null;
   errorDetails?: ConnectedToolErrorDetails;
   failureInstructions?: string;
   headerSummary?: HeaderPolicySummary;
@@ -1144,6 +1145,26 @@ function sessionTtlMs(value: number | undefined) {
   );
 }
 
+function isNotionFileUploadTool(
+  tool: {
+    name?: string | null;
+    upstreamToolName?: string | null;
+  },
+  sourceTemplateKey?: string | null,
+): boolean {
+  if (sourceTemplateKey !== "notion") return false;
+  const candidate = (tool.upstreamToolName ?? tool.name ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[:._]+/g, "-");
+  return (
+    candidate === "notion-create-file-upload" ||
+    candidate.endsWith("-notion-create-file-upload") ||
+    candidate === "notion-create-attachment" ||
+    candidate.endsWith("-notion-create-attachment")
+  );
+}
+
 function summarizeResult(result: unknown): Record<string, unknown> {
   const record = asRecord(result);
   if (!record) return { type: typeof result };
@@ -1534,6 +1555,7 @@ export function createToolGatewayService(
     runtimeSupervisor?: ToolRuntimeSupervisorOptions;
     toolActionSigningSecret?: string;
     onToolActionSettled?: (actionRequestId: string) => Promise<unknown>;
+    stopSupersededGitHubReviewRun?: StopSupersededGitHubReviewRun;
     /** Test seam for deterministic remote MCP protocol fixtures. */
     remoteHttpRequest?: (url: string, init: RequestInit) => Promise<Response>;
     /** Test seam for refreshing personal Gmail grants. */
@@ -3382,7 +3404,7 @@ export function createToolGatewayService(
           requestedByAgentId: input.session.originatingAgentId ?? input.session.agentId,
           payload: {
             title: `Approve high-risk tool action: ${input.tool.name}`,
-            summary: `${input.tool.name} is classified as ${input.tool.risk} and requires formal board approval before execution.`,
+            summary: `${input.tool.name} is classified as ${input.tool.risk} and requires formal approval before execution.`,
             recommendedAction:
               "Approve only if the reviewed arguments match the intended operation.",
             risks: [
@@ -3934,9 +3956,10 @@ export function createToolGatewayService(
   async function listToolsForContext(
     session: ToolGatewaySession,
     signal?: AbortSignal,
+    candidateToolNames?: ReadonlySet<string>,
   ): Promise<ToolGatewayDescriptor[]> {
     try {
-      return await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal), () => buildToolsForContext(session, signal));
+      return await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal), () => buildToolsForContext(session, signal, candidateToolNames));
     } catch (error) {
       if (error instanceof ToolDiscoveryBusyError) {
         throw new ToolGatewayHttpError(503, error.message, "tool_discovery_busy");
@@ -3968,7 +3991,7 @@ export function createToolGatewayService(
       const connections = await db.select().from(toolConnections).where(and(
         eq(toolConnections.companyId, session.companyId), inArray(toolConnections.id, connectionIds),
       ));
-      for (const connection of connections.filter((item) => item.config.sourceTemplateKey === "google-workspace")) {
+      for (const connection of connections.filter((item) => isGoogleWorkspaceUnifiedSlug(item.config.sourceTemplateKey))) {
         let scopes: string[] = [];
         try { scopes = googleWorkspaceGrantedScopes(await resolveConnectionGrant(session, connection, false)); }
         catch { /* Missing identity or consent never contributes tools. */ }
@@ -3987,21 +4010,22 @@ export function createToolGatewayService(
   async function buildToolsForContext(
     session: ToolGatewaySession,
     signal?: AbortSignal,
+    candidateToolNames?: ReadonlySet<string>,
   ): Promise<ToolGatewayDescriptor[]> {
     signal?.throwIfAborted();
     if (session.agentId) {
       await measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!));
     }
     const connectionTools = await connectionToolsForContext(session);
-    const onDemandTargets = connectionTools.filter(isOnDemandRemoteTool);
+    const virtualTools = VIRTUAL_TOOLS.filter((tool) => !candidateToolNames || candidateToolNames.has(tool.name));
+    // Target policy can only add virtual tools, so skip it when none can appear in the listing.
+    const onDemandTargets = virtualTools.length > 0 ? connectionTools.filter(isOnDemandRemoteTool) : [];
     const tools = [
       ...await toolsForAgent(session.companyId, session.agentId),
       ...connectionTools.filter((tool) => !isOnDemandRemoteTool(tool)),
-    ].filter(
-      (tool) =>
-        session.agentId ||
-        (tool.providerType !== "paperclip_self" &&
-          tool.providerType !== "paperclip_plugin"),
+    ].filter((tool) =>
+      (!candidateToolNames || candidateToolNames.has(tool.name)) &&
+      (session.agentId || (tool.providerType !== "paperclip_self" && tool.providerType !== "paperclip_plugin")),
     );
     const decisionCache = createToolAccessDecisionCache();
     const decisions = await measureRunPhase("connectors.discovery.policy", () => decideToolsForListing(
@@ -4041,7 +4065,7 @@ export function createToolGatewayService(
             decision.allowed || decision.decision === "require_approval",
         )
       ) {
-        visibleTools.push(...VIRTUAL_TOOLS);
+        visibleTools.push(...virtualTools);
       }
     }
     return deduplicateToolDescriptors(visibleTools);
@@ -4079,16 +4103,19 @@ export function createToolGatewayService(
     }
     if (tool.providerType === "paperclip_github_chat") {
       try {
-        const data = await githubChatReviewService(db).execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
+        const data = await githubChatReviewService(db, fetch, options.stopSupersededGitHubReviewRun)
+          .execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
         return { content: JSON.stringify(data), data };
       } catch (error) {
-        // Complete request identities can reach the publication owner through
-        // fresh execution instead of receipt replay. Preserve the same conflict
-        // category for changed content without reclassifying stale-head or
-        // assessment-coverage conflicts from that owner.
-        if (error instanceof HttpError && error.status === 409
-          && asRecord(error.details)?.reasonCode === "github_idempotency_conflict") {
-          throw new ToolGatewayHttpError(error.status, error.message, "github_idempotency_conflict", asRecord(error.details) ?? {});
+        if (error instanceof HttpError) {
+          const details = asRecord(error.details) ?? {};
+          const reasonCode =
+            typeof details.reasonCode === "string" && details.reasonCode.trim().length > 0
+              ? details.reasonCode
+              : typeof details.code === "string" && details.code.trim().length > 0
+                ? details.code
+                : "github_operation_rejected";
+          throw new ToolGatewayHttpError(error.status, error.message, reasonCode, details);
         }
         throw error;
       }
@@ -5273,7 +5300,7 @@ export function createToolGatewayService(
     return stableHash(value);
   }
 
-  async function resolveConnectedCredentialVersion(
+  async function buildConnectedCredentialVersionSnapshot(
     connection: typeof toolConnections.$inferSelect,
     input: {
       secretId: string;
@@ -5282,42 +5309,37 @@ export function createToolGatewayService(
       refHash: string;
       requireResolved: boolean;
     },
+    resolved: { ok: true; version: number; identityEpoch: number } | { ok: false; error: unknown },
   ): Promise<ConnectedCredentialVersionSnapshot> {
     const versionSelector = input.versionSelector ?? "latest";
-    try {
-      const identity = await secrets.resolveSecretVersionIdentity(
-        connection.companyId,
-        input.secretId,
-        versionSelector,
-      );
+    if (resolved.ok) {
       return {
         refHash: input.refHash,
         versionSelector: String(versionSelector),
-        resolvedVersion: identity.version,
+        resolvedVersion: resolved.version,
         ...(connection.authKind === "oauth" && versionSelector === "latest" &&
           ["oauth.access_token", "oauth.refresh_token"].includes(input.configPath)
-          ? { identityEpoch: identity.identityEpoch } : {}),
-      };
-    } catch {
-      await markRemoteConnectionHealth(
-        connection,
-        "missing_secret",
-        "A configured credential secret could not be resolved.",
-      );
-      if (input.requireResolved) {
-        throw new ToolGatewayHttpError(
-          422,
-          "A configured credential secret could not be resolved.",
-          "mcp_remote_missing_secret",
-          { connectionId: connection.id, credential: input.configPath },
-        );
-      }
-      return {
-        refHash: input.refHash,
-        versionSelector: String(versionSelector),
-        resolvedVersion: -1,
+          ? { identityEpoch: resolved.identityEpoch } : {}),
       };
     }
+    await markRemoteConnectionHealth(
+      connection,
+      "missing_secret",
+      "A configured credential secret could not be resolved.",
+    );
+    if (input.requireResolved) {
+      throw new ToolGatewayHttpError(
+        422,
+        "A configured credential secret could not be resolved.",
+        "mcp_remote_missing_secret",
+        { connectionId: connection.id, credential: input.configPath },
+      );
+    }
+    return {
+      refHash: input.refHash,
+      versionSelector: String(versionSelector),
+      resolvedVersion: -1,
+    };
   }
 
   async function connectedCredentialVersionSnapshots(
@@ -5328,9 +5350,13 @@ export function createToolGatewayService(
     headerCredentialVersions: ConnectedCredentialVersionSnapshot[];
     credentialSecretVersions: ConnectedCredentialVersionSnapshot[];
   }> {
-    const headerCredentialVersions: ConnectedCredentialVersionSnapshot[] = [];
-    const credentialSecretVersions: ConnectedCredentialVersionSnapshot[] = [];
-
+    const headerInputs: Array<{
+      secretId: string;
+      versionSelector: SecretVersionSelector | undefined;
+      configPath: string;
+      refHash: string;
+      requireResolved: boolean;
+    }> = [];
     for (const ref of connection.credentialRefs ?? []) {
       if (ref.placement !== "header" && ref.placement !== "url") continue;
       const typedRef = ref as McpConnectionCredentialRef;
@@ -5340,41 +5366,71 @@ export function createToolGatewayService(
         typedRef.placement === "url"
           ? REMOTE_URL_SECRET_CONFIG_PATH
           : grantRef.configPath;
-      headerCredentialVersions.push(
-        await resolveConnectedCredentialVersion(connection, {
+      headerInputs.push({
+        secretId: grantRef.secretId,
+        versionSelector: grantRef.versionSelector,
+        configPath,
+        refHash: credentialVersionRefHash({
+          kind: typedRef.placement === "url" ? "url" : "header",
+          name: typedRef.name,
           secretId: grantRef.secretId,
-          versionSelector: grantRef.versionSelector,
+          placement: typedRef.placement,
+          key: typedRef.key,
+          prefix: typedRef.prefix ?? null,
           configPath,
-          refHash: credentialVersionRefHash({
-            kind: typedRef.placement === "url" ? "url" : "header",
-            name: typedRef.name,
-            secretId: grantRef.secretId,
-            placement: typedRef.placement,
-            key: typedRef.key,
-            prefix: typedRef.prefix ?? null,
-            configPath,
-          }),
-          requireResolved: options.requireResolved,
         }),
+        requireResolved: options.requireResolved,
+      });
+    }
+
+    const secretInputs: Array<{
+      secretId: string;
+      versionSelector: SecretVersionSelector | undefined;
+      configPath: string;
+      refHash: string;
+      requireResolved: boolean;
+    }> = [];
+    for (const ref of grant.credentialSecretRefs ?? []) {
+      const typedRef = ref as ToolCredentialSecretRef;
+      secretInputs.push({
+        secretId: typedRef.secretId,
+        versionSelector: typedRef.versionSelector,
+        configPath: typedRef.configPath,
+        refHash: credentialVersionRefHash({
+          kind: "secret_ref",
+          secretId: typedRef.secretId,
+          configPath: typedRef.configPath,
+          required: typedRef.required ?? true,
+          label: typedRef.label ?? null,
+        }),
+        requireResolved: options.requireResolved,
+      });
+    }
+
+    const allInputs = [...headerInputs, ...secretInputs];
+    const resolvedAll = await secrets.resolveSecretVersionIdentities(
+      connection.companyId,
+      allInputs.map((item) => ({
+        secretId: item.secretId,
+        version: item.versionSelector ?? "latest",
+      })),
+    );
+
+    const headerCredentialVersions: ConnectedCredentialVersionSnapshot[] = [];
+    for (let i = 0; i < headerInputs.length; i += 1) {
+      headerCredentialVersions.push(
+        await buildConnectedCredentialVersionSnapshot(connection, headerInputs[i]!, resolvedAll[i]!),
       );
     }
 
-    for (const ref of grant.credentialSecretRefs ?? []) {
-      const typedRef = ref as ToolCredentialSecretRef;
+    const credentialSecretVersions: ConnectedCredentialVersionSnapshot[] = [];
+    for (let i = 0; i < secretInputs.length; i += 1) {
       credentialSecretVersions.push(
-        await resolveConnectedCredentialVersion(connection, {
-          secretId: typedRef.secretId,
-          versionSelector: typedRef.versionSelector,
-          configPath: typedRef.configPath,
-          refHash: credentialVersionRefHash({
-            kind: "secret_ref",
-            secretId: typedRef.secretId,
-            configPath: typedRef.configPath,
-            required: typedRef.required ?? true,
-            label: typedRef.label ?? null,
-          }),
-          requireResolved: options.requireResolved,
-        }),
+        await buildConnectedCredentialVersionSnapshot(
+          connection,
+          secretInputs[i]!,
+          resolvedAll[headerInputs.length + i]!,
+        ),
       );
     }
 
@@ -6440,9 +6496,10 @@ export function createToolGatewayService(
     // The answer is remembered, since processes are started for each call.
     const eraKey = mcpEraKey(input.connection.id, `stdio:${input.template.templateId}`);
     const clientInfo = { name: "paperclip-tool-gateway", version: "0.3.1" };
+    const declareMcpApps = (input.protocolMethod ?? "tools/call") !== "tools/call" || !input.entry || input.entry.riskLevel === "read";
     const withMeta = (protocolVersion: string, params: Record<string, unknown>) => isModernMcpProtocolVersion(protocolVersion)
       ? { ...params, _meta: { ...asRecord(params._meta), "io.modelcontextprotocol/protocolVersion": protocolVersion,
-          "io.modelcontextprotocol/clientCapabilities": mcpClientCapabilities(protocolVersion), "io.modelcontextprotocol/clientInfo": clientInfo } }
+          "io.modelcontextprotocol/clientCapabilities": mcpClientCapabilities(protocolVersion, { declareMcpApps }), "io.modelcontextprotocol/clientInfo": clientInfo } }
       : params;
     const probe = async (): Promise<string> => {
       const id = nextId;
@@ -6494,7 +6551,7 @@ export function createToolGatewayService(
         try {
           await request("initialize", {
             protocolVersion,
-            capabilities: mcpClientCapabilities(protocolVersion),
+            capabilities: mcpClientCapabilities(protocolVersion, { declareMcpApps }),
             clientInfo,
           });
         } catch (error) {
@@ -7776,7 +7833,7 @@ export function createToolGatewayService(
     const meta = result && typeof result === "object" ? mcpResultMetaByResult.get(result) : undefined;
     if (!meta) return undefined;
     const validation = await validateToolContent({ value: meta, direction: "result", sensitiveMode: "redact", promptInjectionMode: "ignore" });
-    return asRecord(validation.value) ?? undefined;
+    return asRecord(validation.auditValue) ?? undefined;
   }
 
   function normalizeMcpToolResult(
@@ -8383,7 +8440,7 @@ export function createToolGatewayService(
       throw error;
     }
     if (grant.id !== row.grantId || grant.status !== "active") return { closed: "access_removed" };
-    const workspaceTarget = connection.config.sourceTemplateKey === "google-workspace" ? googleWorkspaceToolTarget(row.catalogToolName) : null;
+    const workspaceTarget = isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey) ? googleWorkspaceToolTarget(row.catalogToolName) : null;
     const endpoint = workspaceTarget?.serverUrl ?? await resolvedRemoteEndpoint(session, connection, grant);
     if (mcpTaskEndpointHash(String(endpoint)) !== row.endpointHash) return { closed: "endpoint_changed" };
     // The allowed forwarded headers the call was made with, so background polls route the same way.
@@ -8619,14 +8676,14 @@ export function createToolGatewayService(
       const data = await browserUseService(db, options.remoteHttpRequest).execute(session, grant, invocationId!, entry.toolName, parameters);
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
-    const workspaceTarget = connection.config.sourceTemplateKey === "google-workspace"
+    const workspaceTarget = isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey)
       ? googleWorkspaceToolTarget(entry.toolName) : null;
     // One service's call failure is not evidence that every Google endpoint is
     // unhealthy. The invocation still records/returns its error; catalog refresh
     // handles service availability, and grant checks remain authoritative.
     const markCallHealth = (status: Parameters<typeof markRemoteConnectionHealth>[1], message: string) =>
       workspaceTarget && status !== "ok" ? Promise.resolve() : markRemoteConnectionHealth(connection, status, message);
-    if (connection.config.sourceTemplateKey === "google-workspace"
+    if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey)
       && (!workspaceTarget || !isGoogleWorkspaceToolGranted(entry.toolName, googleWorkspaceGrantedScopes(grant)))) {
       throw new ToolGatewayHttpError(403, "This Google action needs a permission you have not granted. Reconnect Google Workspace to change access.", "oauth_insufficient_scope");
     }
@@ -8823,6 +8880,13 @@ export function createToolGatewayService(
       }
       const sendForNegotiation = (init: RequestInit) =>
         dispatchRemote(endpoint, { ...init, redirect: "manual", signal: controller.signal });
+      // Paperclip renders MCP App views after a read call completes, not as a
+      // blocking interactive form that defers mutating tools (such as GitHub's
+      // create_pull_request). Omit io.modelcontextprotocol/ui on mutating tool
+      // calls so servers execute approved writes directly instead of returning
+      // a form-deferral stub.
+      const declareMcpApps = tool.risk === "read";
+      const appsScope = declareMcpApps ? "mcp-apps" : "no-mcp-apps";
       let requestHeaders = headers;
       const knownVersion = knownMcpProtocolVersion(eraKey);
       if (isModernMcpProtocolVersion(knownVersion)) {
@@ -8830,8 +8894,9 @@ export function createToolGatewayService(
       } else if (connectionRequiresMcpSession(connection)) {
         // Tool calls answer an older server's questions, so their session
         // declares form questions; it is kept apart from sessions that only
-        // read (resources, prompts, listing), which declare none.
-        const scope = `${connection.id}:grant:${grant.id}:actor:${session.agentId}:elicit-form:${endpoint}`;
+        // read (resources, prompts, listing), which declare none. Mutating
+        // tool calls also stay on a separate session without MCP Apps UI.
+        const scope = `${connection.id}:grant:${grant.id}:actor:${session.agentId}:elicit-form:${appsScope}:${endpoint}`;
         const openSession = () => getMcpHttpSession({
           scope,
           send: sendForNegotiation,
@@ -8839,6 +8904,7 @@ export function createToolGatewayService(
           requestId,
           eraKey,
           elicitationForm: true,
+          declareMcpApps,
         });
         try {
           requestHeaders = await openSession();
@@ -8954,6 +9020,7 @@ export function createToolGatewayService(
           // A person can answer the app's form questions in the task chat.
           elicitationForm: Boolean(elicitationCall),
           declareClientCredentials: usesClientCredentials(connection),
+          declareMcpApps,
         }),
         redirect: "manual",
         signal: controller.signal,
@@ -9062,8 +9129,8 @@ export function createToolGatewayService(
             requestHeaders = { ...headers, "MCP-Protocol-Version": retryVersion };
           } else {
             // The same form-capable tool session as a first call (see above).
-            const scope = `${connection.id}:grant:${grant.id}:actor:${session.agentId}:elicit-form:${endpoint}`;
-            requestHeaders = await getMcpHttpSession({ scope, send: sendForNegotiation, headers, requestId: `${requestId}-version`, eraKey, elicitationForm: true });
+            const scope = `${connection.id}:grant:${grant.id}:actor:${session.agentId}:elicit-form:${appsScope}:${endpoint}`;
+            requestHeaders = await getMcpHttpSession({ scope, send: sendForNegotiation, headers, requestId: `${requestId}-version`, eraKey, elicitationForm: true, declareMcpApps });
             const sessionId = new Headers(requestHeaders).get("mcp-session-id");
             if (sessionId) mcpSession = { scope, headers, sessionId };
           }
@@ -9441,7 +9508,7 @@ export function createToolGatewayService(
           "Remote MCP server responded to tools/call.",
         );
         const errorDetails = workspaceTarget?.transport === "google_mcp" && result.data.isError ? googleWorkspaceMcpErrorDetails(callResult, { readOnly: tool.risk === "read" }) : undefined;
-        return { result, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
+        return { result, sourceTemplateKey, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
       }
     } catch (error) {
       // The app never got the answers this call carried: the next identical call sends them.
@@ -10628,6 +10695,7 @@ export function createToolGatewayService(
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(args.session, args.tool, args.invocationId, { signal: args.signal, approvedAction: Boolean(args.session.approvedInvocationId) }),
         retainResultSummary: retainsResultSummary(args.tool),
+        preserveNotionUploadGrant: isNotionFileUploadTool(args.tool, connectedMcpExecution.sourceTemplateKey),
       });
       const providerResult = asRecord(resultValidation.value);
       if (providerResult?.error) {
@@ -10750,7 +10818,7 @@ export function createToolGatewayService(
         ...toolAuditMetadata(args.tool),
         durationMs: Date.now() - startedAt,
         argumentsSummary: args.argumentsSummary,
-        result: summarizeResult(resultValidation.value),
+        result: summarizeResult(resultValidation.auditValue),
         resultSummary: resultValidation.summary,
         promptInjection: resultValidation.detectorMetadata,
         headerSummary: connectedMcpExecution.headerSummary ?? undefined,
@@ -11517,6 +11585,7 @@ export function createToolGatewayService(
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
         retainResultSummary: retainsResultSummary(tool),
+        preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
       });
       const resultRecord = asRecord(resultValidation.value);
       if (resultRecord?.error) {
@@ -12365,6 +12434,8 @@ export function createToolGatewayService(
       bearerToken: string;
       callerHeaders?: Record<string, string | string[] | undefined>;
       signal?: AbortSignal;
+      /** Exact gateway operation names from a pinned assigned-tool search. */
+      candidateToolNames?: readonly string[];
     }): Promise<ToolGatewayDescriptor[]> {
       input.signal?.throwIfAborted();
       const session = await namedGatewaySessionFromBearer({
@@ -12375,7 +12446,8 @@ export function createToolGatewayService(
         callerHeaders: input.callerHeaders,
       });
       await assertGatewayTokenAction(session, "tools/list");
-      const tools = await listToolsForContext(session, input.signal);
+      const candidateToolNames = input.candidateToolNames && new Set(input.candidateToolNames);
+      const tools = candidateToolNames?.size === 0 ? [] : await listToolsForContext(session, input.signal, candidateToolNames);
       await writeAudit({
         session,
         companyId: session.companyId,
@@ -12386,6 +12458,7 @@ export function createToolGatewayService(
         details: {
           decision: "allow",
           reasonCode: "named_gateway_discovery_filtered",
+          ...(candidateToolNames && { candidateToolCount: candidateToolNames.size }),
           visibleToolCount: tools.length,
           visibleToolsHash: createHash("sha256").update(JSON.stringify(tools.map((tool) => tool.name).sort())).digest("hex"),
         },
@@ -13432,7 +13505,7 @@ export function createToolGatewayService(
         if (!formalApproval || formalApproval.status !== "approved") {
           throw new ToolGatewayHttpError(
             409,
-            "Tool action request requires formal board approval before execution",
+            "Tool action request requires formal approval before execution",
             "formal_approval_required",
             { approvalId: actionRequest.approvalId },
           );
@@ -13795,7 +13868,7 @@ export function createToolGatewayService(
             virtualToolName: "search_tools",
             durationMs: Date.now() - startedAt,
             argumentsSummary: argumentValidation.summary,
-            result: summarizeResult(resultValidation.value),
+            result: summarizeResult(resultValidation.auditValue),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,
           },
@@ -14127,7 +14200,7 @@ export function createToolGatewayService(
           if (!formalApproval || formalApproval.status !== "approved") {
             throw new ToolGatewayHttpError(
               409,
-              "Tool action request requires formal board approval before execution",
+              "Tool action request requires formal approval before execution",
               "formal_approval_required",
               { approvalId: actionRequest.approvalId },
             );
@@ -14626,6 +14699,7 @@ export function createToolGatewayService(
           sensitiveMode: "redact",
           promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocationId, { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal }),
           retainResultSummary: retainsResultSummary(tool),
+          preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
         });
         const completedAt = new Date();
         const validatedMcpResult = connectedMcpExecution || tool.providerType === "paperclip_plugin_connection"
@@ -14722,7 +14796,7 @@ export function createToolGatewayService(
             ...toolAuditMetadata(tool),
             durationMs: Date.now() - startedAt,
             argumentsSummary: effectiveArgumentsSummary,
-            result: summarizeResult(resultValidation.value),
+            result: summarizeResult(resultValidation.auditValue),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,
             headerSummary: connectedMcpExecution?.headerSummary ?? undefined,
@@ -14736,13 +14810,13 @@ export function createToolGatewayService(
         // the row to failed, and emits — an earlier success emit would make one
         // execution report both outcomes.
         void emitConnectionInvoked(db, invocationId);
-        if (connectedMcpExecution) {
+        if (connectedMcpExecution && tool.risk === "read") {
           await recordMcpAppView(db, {
             session,
             tool,
             invocationId,
             toolInput: argumentValidation.value,
-            result: resultValidation.value,
+            result: resultValidation.auditValue,
             resultMeta: await redactedMcpResultMeta(connectedMcpExecution.result),
           });
         }
@@ -15107,7 +15181,7 @@ export function createToolGatewayService(
             ...toolAuditMetadata(tool),
             durationMs: Date.now() - startedAt,
             result: summarizeResult(
-              (resultValidation.value as typeof result).result,
+              (resultValidation.auditValue as typeof result).result,
             ),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,

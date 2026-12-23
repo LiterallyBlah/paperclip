@@ -1,3 +1,4 @@
+import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { buildAddressedInteractionWake } from "../addressed-interaction-wake.js";
@@ -70,6 +71,7 @@ import {
 } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { isAiConnectionIncompatible } from "../ai-connection-runtime.js";
+import { assertCompanyAiBillingPolicyAllowsRunEnv } from "../ai-billing-policy.js";
 import { ReviewedChatBindingNotReadyError, type ReviewedChatBindingDenialReason } from "../reviewed-chat-binding-diagnostics.js";
 import { filterResolvedGitHubConnectionsForRun } from "../git-credentials.js";
 import type {
@@ -149,22 +151,7 @@ const MAX_INLINE_WAKE_ISSUE_DESCRIPTION_CHARS = 12_000;
 
 const MAX_AGENT_SESSION_MESSAGE_CHARS = 12_000;
 
-export const CONFIGURATION_INCOMPLETE_FAILURE_CODE = "configuration_incomplete";
-
-// Pre-dispatch gate outcome: required secret/env bindings are missing, so the
-// run must not be dispatched. Surfaced as a configuration-incomplete blocker
-// routed to a human owner instead of N opaque dispatched-then-failed runs.
-export class ConfigurationIncompleteFailure extends Error {
-  code = CONFIGURATION_INCOMPLETE_FAILURE_CODE;
-  resultJson: Record<string, unknown>;
-
-  constructor(message: string, resultJson: Record<string, unknown>, code?: string) {
-    super(message);
-    this.name = "ConfigurationIncompleteFailure";
-    this.resultJson = resultJson;
-    if (code) this.code = code;
-  }
-}
+export { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 
 export function classifyManagedProjectAuthFailure(error: unknown, agentId: string): unknown {
   if (!isAiConnectionIncompatible(error)) return error;
@@ -319,6 +306,7 @@ function assertLowTrustEnvConfigAllowed(envValue: unknown, source: string) {
 }
 
 export async function resolveExecutionRunAdapterConfig(input: {
+  db?: Db;
   managedAiCredentials?: boolean;
   companyId: string;
   agentId?: string | null;
@@ -604,6 +592,15 @@ export async function resolveExecutionRunAdapterConfig(input: {
       ...input.trustedEnvProjection,
     };
     for (const key of input.trustedEnvSecretKeys ?? []) secretKeys.add(key);
+  }
+  if (!input.managedAiCredentials && input.db) {
+    // Only local-host execution targets inherit the server's process.env;
+    // remote targets (sandbox, ssh, plugin drivers) receive only configured env.
+    const inheritsHostEnv = !input.environmentDriver || input.environmentDriver === "local";
+    await assertCompanyAiBillingPolicyAllowsRunEnv(input.db, input.companyId, parseObject(resolvedConfig.env), {
+      hostEnv: inheritsHostEnv ? process.env : undefined,
+      adapterType: input.adapterType,
+    });
   }
   // Pre-dispatch credential gate for codex_local: a managed Codex home with no
   // usable auth.json and an empty OPENAI_API_KEY would dispatch a run that
@@ -2429,6 +2426,7 @@ export async function buildPaperclipWakePayload(input: {
     : null;
   const issueId = readNonEmptyString(input.contextSnapshot.issueId);
   const conversationMode = input.contextSnapshot.conversationMode === true;
+  const boardChat = conversationMode && input.contextSnapshot.source === "issue.comment";
   const continuationSummary = conversationMode ? null : input.continuationSummary ?? null;
   const agentMessage = parseObject(
     input.contextSnapshot[PAPERCLIP_AGENT_MESSAGE_KEY],
@@ -2500,10 +2498,10 @@ export async function buildPaperclipWakePayload(input: {
       missingCommentCount += 1;
       continue;
     }
-    const allowedBodyChars = Math.min(
-      MAX_INLINE_WAKE_COMMENT_BODY_CHARS,
-      remainingBodyChars,
-    );
+    const newestBoardChatComment = boardChat && index === commentIds.length - 1;
+    const allowedBodyChars = newestBoardChatComment
+      ? remainingBodyChars
+      : Math.min(MAX_INLINE_WAKE_COMMENT_BODY_CHARS, remainingBodyChars);
     if (
       selectedComments.length >= MAX_INLINE_WAKE_COMMENTS ||
       allowedBodyChars <= 0

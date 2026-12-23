@@ -157,7 +157,9 @@ export class CapabilitySemanticDispatcher {
         ok: true,
         operationId: descriptor.operationId,
         callId: call.callId,
-        result: redactSemanticValue(executed.result),
+        result: redactSemanticValue(executed.result, "", {
+          preserveTransferCapabilities: true,
+        }),
         stateRevision: executed.stateRevision,
       } as const);
       this.#record(policyContext, invocation, call.callId, call.input, result);
@@ -211,6 +213,15 @@ export class CapabilitySemanticDispatcher {
             "remove_from_responsibility" as const,
             "update_routine" as const,
             "update_skill_details" as const,
+            "list_record_databases" as const,
+            "get_record_database" as const,
+            "create_record_database" as const,
+            "update_record_database" as const,
+            "query_records" as const,
+            "get_record" as const,
+            "upsert_record" as const,
+            "update_record" as const,
+            "attach_record_file" as const,
             "handoff_case" as const,
             "read_case" as const,
             "update_case" as const,
@@ -606,7 +617,10 @@ function approvalById(
 }
 
 function readSuccess(revision: number, value: unknown): OperationSuccess {
-  return { result: redactSemanticValue(value), stateRevision: revision };
+  return {
+    result: redactSemanticValue(value, "", { preserveTransferCapabilities: true }),
+    stateRevision: revision,
+  };
 }
 
 function requiredString(value: unknown): string {

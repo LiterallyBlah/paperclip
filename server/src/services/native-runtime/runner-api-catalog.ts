@@ -45,6 +45,20 @@ function words(text: string): string[] {
 }
 
 function dedicatedTools(method: string, path: string): string[] {
+  if (/\/companies\/\{[^}]+\}\/record-databases$/.test(path)) return method === "GET" ? ["list_record_databases"] : method === "POST" ? ["create_record_database"] : [];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/folders\/rename$/.test(path) && method === "POST") return ["update_record_database"];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}$/.test(path)) return method === "GET" ? ["get_record_database"] : method === "PATCH" ? ["update_record_database"] : [];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/(columns|views|permissions)(\/\{[^}]+\})?$/.test(path)) {
+    return method === "GET" ? ["get_record_database"] : ["update_record_database"];
+  }
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records$/.test(path)) return method === "GET" ? ["query_records"] : [];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records\/query$/.test(path)) return ["query_records"];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records\/upsert$/.test(path)) return ["upsert_record"];
+  if (/\/companies\/\{[^}]+\}\/record-databases\/\{[^}]+\}\/records\/\{[^}]+\}$/.test(path) && method === "GET") return ["get_record"];
+  if (/\/companies\/\{[^}]+\}\/records\/\{[^}]+\}$/.test(path)) return method === "GET" ? ["get_record"] : ["update_record"];
+  if (/\/companies\/\{[^}]+\}\/records\/\{[^}]+\}\/(document|relations|issues)(\/\{[^}]+\})?$/.test(path)) return ["update_record"];
+  if (/\/companies\/\{[^}]+\}\/records\/\{[^}]+\}\/attachments(\/\{[^}]+\})?$/.test(path)) return method === "POST" ? ["attach_record_file"] : ["update_record"];
+  if (/\/issues\/\{[^}]+\}\/records$/.test(path) && method === "GET") return ["query_records"];
   if (method === "POST" && path === "/api/agents/me/chat/messages") return ["send_chat_message"];
   if (/\/companies\/\{[^}]+\}\/workflows$/.test(path)) return method === "GET" ? ["list_workflows"] : method === "POST" ? ["create_workflow"] : [];
   if (/\/workflows\/\{[^}]+\}$/.test(path)) return method === "GET" ? ["read_workflow"] : method === "PATCH" ? ["update_workflow"] : [];

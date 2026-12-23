@@ -20,6 +20,11 @@ import {
   findResponsibilitiesForAction, getResponsibilityAction, listResponsibilitiesAction, removeFromResponsibilityAction,
   updateAreaAction, updateResponsibilityAction,
 } from "../protocol-actions/responsibilities.js";
+import {
+  attachRecordFileAction, createRecordDatabaseAction, getRecordAction, getRecordDatabaseAction,
+  listRecordDatabasesAction, queryRecordsAction, updateRecordAction,
+  updateRecordDatabaseAction, upsertRecordAction,
+} from "../protocol-actions/records.js";
 import type {
   PaperclipJsonSchema,
   PaperclipSemanticActionDescriptor,
@@ -29,6 +34,7 @@ import type {
 import { createSkillAction } from "../protocol-actions/create-skill.js";
 import { searchApiAction } from "../protocol-actions/search-api.js";
 import { callApiAction } from "../protocol-actions/call-api.js";
+import { getTaskContextAction } from "../protocol-actions/get-task-context.js";
 import { projectIconSchema, projectRepositoryUrlSchema } from "../protocol-actions/create-project.js";
 import {
   REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH,
@@ -150,8 +156,8 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "get_task_context",
     title: "Get active task context",
-    description:
-      "Read the active task, actor, wake context, ancestors, and budget summary.",
+    description: getTaskContextAction.live.descriptor.description,
+    inputSchema: getTaskContextAction.live.descriptor.inputSchema,
   }),
   descriptor({
     operationId: "get_task_history",
@@ -580,6 +586,9 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     createResponsibilityAction, updateResponsibilityAction, deleteResponsibilityAction,
     fileUnderResponsibilityAction, removeFromResponsibilityAction,
     listRoutinesAction, updateRoutineAction, updateSkillDetailsAction,
+    listRecordDatabasesAction, getRecordDatabaseAction, createRecordDatabaseAction, updateRecordDatabaseAction,
+    queryRecordsAction, getRecordAction, upsertRecordAction, updateRecordAction,
+    attachRecordFileAction,
   ].map((action) => descriptor({
     operationId: action.id,
     title: action.documentation.title,

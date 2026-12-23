@@ -3,11 +3,11 @@ import { agents, companies } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { connectionIntentService } from "./connection-intents.js";
 import { connectionContinuationPendingResponse, currentAiBlockedTaskRecovery, findSatisfiedConnection, satisfiedConnectionIntentService } from "./satisfied-connection-intents.js";
+import { and, eq, isNull, lte, asc, notInArray, or, sql, desc } from "drizzle-orm";
+import { isRetiredSatisfiedConnectionIntent, connectionIntentPayloadSchema } from "@paperclipai/shared";
 import { isAiAuthenticationRepairable, isAiConnectionConfigurationFailure } from "./ai-auth-failure.js";
-import { connectionIntentPayloadSchema } from "@paperclipai/shared";
-import { and, eq, isNull, lte, asc, inArray, notInArray, desc, or, sql } from "drizzle-orm";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/index.js";
-import { connectionIntentDeliveries, issueThreadInteractions, issues, agentWakeupRequests, companyMemberships, heartbeatRuns, chatConversations, chatEndpoints, type Db } from "@paperclipai/db";
+import { connectionIntentDeliveries, issueThreadInteractions, issues, agentWakeupRequests, companyMemberships, heartbeatRuns, nativeRunFinalizations, type Db, chatConversations, chatEndpoints } from "@paperclipai/db";
 import type { heartbeatService } from "./heartbeat.js";
 import { issueService } from "./issues.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -103,6 +103,18 @@ async function latestRunWaitingOnAiRepair(
   return source && latest.createdAt >= source.createdAt ? latest : null;
 }
 
+async function linkedConfigurationRecovery(
+  db: Db,
+  issue: Pick<typeof issues.$inferSelect, "id" | "companyId">,
+  sourceRunId: string | null | undefined,
+) {
+  const latest = await latestRunWaitingOnAiRepair(db, issue, sourceRunId, isAiConnectionConfigurationFailure);
+  if (!latest) return null;
+  const action = await issueRecoveryActionService(db).getActiveForIssue(issue.companyId, issue.id, db);
+  if (!action || action.cause !== "configuration_incomplete" || action.evidence.latestRunId !== latest.id) return null;
+  return { runId: latest.id, actionIds: [action.id] };
+}
+
 export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbeat, "wakeup">) {
   const satisfiedIntents = satisfiedConnectionIntentService(db);
   // Only a repaired AI-authentication failure may reopen a blocked task. An old
@@ -121,8 +133,6 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
         eq(issues.id, loaded.issue.id), eq(issues.companyId, loaded.issue.companyId),
       )).for("update");
       if (!issue || issue.status !== "blocked" || issue.assigneeAgentId !== assigneeAgentId) return null;
-      const latest = await latestRunWaitingOnAiRepair(tx as unknown as Db, issue, sourceRunId, isAiConnectionConfigurationFailure);
-      if (!latest) return null;
       // Restricted external chat retries require their original chat provenance.
       // Their existing Try again path owns that authorization and delivery.
       const [restrictedChat] = await tx.select({ id: chatConversations.id }).from(chatConversations)
@@ -131,15 +141,38 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
           eq(chatEndpoints.externalExecutionPolicy, "restricted"))).limit(1);
       if (restrictedChat) return null;
       const recoveries = issueRecoveryActionService(db);
-      const recovery = await recoveries.getActiveForIssue(issue.companyId, issue.id, tx);
-      if (!recovery || recovery.cause !== "configuration_incomplete" || recovery.evidence.latestRunId !== latest.id) return null;
+      // Upstream's rule covers the card's own source run. The fork's linked tasks
+      // may have a later run of the same configuration failure; that failure is
+      // raised before dispatch, so no provider action can be outstanding.
+      const recovery = await currentAiBlockedTaskRecovery(tx as unknown as Db, issue, sourceRunId)
+        ?? await linkedConfigurationRecovery(tx as unknown as Db, issue, sourceRunId);
+      if (!recovery) return null;
       if (!(await issueService(db).getDependencyReadiness(issue.id, tx)).isDependencyReady) return null;
       const actorId = loaded.interaction.resolvedByUserId ?? loaded.interaction.addresseeUserId!;
       const updated = await issueService(db).update(issue.id, {
         status: "in_progress", actorUserId: system ? null : actorId, companyGuard: issue.companyId,
       }, tx, publications);
-      await recoveries.resolveActiveForIssue({ companyId: issue.companyId, sourceIssueId: issue.id,
-        actionId: recovery.id, status: "resolved", outcome: "restored", resolutionNote: system ? "The AI connection is healthy again; restored automatically." : "AI connection restored by the responsible user." }, tx);
+      const resolutionNote = system
+        ? "The AI connection is healthy again; restored automatically."
+        : "AI connection restored by the responsible user.";
+      for (const actionId of recovery.actionIds) {
+        await recoveries.resolveActiveForIssue({
+          companyId: issue.companyId,
+          sourceIssueId: issue.id,
+          actionId,
+          status: "resolved",
+          outcome: "restored",
+          resolutionNote,
+        }, tx);
+      }
+      await tx.update(nativeRunFinalizations).set({
+        failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ replacementDenied: "ai_connection_restored" })}::jsonb`,
+        updatedAt: new Date(),
+      }).where(and(
+        eq(nativeRunFinalizations.companyId, issue.companyId),
+        eq(nativeRunFinalizations.runId, recovery.runId),
+        sql`coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') = ''`,
+      ));
       return updated;
     });
     for (const publication of publications) publishActivity(publication);
@@ -226,9 +259,7 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
       .from(issueThreadInteractions).innerJoin(issues, eq(issues.id, issueThreadInteractions.issueId))
       .where(and(eq(issueThreadInteractions.id, interactionId), eq(issueThreadInteractions.companyId, claimed.companyId), eq(issues.companyId, claimed.companyId)));
     let interaction = loaded?.interaction;
-    const retiredForAvailableConnection = interaction?.status === "expired"
-      && interaction.result?.outcome === "expired" && "connectionId" in interaction.result
-      && typeof interaction.result.connectionId === "string";
+    const retiredForAvailableConnection = isRetiredSatisfiedConnectionIntent(interaction);
     const payload = interaction?.payload as { requestingAgentId?: string; serviceSlug?: string; purpose?: "ai"; linkedIssues?: unknown[]; agentSetup?: true; agentSetupOperationId?: string } | undefined;
     const settle = () => db.update(connectionIntentDeliveries).set({ deliveredAt: new Date() }).where(and(eq(connectionIntentDeliveries.interactionId, interactionId),
       eq(connectionIntentDeliveries.companyId, claimed.companyId),
