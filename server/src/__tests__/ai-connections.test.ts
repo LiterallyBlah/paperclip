@@ -2650,6 +2650,38 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, held!.issueId)).toMatchObject({ cause: "configuration_incomplete" });
     });
 
+    it.each([
+      { by: "a person", actorType: "user", reopens: false },
+      { by: "the system", actorType: "system", reopens: true },
+    ] as const)("after connection repair, a linked task last blocked by $by reopens: $reopens", async ({ actorType, reopens }) => {
+      const f = await latchedFleet(`linked-block-${actorType}`, 2);
+      for (const task of f.tasks) await connectionIntentService(db).requestForRunAuthFailure(task.runId!);
+      const [card] = await f.cardsFor(f.tasks.map(task => task.issueId));
+      const linked = f.tasks.find(task => task.issueId !== card!.issueId)!;
+      // A later run of the same configuration failure takes the fork's linked fallback, not upstream's source-run rule.
+      const failedAt = new Date(Date.now() + 1000);
+      const [later] = await db.insert(heartbeatRuns).values({ companyId, agentId: linked.agentId, status: "failed", errorCode: "configuration_incomplete",
+        responsibleUserId: f.userId, startedAt: failedAt, finishedAt: failedAt, createdAt: failedAt,
+        resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable", connectionId: f.account.connectionId } },
+        contextSnapshot: { issueId: linked.issueId } }).returning();
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, linked.issueId));
+      await issueRecoveryActionService(db).upsertSourceScoped({ companyId, sourceIssueId: linked.issueId, kind: "configuration_validation",
+        cause: "configuration_incomplete", fingerprint: `ai:${linked.issueId}`, nextAction: "Reconnect", ownerType: "board", evidence: { latestRunId: later!.id } });
+      await db.insert(activityLog).values({ companyId, actorType, actorId: actorType === "user" ? f.userId : "recovery",
+        action: "issue.updated", entityType: "issue", entityId: linked.issueId, details: { status: "blocked" },
+        createdAt: new Date(failedAt.getTime() + 1000) });
+      await f.reconnect();
+      await sweepAll();
+      const wakeup = await f.deliverAll([card!.id]);
+      const woken = wakeup.mock.calls.map(([agentId]) => agentId);
+      expect(woken).toContain(f.tasks.find(task => task !== linked)!.agentId);
+      expect(woken.includes(linked.agentId)).toBe(reopens);
+      expect((await db.select().from(issues).where(eq(issues.id, linked.issueId)))[0]!.status).toBe(reopens ? "in_progress" : "blocked");
+      const action = await issueRecoveryActionService(db).getActiveForIssue(companyId, linked.issueId);
+      if (reopens) expect(action).toBeNull();
+      else expect(action).toMatchObject({ cause: "configuration_incomplete" });
+    });
+
     it.each(["todo", "backlog"] as const)("settles the shared card's delivery after waking its linked tasks while the owner task is %s", async (status) => {
       const f = await latchedFleet(`linked-owner-${status}`, 3);
       for (const task of f.tasks) await connectionIntentService(db).requestForRunAuthFailure(task.runId!);
