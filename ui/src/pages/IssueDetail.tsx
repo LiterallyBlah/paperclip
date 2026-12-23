@@ -8604,7 +8604,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} />
           )}
 
-          {resolvedDetailTab === "chat" && (
+          {/* The active human participant decides in the composer's ExecutionStageDecisionCard. */}
+          {resolvedDetailTab === "chat" && !pendingExecutionStage && (
             <IssueReviewStageDecisionPanel
               className={shellSectionClass}
               issue={issue}
