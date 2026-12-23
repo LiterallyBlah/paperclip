@@ -79,3 +79,35 @@ export function createPluginStreamBus(): PluginStreamBus {
     },
   };
 }
+
+/**
+ * Publish a worker `streams.open` / `streams.emit` / `streams.close`
+ * notification on the bus.
+ *
+ * The worker manager checks the company against the invocation scope before it
+ * calls this. A notification with no channel or no company has no subscriber
+ * it could legitimately reach, so it is dropped.
+ */
+export function publishPluginStreamNotification(
+  bus: PluginStreamBus,
+  pluginId: string,
+  method: string,
+  params: Record<string, unknown>,
+): void {
+  const { channel, companyId } = params;
+  if (typeof channel !== "string" || !channel) return;
+  if (typeof companyId !== "string" || !companyId) return;
+
+  switch (method) {
+    case "streams.open":
+      bus.publish(pluginId, channel, companyId, null, "open");
+      return;
+    case "streams.emit":
+      // `undefined` has no JSON form, so it would break the SSE `data:` line.
+      bus.publish(pluginId, channel, companyId, params.event ?? null, "message");
+      return;
+    case "streams.close":
+      bus.publish(pluginId, channel, companyId, null, "close");
+      return;
+  }
+}

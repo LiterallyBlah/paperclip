@@ -257,6 +257,7 @@ import {
   createPluginWorkerManager,
   type PluginWorkerManager,
 } from "./services/plugin-worker-manager.js";
+import { createPluginStreamBus } from "./services/plugin-stream-bus.js";
 import { createPluginJobScheduler } from "./services/plugin-job-scheduler.js";
 import { pluginJobStore } from "./services/plugin-job-store.js";
 import { createPluginToolDispatcher } from "./services/plugin-tool-dispatcher.js";
@@ -657,6 +658,7 @@ export async function createApp(
   // company data. Unclaimed probes bypass session resolution as well as SQL.
   app.use(cloudWarmStandbyMiddleware(isWarmStandby, health, staticUi));
   const workerManager = opts.pluginWorkerManager ?? createPluginWorkerManager();
+  const pluginStreamBus = createPluginStreamBus();
   app.use("/api/customer-success/v1", customerSuccessRoutes(db, opts.storageService, {
     pluginWorkerManager: workerManager,
   }));
@@ -1135,6 +1137,7 @@ export async function createApp(
     },
     {
       workerManager,
+      streamBus: pluginStreamBus,
       eventBus,
       jobScheduler: scheduler,
       jobStore,
@@ -1187,7 +1190,7 @@ export async function createApp(
       { scheduler, jobStore },
       { workerManager },
       { toolDispatcher },
-      { workerManager },
+      { workerManager, streamBus: pluginStreamBus },
       { toolGateway },
     ),
   );
