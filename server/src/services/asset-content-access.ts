@@ -1,6 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
 import {
   assets,
+  caseAttachments,
   heartbeatRuns,
   issues,
   issueAttachments,
@@ -19,6 +20,7 @@ import {
   resolveRecordServiceActorFromAuthorizationActor,
   toAuthorizationActorForRecords,
 } from "./records/common.js";
+import { canActorReadCase } from "./case-access.js";
 
 type Asset = Pick<typeof assets.$inferSelect, "id" | "companyId" | "objectKey" | "createdByAgentId" | "createdByUserId">;
 
@@ -71,7 +73,17 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
       type: "issue", companyId: asset.companyId, issueId: attachment.issueId,
     } })).allowed) return false;
   }
-  if (namespace(asset) === "cases") return false;
+  const caseLinks = await db.select({ caseId: caseAttachments.caseId }).from(caseAttachments)
+    .where(and(eq(caseAttachments.assetId, asset.id), eq(caseAttachments.companyId, asset.companyId)));
+  // A retained asset must not become company-readable when a case link is removed.
+  // The upload namespace independently retains its original case identity.
+  if (namespace(asset) === "cases") {
+    if (!sourceIssueId || !isUuidLike(sourceIssueId)
+      || !(await canActorReadCase(db, actor, { id: sourceIssueId, companyId: asset.companyId }))) return false;
+  }
+  for (const link of caseLinks) {
+    if (!(await canActorReadCase(db, actor, { id: link.caseId, companyId: asset.companyId }))) return false;
+  }
 
   const recBindings = await db
     .select({

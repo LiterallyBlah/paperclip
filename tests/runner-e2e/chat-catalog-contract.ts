@@ -72,6 +72,7 @@ const originalClockExecutionIds = new Set([
   "chat-features.runner-opencode.local.assistant-connections.device-login",
   "chat-features.runner-opencode.local.budgets-costs.explain-hard-stop",
   "chat-features.runner-opencode.local.budgets-costs.set-budget",
+  "chat-features.runner-opencode.local.cases.case-history",
   "chat-features.runner-opencode.local.inbox-search.archive-without-grant",
   "chat-features.runner-opencode.local.inbox-search.show-my-work",
   "chat-features.runner-opencode.local.tasks.ambiguous-task",
@@ -144,7 +145,10 @@ export type ChatCatalogRunPolicy =
        * The case oracle must bind every run above the minimum to a declared role. */
       maximumTerminalStatusCounts?: Partial<Record<ChatCatalogTerminalRunStatus, number>> }
   | { kind: "source-settled-with-active-work"; maximumActiveWorkerRuns: number;
-      expectedWorkerCancellation?: "owned-task-reassignment" };
+      expectedWorkerCancellation?: "owned-task-reassignment";
+      /** Lead runs outside the source woken by a case handoff back to the lead (a worker returning its case).
+       * Defaults to 0; the case oracle must bind each one to the worker's actual handoff. */
+      maximumLeadCaseHandbackRuns?: number };
 export interface ChatCatalogExpectedWorkerCancellation {
   runId: string; taskId: string; workerId: string; sourceRunId: string;
 }
@@ -184,6 +188,7 @@ export interface ChatCatalogCase {
   scenarioId: string;
   /** Real browser locale context for the canonical person's schedule. */
   browserTimezone?: "America/Chicago";
+  respondingAgent?: { kind: "case-primary-owner"; name: "Morgan"; role: "engineer"; canAssignTasks: true };
   requiredCredentials?: readonly CredentialName[];
   externalInput?: ChatExternalInputRequirement;
   installedSource?: "published-global-npm";

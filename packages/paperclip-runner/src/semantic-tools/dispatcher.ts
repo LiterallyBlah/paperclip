@@ -189,7 +189,7 @@ export class CapabilitySemanticDispatcher {
         {
           ...scenario,
           // These descriptors belong to the server's authenticated authority.
-          // This mock command port has no project or repository binding;
+          // This mock command port has no project, repository, or case binding;
           // it must neither advertise nor accept them merely for lacking claims.
           denyOperations: [...new Set([
             ...(scenario.denyOperations ?? []),
@@ -222,6 +222,14 @@ export class CapabilitySemanticDispatcher {
             "upsert_record" as const,
             "update_record" as const,
             "attach_record_file" as const,
+            "handoff_case" as const,
+            "read_case" as const,
+            "update_case" as const,
+            "create_case" as const,
+            "list_workflows" as const,
+            "read_workflow" as const,
+            "create_workflow" as const,
+            "update_workflow" as const,
           ])],
         },
         this.options.explicitClaims ?? context.capabilities,

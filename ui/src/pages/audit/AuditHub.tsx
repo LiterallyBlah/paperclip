@@ -30,6 +30,7 @@ export function AuditHub({ section }: { section: AuditSection }) {
   const actionParam = searchParams.get("action");
   const actionDomain = [
     "issue.",
+    "case.",
     "agent.",
     "heartbeat.",
     "approval.",
@@ -88,6 +89,15 @@ export function AuditHub({ section }: { section: AuditSection }) {
     }, { replace: true });
   }, [setSearchParams]);
 
+  const handleEntityIdChange = useCallback((next: string) => {
+    setSearchParams((current) => {
+      const params = new URLSearchParams(current);
+      if (next.trim()) params.set("entityId", next);
+      else params.delete("entityId");
+      return params;
+    }, { replace: true });
+  }, [setSearchParams]);
+
   const handleClearFilters = useCallback(() => {
     setSearchParams((current) => {
       const params = new URLSearchParams(current);
@@ -137,6 +147,8 @@ export function AuditHub({ section }: { section: AuditSection }) {
           onActionDomainChange={handleActionDomainChange}
           entityType={scope.entityType ?? "__all"}
           onEntityTypeChange={handleEntityTypeChange}
+          entityId={scope.entityId ?? ""}
+          onEntityIdChange={handleEntityIdChange}
           onClearFilters={handleClearFilters}
           lockedAgentId={scope.agentId ?? undefined}
           lockedRunId={scope.runId ?? undefined}

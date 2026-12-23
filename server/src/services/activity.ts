@@ -40,6 +40,7 @@ export interface ActivityFilters {
   entityId?: string;
   limit?: number;
   readCondition?: SQL<boolean>;
+  caseReadCondition?: SQL<boolean>;
   dashboardUserId?: string | null;
 }
 
@@ -433,7 +434,7 @@ export function activityService(db: Db) {
         await skillAccessService(db).activityCondition(filters.companyId, filters.entityType),
         dashboardActivityCondition(filters.dashboardUserId),
         dashboardAuditConversationCondition(filters.dashboardUserId),
-        sql<boolean>`${activityLog.entityType} <> 'case'`,
+        filters.caseReadCondition ?? sql<boolean>`${activityLog.entityType} <> 'case'`,
       ];
       const limit = normalizeActivityLimit(filters.limit);
 

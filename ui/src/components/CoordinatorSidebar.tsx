@@ -1,11 +1,10 @@
-import { instanceSettingsApi } from "@/api/instanceSettings";
-import { queryKeys } from "@/lib/queryKeys";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Inbox, Boxes, CircleCheck, Compass, Folder, History, LayoutDashboard, LayoutGrid, MessageCircle, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Target, Unplug, type LucideIcon } from "lucide-react";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { useInboxMinePrefetchHandlers } from "@/hooks/useInboxMineIssues";
+import { instanceSettingsApi } from "@/api/instanceSettings";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
@@ -14,6 +13,7 @@ import { projectPinKey, usePinnedNavigation } from "@/hooks/usePinnedNavigation"
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
 import { useSidebar } from "@/context/SidebarContext";
+import { queryKeys } from "@/lib/queryKeys";
 import {
   buildCoordinatorRecents,
   recordProjectRecentVisit,
@@ -151,10 +151,12 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   // Responsibilities (experimental) is home, named Dashboard, and leads Chat,
   // Tasks and Inbox. The classic dashboard leaves More: one Dashboard at a time.
   const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
-  const destinations = useMemo(
-    () => (responsibilitiesHome ? moreDestinations.filter((item) => item.to !== "/dashboard") : moreDestinations),
-    [responsibilitiesHome],
-  );
+  const destinations = useMemo(() => {
+    const base = responsibilitiesHome
+      ? moreDestinations.filter((item) => item.to !== "/dashboard")
+      : moreDestinations;
+    return experimental?.enableCases ? [...base, { label: "Cases", to: "/cases", icon: Boxes }] : base;
+  }, [experimental?.enableCases, responsibilitiesHome]);
   const { selectedCompany } = useCompany();
   // Same plugin context as the classic sidebar, so plugin pages and launchers
   // registered for the "sidebar" slot keep their place in the navigation.

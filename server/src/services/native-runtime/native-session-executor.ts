@@ -95,6 +95,7 @@ import { readUnreadSteeredMessages } from "./unread-steered-messages.js";
 import { coldAdmissionTimeoutMs, nativeRunAttachReservedBytes } from "../../vendor/paperclip-runner/index.js";
 import { applyObservabilityEnvironment, type ProviderObservabilityLaunch } from "@paperclipai/adapter-utils/agent-observability";
 import { museRunnerBroker } from "../muse-runner-broker.js";
+import { nativeCaseHandoffResult } from "./native-case-handoff.js";
 import { assertExternalNativeRunAuthority } from "./external-native-authority.js";
 import { stageRemoteLaunchAssets } from "./remote-launch-assets.js";
 import {
@@ -11213,6 +11214,7 @@ export function resolveNativeCancellationStatus(input: {
 }
 
 export async function executePaperclipNativeSession(input: {
+  casesEnabled?: boolean;
   responsibilitiesEnabled?: boolean;
   getFreshSessionHandoff?: () => Promise<string | null>;
   /** Retire a retained transport so recovery can replace provider tool declarations. */
@@ -13150,6 +13152,9 @@ async function executePaperclipNativeSessionAttempt(
     await finishStartupContextForFallback();
   }
   async function resolvePendingGovernedWait(options: { midTurn?: boolean } = {}) {
+    const handoff = await nativeCaseHandoffResult(input.db, { ...input.execution.binding,
+      completionContract: input.execution.completionContract.contract });
+    if (handoff) return handoff;
     const interaction = await readPendingGovernedWaitInteraction(input.db, {
       ...input.execution.binding,
       continuingInteractionIds: continuingPendingInteractionIds(input.execution),
@@ -17495,6 +17500,7 @@ export function remoteCheckpointIncompleteFailure(
 /** Production runnerd backend seam, exported so provider wiring can be regression tested. */
 export async function createRunnerdBackend(input: {
   executionContext?: NativeExecutionContext;
+  casesEnabled?: boolean;
   responsibilitiesEnabled?: boolean;
   toolRefreshOnResume?: boolean;
   db: Db;
@@ -17858,6 +17864,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const authority = new PaperclipRunnerToolAuthority(input.db, {
     apiUrl: resolveLocalRuntimeApiUrl(),
     runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
+    casesEnabled: input.casesEnabled === true,
     responsibilitiesEnabled: input.responsibilitiesEnabled === true,
     ...(nativeReview ? { nativeReview } : {}),
     connectorAssignments,

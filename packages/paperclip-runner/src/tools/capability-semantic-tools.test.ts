@@ -108,6 +108,7 @@ describe("Capability semantic tool catalog", () => {
     expect(CAPABILITY_SEMANTIC_TOOL_CATALOG.every((tool) => tool.mockCommandMapping !== undefined)).toBe(true);
 
     expect(Object.keys(CAPABILITY_OPTIONAL_TOOL_CATALOGS).sort()).toEqual([
+      "cases",
       "company_skills",
       "delegation_dependencies",
       "discovery",
@@ -340,6 +341,11 @@ describe("Capability exposure and authorization", () => {
   it.each([
     ["sync_company_skills", "company_skills:write", {}, { synced: true }, "engineer"],
     ["manage_routine", "routines:write", {}, { managed: true }, "engineer"],
+    ["upsert_case", "cases:write", { key: "case-1", body: "Case body" }, {
+      key: "case-1",
+      body: "Case body",
+      upserted: true,
+    }, "engineer"],
     ["administer_company", "company:admin", { action: "refresh" }, {
       action: "refresh",
       applied: true,
@@ -357,11 +363,11 @@ describe("Capability exposure and authorization", () => {
   );
 
   it("replays required-idempotency extensions without executing a second result", async () => {
-    const { adapter, runtime } = await runtimeFor({ role: "admin", scenarioGrants: ["company:admin"] });
+    const { adapter, runtime } = await runtimeFor({ scenarioGrants: ["cases:write"] });
     const invocation = {
-      operationId: "administer_company",
-      input: { action: "admin-1", payload: "Admin body" },
-      idempotencyKey: "admin-company-1",
+      operationId: "upsert_case",
+      input: { key: "case-1", body: "Case body" },
+      idempotencyKey: "upsert-case-1",
     } as const;
 
     const first = await runtime.invoke(invocation);
@@ -371,11 +377,11 @@ describe("Capability exposure and authorization", () => {
     const recreated = new CapabilitySemanticToolRuntime({
       adapter: restoredAdapter,
       runId: OPEN.identity.runId,
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
     });
     const replay = await recreated.invoke(invocation);
-    expect(first).toMatchObject({ ok: true, value: { applied: true } });
-    expect(replay).toMatchObject({ ok: true, value: { applied: true } });
+    expect(first).toMatchObject({ ok: true, value: { upserted: true } });
+    expect(replay).toMatchObject({ ok: true, value: { upserted: true } });
     if (!first.ok || !replay.ok) throw new Error("expected extension success");
     expect(replay.operationResultId).toBe(first.operationResultId);
 
@@ -384,12 +390,12 @@ describe("Capability exposure and authorization", () => {
       input: { operationResultId: first.operationResultId },
     })).resolves.toMatchObject({
       ok: true,
-      value: { action: "admin-1", applied: true },
+      value: { key: "case-1", body: "Case body", upserted: true },
     });
 
     const next = await recreated.invoke({
       ...invocation,
-      idempotencyKey: "admin-company-2",
+      idempotencyKey: "upsert-case-2",
     });
     expect(next).toMatchObject({ ok: true });
     if (!next.ok) throw new Error("expected extension success");
@@ -397,7 +403,7 @@ describe("Capability exposure and authorization", () => {
 
     await expect(recreated.invoke({
       ...invocation,
-      input: { action: "admin-1", payload: "Different body" },
+      input: { key: "case-1", body: "Different body" },
     })).resolves.toMatchObject({
       ok: false,
       error: { code: "input_invalid", reason: "idempotency_key_conflict" },
@@ -406,8 +412,7 @@ describe("Capability exposure and authorization", () => {
 
   it("persists extension completion with its inspectable result atomically", async () => {
     const { adapter, runtime } = await runtimeFor({
-      role: "admin",
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
     });
     const compareAndSwapRuntime = vi.spyOn(
       adapter,
@@ -415,9 +420,9 @@ describe("Capability exposure and authorization", () => {
     );
 
     const result = await runtime.invoke({
-      operationId: "administer_company",
-      input: { action: "admin-atomic", payload: "Admin body" },
-      idempotencyKey: "admin-company-atomic",
+      operationId: "upsert_case",
+      input: { key: "case-atomic", body: "Case body" },
+      idempotencyKey: "upsert-case-atomic",
     });
 
     expect(result).toMatchObject({ ok: true });
@@ -469,16 +474,15 @@ describe("Capability exposure and authorization", () => {
       },
     };
     const { runtime } = await runtimeFor({
-      role: "admin",
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
       semanticToolRuntimeStore: durableStore,
     });
 
     await expect(runtime.invoke({
-      operationId: "administer_company",
-      input: { action: "admin-raced", payload: "Admin body" },
-      idempotencyKey: "admin-company-raced",
-    })).resolves.toMatchObject({ ok: true, value: { applied: true } });
+      operationId: "upsert_case",
+      input: { key: "case-raced", body: "Case body" },
+      idempotencyKey: "upsert-case-raced",
+    })).resolves.toMatchObject({ ok: true, value: { upserted: true } });
 
     expect(injectedHeartbeats).toBe(12);
     expect(completionAttempts).toBe(13);
@@ -486,8 +490,9 @@ describe("Capability exposure and authorization", () => {
       expect.objectContaining({ status: "completed", resultId: "tool-result-1" }),
     ]);
     expect(durableSnapshot?.operationResults["tool-result-1"]).toEqual({
-      action: "admin-raced",
-      applied: true,
+      key: "case-raced",
+      body: "Case body",
+      upserted: true,
     });
   });
 
@@ -514,15 +519,14 @@ describe("Capability exposure and authorization", () => {
         },
       };
       const { adapter, runtime } = await runtimeFor({
-        role: "admin",
-        scenarioGrants: ["company:admin"],
+        scenarioGrants: ["cases:write"],
         semanticToolRuntimeStore: durableStore,
         now: Date.now,
       });
       const invocation = {
-        operationId: "administer_company",
-        input: { action: "admin-bounded-contention", payload: "Admin body" },
-        idempotencyKey: "admin-company-bounded-contention",
+        operationId: "upsert_case",
+        input: { key: "case-bounded-contention", body: "Case body" },
+        idempotencyKey: "upsert-case-bounded-contention",
       } as const;
 
       const contended = runtime.invoke(invocation);
@@ -551,7 +555,7 @@ describe("Capability exposure and authorization", () => {
       const follower = new CapabilitySemanticToolRuntime({
         adapter: followerAdapter,
         runId: OPEN.identity.runId,
-        scenarioGrants: ["company:admin"],
+        scenarioGrants: ["cases:write"],
         now: Date.now,
       });
       await expect(follower.invoke(invocation)).resolves.toMatchObject({
@@ -563,7 +567,7 @@ describe("Capability exposure and authorization", () => {
       await expect(runtime.invoke(invocation)).resolves.toMatchObject({
         ok: true,
         operationResultId: "tool-result-1",
-        value: { action: "admin-bounded-contention", applied: true },
+        value: { key: "case-bounded-contention", upserted: true },
       });
       expect(completionAttempts).toBe(65);
     } finally {
@@ -593,15 +597,14 @@ describe("Capability exposure and authorization", () => {
         },
       };
       const first = await runtimeFor({
-        role: "admin",
-        scenarioGrants: ["company:admin"],
+        scenarioGrants: ["cases:write"],
         semanticToolRuntimeStore: durableStore,
         now: () => now,
       });
       const invocation = {
-        operationId: "administer_company",
-        input: { action: "admin-ambiguous-effect", payload: "Admin body" },
-        idempotencyKey: "admin-company-ambiguous-effect",
+        operationId: "upsert_case",
+        input: { key: "case-ambiguous-effect", body: "Case body" },
+        idempotencyKey: "upsert-case-ambiguous-effect",
       } as const;
 
       const contended = first.runtime.invoke(invocation);
@@ -628,19 +631,20 @@ describe("Capability exposure and authorization", () => {
       const follower = new CapabilitySemanticToolRuntime({
         adapter: followerAdapter,
         runId: OPEN.identity.runId,
-        scenarioGrants: ["company:admin"],
+        scenarioGrants: ["cases:write"],
         now: () => now,
         resolveExpiredExtensionReceipt: async () => ({
           value: {
-            action: "admin-ambiguous-effect",
-            applied: true,
+            key: "case-ambiguous-effect",
+            body: "Case body",
+            upserted: true,
           },
         }),
       });
       await expect(follower.invoke(invocation)).resolves.toMatchObject({
         ok: true,
         operationResultId: "tool-result-1",
-        value: { action: "admin-ambiguous-effect", applied: true },
+        value: { key: "case-ambiguous-effect", upserted: true },
       });
     } finally {
       vi.useRealTimers();
@@ -683,14 +687,13 @@ describe("Capability exposure and authorization", () => {
       },
     };
     const { runtime } = await runtimeFor({
-      role: "admin",
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
       semanticToolRuntimeStore: durableStore,
     });
     const invocation = {
-      operationId: "administer_company",
-      input: { action: "admin-cleanup-raced", payload: "Admin body" },
-      idempotencyKey: "admin-company-cleanup-raced",
+      operationId: "upsert_case",
+      input: { key: "case-cleanup-raced", body: "Case body" },
+      idempotencyKey: "upsert-case-cleanup-raced",
     } as const;
 
     await expect(runtime.invoke(invocation)).resolves.toMatchObject({ ok: false });
@@ -699,7 +702,7 @@ describe("Capability exposure and authorization", () => {
     await expect(runtime.invoke(invocation)).resolves.toMatchObject({
       ok: true,
       operationResultId: "tool-result-2",
-      value: { action: "admin-cleanup-raced", applied: true },
+      value: { key: "case-cleanup-raced", upserted: true },
     });
   });
 
@@ -737,15 +740,14 @@ describe("Capability exposure and authorization", () => {
         },
       };
       const { runtime } = await runtimeFor({
-        role: "admin",
-        scenarioGrants: ["company:admin"],
+        scenarioGrants: ["cases:write"],
         semanticToolRuntimeStore: durableStore,
         now: Date.now,
       });
       const invocation = {
-        operationId: "administer_company",
-        input: { action: "admin-cleanup-exhausted", payload: "Admin body" },
-        idempotencyKey: "admin-company-cleanup-exhausted",
+        operationId: "upsert_case",
+        input: { key: "case-cleanup-exhausted", body: "Case body" },
+        idempotencyKey: "upsert-case-cleanup-exhausted",
       } as const;
 
       await expect(runtime.invoke(invocation)).resolves.toMatchObject({ ok: false });
@@ -759,7 +761,7 @@ describe("Capability exposure and authorization", () => {
       expect(durableSnapshot?.extensions).toEqual([]);
       await expect(runtime.invoke(invocation)).resolves.toMatchObject({
         ok: true,
-        value: { action: "admin-cleanup-exhausted", applied: true },
+        value: { key: "case-cleanup-exhausted", upserted: true },
       });
     } finally {
       vi.useRealTimers();
@@ -828,16 +830,15 @@ describe("Capability exposure and authorization", () => {
       },
     };
     const { runtime } = await runtimeFor({
-      role: "admin",
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
       semanticToolRuntimeStore: durableStore,
     });
 
     await expect(runtime.invoke({
-      operationId: "administer_company",
-      input: { action: "admin-acquire-raced", payload: "Admin body" },
-      idempotencyKey: "admin-company-acquire-raced",
-    })).resolves.toMatchObject({ ok: true, value: { applied: true } });
+      operationId: "upsert_case",
+      input: { key: "case-acquire-raced", body: "Case body" },
+      idempotencyKey: "upsert-case-acquire-raced",
+    })).resolves.toMatchObject({ ok: true, value: { upserted: true } });
     expect(injectedContention).toBe(true);
     expect(durableSnapshot?.resultSequence).toBe(2);
     expect(durableSnapshot?.extensions).toEqual([
@@ -862,14 +863,13 @@ describe("Capability exposure and authorization", () => {
       },
     };
     const { adapter, runtime } = await runtimeFor({
-      role: "admin",
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
       semanticToolRuntimeStore: durableStore,
     });
     const invocation = {
-      operationId: "administer_company",
-      input: { action: "admin-pending", payload: "Admin body" },
-      idempotencyKey: "admin-company-pending",
+      operationId: "upsert_case",
+      input: { key: "case-pending", body: "Case body" },
+      idempotencyKey: "upsert-case-pending",
     } as const;
 
     const inFlight = runtime.invoke(invocation);
@@ -886,7 +886,7 @@ describe("Capability exposure and authorization", () => {
     const restored = new CapabilitySemanticToolRuntime({
       adapter: restoredAdapter,
       runId: OPEN.identity.runId,
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
     });
 
     await expect(restored.invoke(invocation)).resolves.toMatchObject({
@@ -903,7 +903,7 @@ describe("Capability exposure and authorization", () => {
     expect(recovered).toMatchObject({
       ok: true,
       operationResultId: completed.ok ? completed.operationResultId : undefined,
-      value: { action: "admin-pending", applied: true },
+      value: { key: "case-pending", body: "Case body", upserted: true },
     });
   });
 
@@ -921,13 +921,12 @@ describe("Capability exposure and authorization", () => {
       },
     };
     const first = await runtimeFor({
-      role: "admin",
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
       semanticToolRuntimeStore: durableStore,
     });
     const invocation = {
-      operationId: "administer_company",
-      input: { action: "admin-empty-store-pending", payload: "Admin body" },
+      operationId: "upsert_case",
+      input: { key: "case-empty-store-pending", body: "Case body" },
       idempotencyKey: "empty-store-pending",
     } as const;
 
@@ -943,15 +942,15 @@ describe("Capability exposure and authorization", () => {
     const restored = new CapabilitySemanticToolRuntime({
       adapter: restoredAdapter,
       runId: OPEN.identity.runId,
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
     });
     await expect(restored.invoke(invocation)).resolves.toMatchObject({
       ok: true,
-      value: { action: "admin-empty-store-pending", applied: true },
+      value: { key: "case-empty-store-pending", upserted: true },
     });
     expect(durableSnapshot?.extensions).toEqual([
       expect.objectContaining({
-        key: "run-tools:administer_company:empty-store-pending",
+        key: "run-tools:upsert_case:empty-store-pending",
         status: "completed",
       }),
     ]);
@@ -971,13 +970,12 @@ describe("Capability exposure and authorization", () => {
       },
     };
     const first = await runtimeFor({
-      role: "admin",
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
       semanticToolRuntimeStore: durableStore,
     });
     await expect(first.runtime.invoke({
-      operationId: "administer_company",
-      input: { action: "admin-stale-completed", payload: "Stale body" },
+      operationId: "upsert_case",
+      input: { key: "case-stale-completed", body: "Stale body" },
       idempotencyKey: "stale-completed",
     })).resolves.toMatchObject({ ok: true });
     const serializedWithCompleted = first.adapter.serialize();
@@ -990,19 +988,19 @@ describe("Capability exposure and authorization", () => {
     const restored = new CapabilitySemanticToolRuntime({
       adapter: restoredAdapter,
       runId: OPEN.identity.runId,
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
     });
     await expect(restored.invoke({
-      operationId: "administer_company",
-      input: { action: "admin-after-empty-store", payload: "Fresh body" },
+      operationId: "upsert_case",
+      input: { key: "case-after-empty-store", body: "Fresh body" },
       idempotencyKey: "fresh-after-empty-store",
     })).resolves.toMatchObject({
       ok: true,
-      value: { action: "admin-after-empty-store", applied: true },
+      value: { key: "case-after-empty-store", upserted: true },
     });
     expect(durableSnapshot?.extensions).toEqual([
       expect.objectContaining({
-        key: "run-tools:administer_company:fresh-after-empty-store",
+        key: "run-tools:upsert_case:fresh-after-empty-store",
         status: "completed",
       }),
     ]);
@@ -1027,14 +1025,13 @@ describe("Capability exposure and authorization", () => {
         },
       };
       const { adapter, runtime } = await runtimeFor({
-        role: "admin",
-        scenarioGrants: ["company:admin"],
+        scenarioGrants: ["cases:write"],
         semanticToolRuntimeStore: durableStore,
       });
       const invocation = {
-        operationId: "administer_company",
-        input: { action: "admin-live", payload: "Admin body" },
-        idempotencyKey: "live-admin",
+        operationId: "upsert_case",
+        input: { key: "case-live", body: "Case body" },
+        idempotencyKey: "live-case",
       } as const;
 
       const inFlight = runtime.invoke(invocation);
@@ -1055,7 +1052,7 @@ describe("Capability exposure and authorization", () => {
       const restored = new CapabilitySemanticToolRuntime({
         adapter: restoredAdapter,
         runId: OPEN.identity.runId,
-        scenarioGrants: ["company:admin"],
+        scenarioGrants: ["cases:write"],
         now: () => 30_001,
       });
       await expect(restored.invoke(invocation)).resolves.toMatchObject({
@@ -1096,13 +1093,12 @@ describe("Capability exposure and authorization", () => {
         },
       };
       const { runtime } = await runtimeFor({
-        role: "admin",
-        scenarioGrants: ["company:admin"],
+        scenarioGrants: ["cases:write"],
         semanticToolRuntimeStore: durableStore,
       });
       const inFlight = runtime.invoke({
-        operationId: "administer_company",
-        input: { action: "admin-heartbeat-retry", payload: "Admin body" },
+        operationId: "upsert_case",
+        input: { key: "case-heartbeat-retry", body: "Case body" },
         idempotencyKey: "heartbeat-retry",
       });
 
@@ -1135,14 +1131,13 @@ describe("Capability exposure and authorization", () => {
         },
       };
       const { adapter, runtime } = await runtimeFor({
-        role: "admin",
-        scenarioGrants: ["company:admin"],
+        scenarioGrants: ["cases:write"],
         semanticToolRuntimeStore: durableStore,
         now: () => Date.now(),
       });
       const invocation = {
-        operationId: "administer_company",
-        input: { action: "admin-heartbeat-loss", payload: "Admin body" },
+        operationId: "upsert_case",
+        input: { key: "case-heartbeat-loss", body: "Case body" },
         idempotencyKey: "heartbeat-loss",
       } as const;
 
@@ -1162,14 +1157,15 @@ describe("Capability exposure and authorization", () => {
       );
       const resolveExpiredExtensionReceipt = vi.fn(() => ({
         value: {
-          action: "admin-heartbeat-loss-conflicting",
-          applied: true,
+          key: "case-heartbeat-loss",
+          body: "Conflicting recovered body",
+          upserted: true,
         },
       }));
       const restored = new CapabilitySemanticToolRuntime({
         adapter: restoredAdapter,
         runId: OPEN.identity.runId,
-        scenarioGrants: ["company:admin"],
+        scenarioGrants: ["cases:write"],
         now: () => Date.now(),
         resolveExpiredExtensionReceipt,
       });
@@ -1180,8 +1176,9 @@ describe("Capability exposure and authorization", () => {
       if (!recovered.ok || !original.ok) throw new Error("expected recovered execution");
       expect(recovered.operationResultId).toBe(original.operationResultId);
       expect(recovered.value).toEqual({
-        action: "admin-heartbeat-loss",
-        applied: true,
+        key: "case-heartbeat-loss",
+        body: "Case body",
+        upserted: true,
       });
       expect(original.value).toEqual(recovered.value);
       expect(resolveExpiredExtensionReceipt).not.toHaveBeenCalled();
@@ -1213,13 +1210,12 @@ describe("Capability exposure and authorization", () => {
       },
     };
     const { runtime } = await runtimeFor({
-      role: "admin",
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
       semanticToolRuntimeStore: durableStore,
     });
     const invocation = {
-      operationId: "administer_company",
-      input: { action: "admin-acquisition-retry", payload: "Admin body" },
+      operationId: "upsert_case",
+      input: { key: "case-acquisition-retry", body: "Case body" },
       idempotencyKey: "acquisition-retry",
     };
 
@@ -1230,7 +1226,7 @@ describe("Capability exposure and authorization", () => {
     });
     await expect(runtime.invoke(invocation)).resolves.toMatchObject({
       ok: true,
-      value: { action: "admin-acquisition-retry", applied: true },
+      value: { key: "case-acquisition-retry", upserted: true },
     });
   });
 
@@ -1240,8 +1236,8 @@ describe("Capability exposure and authorization", () => {
       resultSequence: 0,
       operationResults: {},
       extensions: [{
-        key: `${OPEN.identity.runId}:administer_company:expired-admin`,
-        input: '{"action":"admin-expired","payload":"Admin body"}',
+        key: `${OPEN.identity.runId}:upsert_case:expired-case`,
+        input: '{"body":"Case body","key":"case-expired"}',
         status: "pending",
         ownerId: "terminated-executor",
         leaseExpiresAtMs: 1_000,
@@ -1261,7 +1257,7 @@ describe("Capability exposure and authorization", () => {
         return true;
       },
     };
-    const base = await runtimeFor({ role: "admin", scenarioGrants: ["company:admin"] });
+    const base = await runtimeFor({ scenarioGrants: ["cases:write"] });
     const restoredAdapter = CapabilityMockControlPlaneAdapter.restore(
       base.adapter.serialize(),
       { semanticToolRuntimeStore: durableStore },
@@ -1269,28 +1265,28 @@ describe("Capability exposure and authorization", () => {
     const restored = new CapabilitySemanticToolRuntime({
       adapter: restoredAdapter,
       runId: OPEN.identity.runId,
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
       now: () => 1_001,
     });
 
     await expect(restored.invoke({
-      operationId: "administer_company",
-      input: { action: "admin-expired", payload: "Admin body" },
-      idempotencyKey: "expired-admin",
+      operationId: "upsert_case",
+      input: { key: "case-expired", body: "Case body" },
+      idempotencyKey: "expired-case",
     })).resolves.toMatchObject({
       ok: true,
       operationResultId: "tool-result-1",
-      value: { action: "admin-expired", applied: true },
+      value: { key: "case-expired", body: "Case body", upserted: true },
     });
     expect(durableSnapshot.extensions[0]).toMatchObject({
       status: "completed",
       resultId: "tool-result-1",
       execution: {
-        value: { action: "admin-expired", applied: true },
+        value: { key: "case-expired", body: "Case body", upserted: true },
       },
     });
     expect(durableSnapshot.operationResults).toEqual({
-      "tool-result-1": { action: "admin-expired", applied: true },
+      "tool-result-1": { key: "case-expired", body: "Case body", upserted: true },
     });
   });
 
@@ -1482,22 +1478,23 @@ describe("Capability exposure and authorization", () => {
 
   it("adopts an authoritative completion that wins the recovery publication race", async () => {
     const authoritative = {
-      action: "admin-publication-race",
-      applied: true,
+      key: "case-publication-race",
+      body: "Original executor body",
+      upserted: true,
     };
     let durableSnapshot: CapabilitySemanticToolRuntimeSnapshot = {
       schema: "paperclip.capability.semantic-tool-runtime.v1",
       resultSequence: 1,
       operationResults: { "tool-result-1": authoritative },
       extensions: [{
-        key: `${OPEN.identity.runId}:administer_company:publication-race`,
-        input: '{"action":"admin-publication-race","payload":"Admin body"}',
+        key: `${OPEN.identity.runId}:upsert_case:publication-race`,
+        input: '{"body":"Case body","key":"case-publication-race"}',
         status: "completed",
         resultId: "tool-result-1",
         execution: {
           value: authoritative,
           commandResult: null,
-          entityRefs: ["company:company-1"],
+          entityRefs: ["case:case-publication-race"],
         },
       }],
     };
@@ -1510,7 +1507,7 @@ describe("Capability exposure and authorization", () => {
         return true;
       },
     };
-    const base = await runtimeFor({ role: "admin", scenarioGrants: ["company:admin"] });
+    const base = await runtimeFor({ scenarioGrants: ["cases:write"] });
     const restoredAdapter = CapabilityMockControlPlaneAdapter.restore(
       base.adapter.serialize(),
       { semanticToolRuntimeStore: durableStore },
@@ -1518,22 +1515,23 @@ describe("Capability exposure and authorization", () => {
     const restored = new CapabilitySemanticToolRuntime({
       adapter: restoredAdapter,
       runId: OPEN.identity.runId,
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
     });
 
     expect(restored.reconcileExpiredExtensionReceipt({
-      operationId: "administer_company",
-      input: { action: "admin-publication-race", payload: "Admin body" },
+      operationId: "upsert_case",
+      input: { key: "case-publication-race", body: "Case body" },
       idempotencyKey: "publication-race",
       value: {
-        action: "admin-stale-observation",
-        applied: true,
+        key: "case-publication-race",
+        body: "Stale recovery observation",
+        upserted: true,
       },
-      entityRefs: ["company:stale-observation"],
+      entityRefs: ["case:stale-observation"],
     })).toEqual({ resultId: "tool-result-1" });
     await expect(restored.invoke({
-      operationId: "administer_company",
-      input: { action: "admin-publication-race", payload: "Admin body" },
+      operationId: "upsert_case",
+      input: { key: "case-publication-race", body: "Case body" },
       idempotencyKey: "publication-race",
     })).resolves.toMatchObject({
       ok: true,
@@ -1617,8 +1615,8 @@ describe("Capability exposure and authorization", () => {
       resultSequence: 0,
       operationResults: {},
       extensions: [{
-        key: `${OPEN.identity.runId}:administer_company:contended-admin`,
-        input: '{"action":"admin-contended","payload":"Admin body"}',
+        key: `${OPEN.identity.runId}:upsert_case:contended-case`,
+        input: '{"body":"Case body","key":"case-contended"}',
         status: "pending",
         ownerId: "terminated-executor",
         leaseExpiresAtMs: 1_000,
@@ -1643,7 +1641,7 @@ describe("Capability exposure and authorization", () => {
         return true;
       },
     };
-    const base = await runtimeFor({ role: "admin", scenarioGrants: ["company:admin"] });
+    const base = await runtimeFor({ scenarioGrants: ["cases:write"] });
     const serialized = base.adapter.serialize();
     const runtimes = [0, 1].map(() => {
       const adapter = CapabilityMockControlPlaneAdapter.restore(serialized, {
@@ -1652,14 +1650,14 @@ describe("Capability exposure and authorization", () => {
       return new CapabilitySemanticToolRuntime({
         adapter,
         runId: OPEN.identity.runId,
-        scenarioGrants: ["company:admin"],
+        scenarioGrants: ["cases:write"],
         now: () => 1_001,
       });
     });
     const invocation = {
-      operationId: "administer_company",
-      input: { action: "admin-contended", payload: "Admin body" },
-      idempotencyKey: "contended-admin",
+      operationId: "upsert_case",
+      input: { key: "case-contended", body: "Case body" },
+      idempotencyKey: "contended-case",
     } as const;
 
     const results = await Promise.all(
@@ -1703,14 +1701,14 @@ describe("Capability exposure and authorization", () => {
       adapter: staleAdapter,
       runId: OPEN.identity.runId,
     });
-    const pendingKey = `${OPEN.identity.runId}:administer_company:owned-elsewhere`;
+    const pendingKey = `${OPEN.identity.runId}:upsert_case:owned-elsewhere`;
     durableSnapshot = {
       schema: "paperclip.capability.semantic-tool-runtime.v1",
       resultSequence: 0,
       operationResults: {},
       extensions: [{
         key: pendingKey,
-        input: '{"action":"admin-owned","payload":"Admin body"}',
+        input: '{"body":"Case body","key":"case-owned"}',
         status: "pending",
         ownerId: "other-runtime",
         leaseExpiresAtMs: 30_000,
@@ -1733,13 +1731,12 @@ describe("Capability exposure and authorization", () => {
 
   it("rejects incomplete or malformed restored extension executions", async () => {
     const { adapter, runtime } = await runtimeFor({
-      role: "admin",
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
     });
     await runtime.invoke({
-      operationId: "administer_company",
-      input: { action: "admin-1", payload: "Admin body" },
-      idempotencyKey: "admin-company-1",
+      operationId: "upsert_case",
+      input: { key: "case-1", body: "Case body" },
+      idempotencyKey: "upsert-case-1",
     });
 
     for (const mutate of [
@@ -1766,13 +1763,12 @@ describe("Capability exposure and authorization", () => {
 
   it("rejects restored extension receipts that disagree with inspection", async () => {
     const { adapter, runtime } = await runtimeFor({
-      role: "admin",
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
     });
     const result = await runtime.invoke({
-      operationId: "administer_company",
-      input: { action: "admin-1", payload: "Admin body" },
-      idempotencyKey: "admin-company-1",
+      operationId: "upsert_case",
+      input: { key: "case-1", body: "Case body" },
+      idempotencyKey: "upsert-case-1",
     });
     if (!result.ok) throw new Error("expected extension success");
 
@@ -1783,7 +1779,7 @@ describe("Capability exposure and authorization", () => {
       >;
     };
     snapshot.semanticToolRuntimes[OPEN.identity.runId]!
-      .operationResults[result.operationResultId] = { applied: false };
+      .operationResults[result.operationResultId] = { upserted: false };
 
     expect(() =>
       CapabilityMockControlPlaneAdapter.restore(JSON.stringify(snapshot)),
@@ -1792,13 +1788,12 @@ describe("Capability exposure and authorization", () => {
 
   it("rejects a restored result sequence that can reuse a prior result id", async () => {
     const { adapter, runtime } = await runtimeFor({
-      role: "admin",
-      scenarioGrants: ["company:admin"],
+      scenarioGrants: ["cases:write"],
     });
     const result = await runtime.invoke({
-      operationId: "administer_company",
-      input: { action: "admin-1", payload: "Admin body" },
-      idempotencyKey: "admin-company-1",
+      operationId: "upsert_case",
+      input: { key: "case-1", body: "Case body" },
+      idempotencyKey: "upsert-case-1",
     });
     expect(result).toMatchObject({ operationResultId: "tool-result-1" });
 
@@ -1812,11 +1807,11 @@ describe("Capability exposure and authorization", () => {
   });
 
   it("serializes concurrent retries for required-idempotency extensions", async () => {
-    const { runtime } = await runtimeFor({ role: "admin", scenarioGrants: ["company:admin"] });
+    const { runtime } = await runtimeFor({ scenarioGrants: ["cases:write"] });
     const invocation = {
-      operationId: "administer_company",
-      input: { action: "admin-concurrent", payload: "Admin body" },
-      idempotencyKey: "admin-company-concurrent",
+      operationId: "upsert_case",
+      input: { key: "case-concurrent", body: "Case body" },
+      idempotencyKey: "upsert-case-concurrent",
     } as const;
 
     const [first, replay] = await Promise.all([
@@ -1832,7 +1827,7 @@ describe("Capability exposure and authorization", () => {
       runtime.invoke({ ...invocation, idempotencyKey: "shared-key" }),
       runtime.invoke({
         ...invocation,
-        input: { action: "admin-concurrent", payload: "Different body" },
+        input: { key: "case-concurrent", body: "Different body" },
         idempotencyKey: "shared-key",
       }),
     ]);

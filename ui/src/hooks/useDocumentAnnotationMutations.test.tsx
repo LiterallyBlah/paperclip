@@ -340,6 +340,7 @@ describe("ThreadCard comment reactions", () => {
       documentId: "doc-1",
       issueId: "issue-1",
       routineId: null,
+      caseId: null,
       documentKey: "plan",
       status: "open",
       anchorState: "active",

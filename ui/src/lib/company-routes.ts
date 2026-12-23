@@ -32,6 +32,7 @@ const BOARD_ROUTE_ROOTS = new Set([
   "search",
   "settings",
   "timeline",
+  "cases",
   "status",
   "records",
 ]);
@@ -90,6 +91,22 @@ export function applyCompanyPrefix(path: string, companyPrefix: string | null | 
   if (activePrefix) return path;
 
   return `/${prefix}${pathname}${search}${hash}`;
+}
+
+/**
+ * Build a company-prefixed href for an experimental Cases route, e.g.
+ * `caseHref("PAP", "PAP-C5")` → `/PAP/cases/PAP-C5`.
+ *
+ * Falls back to the unprefixed path (still valid via the redirect) when no
+ * company is active.
+ */
+export function caseHref(
+  companyPrefix: string | null | undefined,
+  ...segments: string[]
+): string {
+  const suffix = ["cases", ...segments].filter(Boolean).join("/");
+  if (!companyPrefix) return `/${suffix}`;
+  return `/${normalizeCompanyPrefix(companyPrefix)}/${suffix}`;
 }
 
 export function toCompanyRelativePath(path: string): string {

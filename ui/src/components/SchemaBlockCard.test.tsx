@@ -28,6 +28,7 @@ vi.mock("@/lib/router", () => ({
   Link: ({ to, children, className }: { to: string; children: ReactNode; className?: string }) => (
     <a href={to} className={className}>{children}</a>
   ),
+  useCaseHref: () => () => "#",
 }));
 
 let container: HTMLDivElement | null = null;

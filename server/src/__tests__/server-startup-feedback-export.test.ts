@@ -89,6 +89,8 @@ const ORIGINAL_PAPERCLIP_LISTEN_HOST = process.env.PAPERCLIP_LISTEN_HOST;
 const ORIGINAL_PAPERCLIP_LISTEN_PORT = process.env.PAPERCLIP_LISTEN_PORT;
 
 const {
+  caseHandoffDeliveryServiceFactoryMock,
+  caseHandoffDeliveryServiceMock,
   completionSweepMock,
   createAppMock,
   createBetterAuthInstanceMock,
@@ -115,6 +117,11 @@ const {
   routineServiceFactoryMock,
   routineServiceMock,
 } = vi.hoisted(() => {
+  const caseHandoffDeliveryServiceMock = {
+    hasPending: vi.fn(async () => false),
+    sweepPending: vi.fn(async (_signal?: AbortSignal) => undefined),
+  };
+  const caseHandoffDeliveryServiceFactoryMock = vi.fn(() => caseHandoffDeliveryServiceMock);
   const completionSweepMock = vi.fn(async () => undefined);
   const deliveryWorkErrors: Array<{ queue: string; error: unknown }> = [];
   const deliveryWorkRegisterMock = vi.fn((queue: string, task: {
@@ -307,6 +314,8 @@ const {
   const loadConfigMock = vi.fn();
 
   return {
+    caseHandoffDeliveryServiceFactoryMock,
+    caseHandoffDeliveryServiceMock,
     completionSweepMock,
     createAppMock,
     createBetterAuthInstanceMock,
@@ -587,6 +596,12 @@ vi.mock("../services/index.js", () => ({
 vi.mock("../services/chat-completion-delivery.js", () => ({
   CHAT_COMPLETION_WAKE_REASON: "chat_task_completed",
   chatCompletionDeliveryService: () => ({ hasPending: vi.fn(async () => false), sweepPending: completionSweepMock }),
+}));
+
+// Only startup registration belongs here; real handoff persistence, authority,
+// and provider settlement are covered by the database-backed workflow suites.
+vi.mock("../services/case-handoff-delivery.js", () => ({
+  caseHandoffDeliveryService: caseHandoffDeliveryServiceFactoryMock,
 }));
 
 vi.mock("../services/connection-intent-delivery.js", () => ({
@@ -1172,6 +1187,19 @@ describe("startServer feedback export wiring", () => {
       await registration![1].run(new AbortController().signal);
       expect(retention.deliverNotifications).toHaveBeenCalledTimes(2);
     } finally { timer.mockRestore(); }
+  });
+
+  it("registers durable case handoffs independently of the heartbeat scheduler", async () => {
+    await startServer();
+    expect(caseHandoffDeliveryServiceFactoryMock).toHaveBeenCalledWith(createDbMock.mock.results[0]!.value, { heartbeat: heartbeatServiceMock });
+    const registration = deliveryWorkRegisterMock.mock.calls.find(([queue]) => queue === DELIVERY_QUEUES.caseHandoffs);
+    expect(registration).toBeDefined();
+    expect(registration![1]).toMatchObject({ retryMs: 5_000 });
+    const controller = new AbortController();
+    await registration![1].run(controller.signal);
+    expect(caseHandoffDeliveryServiceMock.sweepPending).toHaveBeenLastCalledWith(controller.signal);
+    await registration![1].hasPending!();
+    expect(caseHandoffDeliveryServiceMock.hasPending).toHaveBeenCalledOnce();
   });
 
   it.each([false, true])("registers automatic backups independently of heartbeat scheduling when enabled=%s", async enabled => {

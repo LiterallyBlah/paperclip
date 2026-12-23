@@ -6,6 +6,7 @@ const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
   "enableAgentChat",
   "enableBetaSkills",
   "enableBuiltInAgents",
+  "enableCases",
   "enableArtifactsV1",
   "enableChatConnectors",
   "enableClassicTaskInterface",

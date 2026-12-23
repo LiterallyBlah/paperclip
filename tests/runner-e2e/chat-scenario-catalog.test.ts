@@ -12,7 +12,7 @@ it("validates the complete planned chat catalog against its schema and feature m
   const features = readdirSync(maps).filter(name => name.endsWith(".md") && name !== "README.md").map(name => name.slice(0, -3)).sort();
   const outsideFrozenAreas = ["records"];
   expect(areas.map(name => name.slice(0, -5))).toEqual(features.filter(feature => !outsideFrozenAreas.includes(feature)));
-  expect(areas).toHaveLength(34);
+  expect(areas).toHaveLength(35);
   const ids = new Set<string>();
   const covered = new Set<string>();
   const mapped = new Set<string>();
@@ -38,8 +38,8 @@ it("validates the complete planned chat catalog against its schema and feature m
     expect(capabilities.length, feature).toBeGreaterThan(0);
     capabilities.forEach(id => mapped.add(id));
   }
-  expect(ids.size).toBe(236);
-  // Added by merged production after this 236-scenario catalog was frozen.
+  expect(ids.size).toBe(244);
+  // Added by merged production after this 244-scenario catalog was frozen.
   // These capabilities are explicitly uncovered, not implicitly qualified by this suite.
   const outsideFrozenScope = [
     "records/databases-and-folders",
@@ -52,8 +52,8 @@ it("validates the complete planned chat catalog against its schema and feature m
   ];
   expect([...covered].filter(id => !mapped.has(id))).toEqual([]);
   expect([...mapped].filter(id => !covered.has(id)).sort()).toEqual(outsideFrozenScope);
-  expect(covered.size).toBe(186);
-  expect(mapped.size).toBe(193);
+  expect(covered.size).toBe(191);
+  expect(mapped.size).toBe(198);
   const defaults = parseDocument(readFileSync(new URL("defaults.yaml", catalog), "utf8"), { uniqueKeys: true });
   expect(defaults.errors).toEqual([]);
   expect(defaults.toJS()).toMatchObject({ schema_version: 1, status: "planned" });

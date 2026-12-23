@@ -378,6 +378,7 @@ function AccountIssueDocumentsSection({
     if (!configured) return undefined;
     if (typeof configured === "function") return configured(documentKey);
     if (configured.kind === "issue") return { ...configured, documentKey };
+    if (configured.kind === "case") return { ...configured, documentKey };
     return configured;
   }, [documentSubject]);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);

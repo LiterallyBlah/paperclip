@@ -327,7 +327,9 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     const normalizeAdapterEvent = (raw: AdapterRuntimeEvent) => {
       const event = identityRedactor.redact(raw);
       const eventType = event.eventType.trim();
-      if (!eventType) return null;
+      // This namespace attests host-owned handoff cleanup. Legacy adapters do
+      // not carry nativeSource identities, so they must never author it.
+      if (!eventType || eventType.startsWith("legacy.case_handoff_")) return null;
       return {
         eventType: eventType.slice(0, 120),
         stream: event.stream,
