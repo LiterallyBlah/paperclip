@@ -47,11 +47,12 @@ test("an open Inbox card keeps its text and focus through sustained live events"
   const card = page.locator("article.coordinator-decision-card", { hasText: "Typed card" });
   await expect(card).toBeVisible({ timeout: 60_000 });
   await card.getByRole("radio", { name: /I'll describe it/ }).click();
-  const box = card.locator("textarea");
+  // The option's own answer field is the rich editor, not a textarea.
+  const box = card.getByTestId("question-option-answer-composer").locator('[contenteditable="true"]');
   await box.click();
   let expected = "Half-typed answer:";
   await page.keyboard.type(expected);
-  await box.evaluate((element) => { (element as HTMLTextAreaElement & { __probe?: boolean }).__probe = true; });
+  await box.evaluate((element) => { (element as HTMLElement & { __probe?: boolean }).__probe = true; });
   // Count only what happens after the first render, while the user is typing.
   await page.evaluate(() => Object.assign((window as unknown as { inboxStats: object }).inboxStats, { loadingShown: 0, unavailableShown: 0 }));
   await page.screenshot({ path: info.outputPath("inbox-live-start.png"), fullPage: true });
@@ -72,9 +73,9 @@ test("an open Inbox card keeps its text and focus through sustained live events"
   await page.waitForTimeout(3_000);
 
   const state = await box.evaluate((element) => ({
-    sameNode: (element as HTMLTextAreaElement & { __probe?: boolean }).__probe === true,
+    sameNode: (element as HTMLElement & { __probe?: boolean }).__probe === true,
     focused: document.activeElement === element,
-    value: (element as HTMLTextAreaElement).value,
+    value: (element.textContent ?? "").replace(/\u00a0/g, " "),
   }));
   const stats = await page.evaluate(() => (window as unknown as { inboxStats: { loadingShown: number; unavailableShown: number } }).inboxStats);
   await page.screenshot({ path: info.outputPath("inbox-live-end.png"), fullPage: true });

@@ -126,7 +126,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
     const successors = await db.select().from(heartbeatRuns)
       .where(eq(heartbeatRuns.agentId, f.agentId));
     const retry = successors.find(run => run.status === "scheduled_retry");
-    expect(retry).toMatchObject({ scheduledRetryReason: "ai_connection_pool_wait" });
+    expect(retry).toMatchObject({ scheduledRetryReason: "provider_limit_wait" });
     expect(retry!.scheduledRetryAt!.getTime()).toBeGreaterThanOrEqual(resetAt.getTime());
     expect(retry!.scheduledRetryAt!.getTime()).toBeLessThan(resetAt.getTime() + 5 * 60_000);
     const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, finished.id));
@@ -163,7 +163,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
       expect(finished).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
       expect(sweeps).toEqual([expect.objectContaining({ cleared: 0 })]);
       const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, finished.id));
-      expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "ai_connection_pool_wait" });
+      expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "provider_limit_wait" });
       const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
       expect(issue.executionRunId).toBe(retry.id);
     } finally {
@@ -297,7 +297,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
       contextSnapshot: { issueId: f.issueId } }).returning();
     const [poolWait] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "scheduled_retry",
       invocationSource: "automation", triggerDetail: "system", retryOfRunId: poolSource.id,
-      scheduledRetryReason: "ai_connection_pool_wait", scheduledRetryAt: new Date(Date.now() + 60 * 60_000),
+      scheduledRetryReason: "provider_limit_wait", scheduledRetryAt: new Date(Date.now() + 60 * 60_000),
       contextSnapshot: { issueId: f.issueId } }).returning();
     // A reply does not release the quota retry.
     expect(await releaseProviderLimitWaits(db, { companyId: f.companyId, agentId: f.agentId, reason: "user_reply", runId: retry.id })).toEqual([]);
@@ -346,7 +346,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
     }
     const busy = await laterRetry("ai_connection_busy", "ai_connection_busy");
     const otherFailure = await laterRetry("adapter_failed", "transient_failure");
-    const limitWait = await laterRetry("provider_limit_wait", "ai_connection_pool_wait",
+    const limitWait = await laterRetry("provider_limit_wait", "provider_limit_wait",
       { errorFamily: "provider_quota", providerLimitWait: { sourceRunId: null } });
     expect(await releaseProviderLimitWaits(db, { companyId: f.companyId, agentId: f.agentId, reason: "ai_connection_changed" }))
       .toEqual([limitWait.id]);

@@ -61,6 +61,13 @@ const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : 
 
 const deps = { secretService, writeConnectionCredential, syncConnectionCredentialBindings, createOrganizationGrantStore };
 const HTTP_FIXTURE = { allowHttpEndpoints: true };
+
+/** Connection tokens are system-owned: only the connection itself can read them. */
+function readConnectionToken(secrets: ReturnType<typeof secretService>, companyId: string, connectionId: string, secretId: string) {
+  return secrets.resolveSecretValue(companyId, secretId, "latest", {
+    accessContext: { consumerType: "tool_connection", consumerId: connectionId, configPath: "oauth.token_check", actorType: "system", actorId: null },
+  });
+}
 // Buffer-shaped catalog: three reads plus the write tools the LinkedIn hold keeps off.
 const BUFFER_LIKE_TOOLS = [
   { name: "get_account", description: "Read the account", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
@@ -237,7 +244,7 @@ describeEmbeddedPostgres("one-shot OAuth grant import into a shared MCP connecti
     for (const [id, expected] of [[result.accessTokenSecretId, grant.access_token], [result.refreshTokenSecretId, grant.refresh_token]] as const) {
       const [row] = await db.select().from(companySecrets).where(eq(companySecrets.id, id));
       expect(row).toMatchObject({ companyId: company.id, scope: "company", status: "active", managedMode: "paperclip_managed", latestVersion: 1 });
-      await expect(secrets.resolveSecretValue(company.id, id, "latest")).resolves.toBe(expected);
+      await expect(readConnectionToken(secrets, company.id, result.connectionId, id)).resolves.toBe(expected);
     }
     // The archived original is left exactly as it was.
     const [original] = await db.select().from(companySecrets).where(eq(companySecrets.id, source.id));
@@ -482,8 +489,8 @@ describeEmbeddedPostgres("re-grant of an existing OAuth connection through a loo
     });
     expect(result.scopes).toEqual(expect.arrayContaining(["mcp:read"]));
     const secrets = secretService(db);
-    const newAccess = await secrets.resolveSecretValue(company.id, imported.accessTokenSecretId, "latest");
-    const newRefresh = await secrets.resolveSecretValue(company.id, imported.refreshTokenSecretId, "latest");
+    const newAccess = await readConnectionToken(secrets, company.id, imported.connectionId, imported.accessTokenSecretId);
+    const newRefresh = await readConnectionToken(secrets, company.id, imported.connectionId, imported.refreshTokenSecretId);
     expect(newAccess).not.toBe(oldGrant.access_token);
     expect(newRefresh).not.toBe(oldGrant.refresh_token);
 
@@ -539,8 +546,8 @@ describeEmbeddedPostgres("re-grant of an existing OAuth connection through a loo
     expect(await latestVersion(imported.refreshTokenSecretId)).toBe(1);
     expect(await latestVersion(imported.accessTokenSecretId)).toBe(1);
     const secrets = secretService(db);
-    await expect(secrets.resolveSecretValue(company.id, imported.refreshTokenSecretId, "latest")).resolves.toBe(oldGrant.refresh_token);
-    await expect(secrets.resolveSecretValue(company.id, imported.accessTokenSecretId, "latest")).resolves.toBe(oldGrant.access_token);
+    await expect(readConnectionToken(secrets, company.id, imported.connectionId, imported.refreshTokenSecretId)).resolves.toBe(oldGrant.refresh_token);
+    await expect(readConnectionToken(secrets, company.id, imported.connectionId, imported.accessTokenSecretId)).resolves.toBe(oldGrant.access_token);
     const [afterConnection] = await db.select().from(toolConnections).where(eq(toolConnections.id, imported.connectionId));
     const [afterGrant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, imported.organizationGrantId));
     expect(afterConnection!.config).toEqual(beforeConnection!.config);
@@ -630,8 +637,8 @@ describeEmbeddedPostgres("re-grant of an existing OAuth connection through a loo
     const secrets = secretService(db);
     const values = [
       flow.code, flow.pkce.verifier,
-      await secrets.resolveSecretValue(company.id, imported.accessTokenSecretId, "latest"),
-      await secrets.resolveSecretValue(company.id, imported.refreshTokenSecretId, "latest"),
+      await readConnectionToken(secrets, company.id, imported.connectionId, imported.accessTokenSecretId),
+      await readConnectionToken(secrets, company.id, imported.connectionId, imported.refreshTokenSecretId),
     ];
     const output = captured.join("\n") + JSON.stringify(result);
     for (const value of values) expect(output).not.toContain(value);
