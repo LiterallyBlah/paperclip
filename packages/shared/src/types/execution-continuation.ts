@@ -27,7 +27,7 @@ export interface ExecutionContinuationEnvelope {
     updatedAt: string;
     deleted: boolean;
     sourceTrust: unknown;
-    /** Set only on recent-window copies whose body was capped for the prompt. */
+    /** Set only on prompt copies whose long body was capped or shows only its start and end. */
     bodyTruncated?: boolean;
   }>;
   /**
@@ -96,5 +96,22 @@ export interface ExecutionContinuationEnvelope {
     omittedCount?: number;
     throughCommentId: string | null;
     summaryThroughCommentId: null;
+    /** Set only on the prompt copy when the inline history was bounded to fit
+     * one turn. The run keeps the complete envelope. */
+    omitted?: {
+      messages: number;
+      clippedMessages: number;
+      oldestIncludedMessageId: string | null;
+      completedActions: number;
+      completedActionResults: number;
+      /** Interaction outcomes shown only as references or left out. */
+      interactionOutcomes?: number;
+      /** Older human answers shown without their result. */
+      humanResponses?: number;
+      /** Recovery decisions shown only as references or left out. */
+      recoveryOutcomes?: number;
+      /** 1 when the completed-work summary was shortened. */
+      completedWork?: number;
+    };
   };
 }

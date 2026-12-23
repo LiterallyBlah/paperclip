@@ -385,11 +385,17 @@ describe("guarded remote HTTP fetch (PAP-17098 DNS rebinding)", () => {
     // does. Since Node 24.24 the HTTP client hangs up (`ECONNRESET`, "socket
     // hang up") on response bytes that arrive before its request is written, so
     // a peer that speaks first never reaches the headers deadline at all.
+    let sentHeaders = 0;
     const raw = netCreateServer((socket) => {
       let beat: ReturnType<typeof setInterval> | undefined;
       socket.once("data", () => {
         socket.write("HTTP/1.1 200 OK\r\n");
-        beat = setInterval(() => socket.write("x-pad: keepalive\r\n"), 25);
+        const sendHeader = () => {
+          sentHeaders += 1;
+          socket.write("x-pad: keepalive\r\n");
+        };
+        sendHeader();
+        beat = setInterval(sendHeader, 25);
       });
       const stop = () => clearInterval(beat);
       socket.on("close", stop);
@@ -407,6 +413,7 @@ describe("guarded remote HTTP fetch (PAP-17098 DNS rebinding)", () => {
         responseTimeoutMs: 150,
         error: guardError,
       })).rejects.toMatchObject({ code: "remote_http_response_timeout" });
+      expect(sentHeaders).toBeGreaterThan(0);
 
       await flush();
       expect(network.sockets.map((socket) => socket.destroyed)).toEqual([true]);

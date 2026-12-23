@@ -5842,7 +5842,7 @@ async function probeManagedWorkspaceRuntimeReadiness(
           ok: false as const,
           reason: "not_ready" as const,
           readiness: result.readiness,
-          detail: "control-plane database is unavailable for board identity verification",
+          detail: "control-plane database is unavailable for User identity verification",
         };
   if (verified.ok) return true;
   logManagedWorkspaceReadinessRejection({

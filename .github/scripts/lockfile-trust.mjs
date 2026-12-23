@@ -2,13 +2,12 @@
 /**
  * lockfile-trust.mjs
  *
- * Decides who may change the dependency locks (LOCKFILES). Only trusted environments write them:
- * - the lockfile refresh workflow (`chore/refresh-lockfile`, opened by github-actions[bot]),
- * - Dependabot, when the exact bytes of each lockfile it changes come from a verified Dependabot commit.
- * - a vendor merge on a fork: a same-repo pull request, opened by a collaborator with write access,
- *   that merges a new upstream release. Its head must contain a merge commit whose second parent is
- *   the commit an upstream `v*` tag names, and that commit must not already be in the base branch.
- *   The merged lockfiles and the reporting-lock proof re-pinned to them may then change.
+ * Decides who may change the dependency locks (LOCKFILES). Only trusted environments write them,
+ * with one fork exception: a vendor merge. That is a same-repo pull request, opened by a
+ * collaborator with write access, that merges a new upstream release. Its head must contain a merge
+ * commit whose second parent is the commit an upstream `v*` tag names, and that commit must not
+ * already be in the base branch. The merged lockfiles and the reporting-lock proof re-pinned to
+ * them may then change.
  *
  * The reporting-lock proof (`tests/runner-e2e/report-lock.json` and `.patch`) can rewrite the
  * lock that paid evaluation jobs install, so it counts as lock content too. Only the refresh
@@ -42,6 +41,8 @@ export const REPORT_LOCK_FILES = ['tests/runner-e2e/report-lock.json', 'tests/ru
 export const DEPENDABOT_LOGIN = 'dependabot[bot]';
 export const REFRESH_BRANCH = 'chore/refresh-lockfile';
 export const REFRESH_PR_AUTHOR = 'github-actions[bot]';
+export const REFRESH_APP_PR_AUTHOR = 'paperclip-lockfile-bot[bot]';
+export const isRefreshPrAuthor = (author) => author === REFRESH_PR_AUTHOR || author === REFRESH_APP_PR_AUTHOR;
 // GitHub commits and signs Dependabot commits as web-flow. A verified signature proves only who
 // committed, and anyone can set the author field, so require GitHub as the committer as well.
 export const GITHUB_COMMITTER_LOGIN = 'web-flow';
@@ -133,7 +134,7 @@ export function classifyPullRequest({ changedPaths, author, headRepo, baseRepo, 
   }
 
   const sameRepo = Boolean(headRepo) && headRepo === baseRepo;
-  if (sameRepo && author === REFRESH_PR_AUTHOR && headRef === REFRESH_BRANCH) {
+  if (sameRepo && isRefreshPrAuthor(author) && headRef === REFRESH_BRANCH) {
     return { allowed: true, writer: 'refresh-bot', reason: 'The lockfile refresh workflow opened this pull request.' };
   }
 

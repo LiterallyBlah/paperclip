@@ -194,6 +194,7 @@ export function AttentionInteractionResolver({
 
   return (
     <IssueThreadInteractionCard
+      questionView="inbox"
       interaction={interaction}
       presentationVariant={presentation}
       audienceStated={audienceStated}

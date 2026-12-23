@@ -12,6 +12,7 @@ const recoveryContextKeys = [
   "externalChatContinuation", "paperclipWake", "paperclipWorkspace",
   // Pooled-run detection for provider-quota recovery (BLA-6714).
   "aiRouterSelection", "aiRouterTaskKey",
+  "strandedSucceededAttempt", "strandedSucceededMaxAttempts", "strandedSucceededSourceRunId",
 ] as const;
 
 export const recoveryRunContextColumn = sql<Record<string, unknown> | null>`
