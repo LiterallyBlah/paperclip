@@ -223,6 +223,11 @@ export interface HostServices {
     get(params: WorkerToHostMethods["executionWorkspaces.get"][0]): Promise<WorkerToHostMethods["executionWorkspaces.get"][1]>;
   };
 
+  /** Provides `engagementWindows.list`. */
+  engagementWindows: {
+    list(params: WorkerToHostMethods["engagementWindows.list"][0]): Promise<WorkerToHostMethods["engagementWindows.list"][1]>;
+  };
+
   /** Provides `routines.managed.*` and `routines.readableByUser`. */
   routines: {
     readableByUser(params: WorkerToHostMethods["routines.readableByUser"][0]): Promise<WorkerToHostMethods["routines.readableByUser"][1]>;
@@ -460,6 +465,7 @@ const METHOD_CAPABILITY_MAP: Record<WorkerToHostMethodName, PluginCapability | n
   "projects.getPrimaryWorkspace": "project.workspaces.read",
   "projects.getWorkspaceForIssue": "project.workspaces.read",
   "executionWorkspaces.get": "execution.workspaces.read",
+  "engagementWindows.list": "engagement.windows.read",
   "projects.managed.get": "projects.managed",
   "projects.managed.reconcile": "projects.managed",
     "projects.managed.reset": "projects.managed",
@@ -908,6 +914,9 @@ export function createHostClientHandlers(
     }),
     "executionWorkspaces.get": gated("executionWorkspaces.get", async (params) => {
       return services.executionWorkspaces.get(params);
+    }),
+    "engagementWindows.list": gated("engagementWindows.list", async (params) => {
+      return services.engagementWindows.list(params);
     }),
     "projects.managed.get": gated("projects.managed.get", async (params) => {
       return services.projects.getManaged(params);

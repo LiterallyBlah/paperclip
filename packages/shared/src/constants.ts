@@ -1565,6 +1565,9 @@ export const PLUGIN_CAPABILITIES = [
   "projects.git-credentials",
   "project.workspaces.read",
   "execution.workspaces.read",
+  // Read when booked testing takes place (dates and hours only). The host
+  // serves it to the one plugin, company and project the operator configured.
+  "engagement.windows.read",
   "workspaces.manage",
   "issues.read",
   "issue.relations.read",

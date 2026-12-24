@@ -70,6 +70,7 @@ import type {
   PluginIssueWakeupResult,
   PluginJobContext,
   PluginExecutionWorkspaceMetadata,
+  PluginEngagementWindow,
   PluginWorkspace,
   PluginProjectSnapshot,
   ToolRunContext,
@@ -1913,6 +1914,11 @@ export interface WorkerToHostMethods {
       companyId: string;
     },
     result: PluginExecutionWorkspaceMetadata | null,
+  ];
+  /** Testing windows between two dates (inclusive), dates and hours only. */
+  "engagementWindows.list": [
+    params: { companyId: string; from: string; to: string },
+    result: PluginEngagementWindow[],
   ];
   "projects.managed.get": [
     params: { projectKey: string; companyId: string },
