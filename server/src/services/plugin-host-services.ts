@@ -42,6 +42,7 @@ import { reportPluginStartupStage } from "./run-startup-stage.js";
 import { companyService } from "./companies.js";
 import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
+import { listEngagementWindows } from "./engagement-windows.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { issueService } from "./issues.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
@@ -2111,6 +2112,14 @@ export function buildHostServices(
           return toPluginExecutionWorkspaceMetadata(workspace);
         }
         return null;
+      },
+    },
+
+    engagementWindows: {
+      async list(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        return listEngagementWindows(db, pluginKey, { companyId, from: params.from, to: params.to });
       },
     },
 

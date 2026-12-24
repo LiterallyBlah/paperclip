@@ -1245,6 +1245,13 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         return workspace?.companyId === companyId ? workspace : null;
       },
     },
+    engagementWindows: {
+      // Nothing is booked in the harness. Override in tests that need windows.
+      async list() {
+        requireCapability(manifest, capabilitySet, "engagement.windows.read");
+        return [];
+      },
+    },
     routines: {
       // The in-memory harness has no project privacy model: every routine in
       // the company counts as readable. Override in tests that need denial.

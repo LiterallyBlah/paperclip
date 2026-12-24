@@ -264,6 +264,8 @@ export type {
   PluginEntitiesClient,
   PluginProjectsClient,
   PluginExecutionWorkspacesClient,
+  PluginEngagementWindow,
+  PluginEngagementWindowsClient,
   PluginSkillsClient,
   PluginCompaniesClient,
   PluginIssuesClient,

@@ -1016,6 +1016,29 @@ export interface PluginExecutionWorkspacesClient {
   get(workspaceId: string, companyId: string): Promise<PluginExecutionWorkspaceMetadata | null>;
 }
 
+/** Consecutive testing days. `testingHoursUtc` is "HH:MM-HH:MM", or null when not known. */
+export interface PluginEngagementWindow {
+  start: string;
+  end: string;
+  testingHoursUtc: string | null;
+}
+
+/**
+ * `ctx.engagementWindows` — when booked testing takes place.
+ *
+ * Requires `engagement.windows.read`. The operator also has to name this
+ * plugin, the company and the project in `PAPERCLIP_ENGAGEMENT_WINDOWS_SOURCE`.
+ */
+export interface PluginEngagementWindowsClient {
+  /**
+   * Testing windows between `from` and `to` (YYYY-MM-DD, inclusive), clipped
+   * to that range, at most about 6 months ahead. Rejects when the plugin is
+   * not the configured one or when any window cannot be read, so an empty
+   * list always means that nothing is booked.
+   */
+  list(companyId: string, from: string, to: string): Promise<PluginEngagementWindow[]>;
+}
+
 /**
  * `ctx.routines` — resolve and reconcile plugin-managed Paperclip routines.
  *
@@ -2363,6 +2386,9 @@ export interface PluginContext {
 
   /** Read execution workspace metadata. Requires `execution.workspaces.read`. */
   executionWorkspaces: PluginExecutionWorkspacesClient;
+
+  /** Read when booked testing takes place. Requires `engagement.windows.read`. */
+  engagementWindows: PluginEngagementWindowsClient;
 
   /** Resolve and reconcile plugin-managed routines. Requires `routines.managed`. */
   routines: PluginRoutinesClient;

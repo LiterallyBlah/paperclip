@@ -467,6 +467,7 @@ Declare in `manifest.capabilities`. Grouped by scope:
 | **Company** | `companies.read` |
 | | `projects.read` |
 | | `project.workspaces.read` |
+| | `engagement.windows.read` |
 | | `issues.read` |
 | | `issue.comments.read` |
 | | `issue.documents.read` |

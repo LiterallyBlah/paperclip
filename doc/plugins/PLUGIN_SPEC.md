@@ -963,6 +963,7 @@ The host enforces capabilities in the SDK layer and refuses calls outside the gr
 - `companies.read`
 - `projects.read`
 - `project.workspaces.read`
+- `engagement.windows.read` (served only to the plugin named in `PAPERCLIP_ENGAGEMENT_WINDOWS_SOURCE`)
 - `issues.read`
 - `issue.comments.read`
 - `issue.documents.read`

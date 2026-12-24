@@ -830,6 +830,12 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         },
       },
 
+      engagementWindows: {
+        async list(companyId: string, from: string, to: string) {
+          return callHost("engagementWindows.list", { companyId, from, to });
+        },
+      },
+
       routines: {
         async readableByUser(companyId: string, userId: string, routineIds: string[]) {
           return callHost("routines.readableByUser", { companyId, userId, routineIds });
