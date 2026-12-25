@@ -111,6 +111,7 @@ import {
   isNull,
   lte,
   ne,
+  not,
   notInArray,
   or,
   sql,
@@ -221,7 +222,7 @@ import type { HeartbeatRetryDependencies } from "./retries.js";
 import type { HeartbeatRecoveryDependencies, createHeartbeatRecovery } from "./recovery.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./recovery.js";
 import { executeIssuePostCommitActions, type IssuePostCommitAction, type issueService } from "../issues.js";
-import { readAddressedInteractionForWake } from "../addressed-interaction-wake.js";
+import { addressedCardRunPredicate, isAddressedCardRunContext, readAddressedInteractionForWake } from "../addressed-interaction-wake.js";
 import type { issueTreeControlService } from "../issue-tree-control.js";
 import { classifyRunAttemptTrigger, type budgetService } from "../budgets.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
@@ -1556,6 +1557,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (!previous?.supersededByFreshContinuation && await hasPendingRunCleanup(tx, run.companyId, previousRunId)) {
           return declined("predecessor_cleanup_pending", previousRunId);
         }
+      }
+      // A non-owner card run holds no task lock, so the lock cannot keep the same
+      // agent from running twice on this task. The issue row lock serialises this read.
+      if (issueId) {
+        const [sibling] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, run.companyId),
+          eq(heartbeatRuns.agentId, run.agentId),
+          eq(heartbeatRuns.status, "running"),
+          ne(heartbeatRuns.id, run.id),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          isAddressedCardRunContext(context) ? undefined : addressedCardRunPredicate(),
+        )).limit(1);
+        if (sibling) return declined("agent_already_running_on_issue", sibling.id);
       }
       return { ownsIssue, blocked: false };
     }
@@ -4714,6 +4728,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .where(eq(issues.id, issue.id));
           }
 
+          // A stored, pending card addressed to an agent that does not own the
+          // task. Its run is separate work that never takes the task lock.
+          const addressedCardWake = agentId !== issue.assigneeAgentId &&
+            (await readAddressedInteractionForWake(tx as unknown as Db, {
+              companyId: issue.companyId,
+              issueId: issue.id,
+              agentId,
+              contextSnapshot: enrichedContextSnapshot,
+            })) !== null;
+
+          // A card run never holds the lock, so it is not adopted as the task's
+          // execution. Only its own agent's other wakes still wait for it.
+          const nonOwnerCardRun = and(
+            addressedCardRunPredicate(),
+            sql`${heartbeatRuns.agentId} is distinct from ${issue.assigneeAgentId}::uuid`,
+          )!;
           if (!activeExecutionRun) {
             const legacyRun = await tx
               .select()
@@ -4725,6 +4755,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     ...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES,
                   ]),
                   sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+                  not(nonOwnerCardRun),
                 ),
               )
               .orderBy(
@@ -4758,6 +4789,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               }
             }
           }
+
+          if (!activeExecutionRun && !addressedCardWake) {
+            activeExecutionRun = await tx.select().from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, issue.companyId),
+              eq(heartbeatRuns.agentId, agentId),
+              inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
+              sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+              nonOwnerCardRun,
+            )).orderBy(asc(heartbeatRuns.createdAt)).limit(1).then((rows) => rows[0] ?? null);
+            if (activeExecutionRun) activeExecutionAgentNameKey = agentNameKey;
+          }
+
+          // The addressee does not wait behind the run that holds the task: the
+          // asker may be waiting for this very answer. The holder keeps its run
+          // and lock. A person's manual hold on the task still applies.
+          const runsBesideHolder = addressedCardWake && activeExecutionRun !== null && !manualExecutionHold;
+          if (runsBesideHolder) activeExecutionRun = null;
 
           // Availability is advisory: competing clicks may both read it before
           // admission. The existing issue lock serializes the run and deferred
@@ -4873,6 +4921,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (
             isolatedWorkspacesEnabled &&
             !activeExecutionRun &&
+            // A failed preflight blocks the task and clears its lock, which here belongs to a live run.
+            !runsBesideHolder &&
             (issue.status !== "done" || Boolean(opts.queuedCommentInterruptId)) &&
             issue.status !== "cancelled"
           ) {

@@ -507,7 +507,7 @@ describe("decideQueuedRunStaleness", () => {
     });
 
     // Rewritten for the owner's choice: the question runs past another review stage, answer-only.
-    it("passes the review-participant gate but keeps the terminal-status and pending-response gates", () => {
+    it("passes the review-participant gate and a done task but keeps the cancelled and pending-response gates", () => {
       expect(decideQueuedRunStaleness({
         ...addresseeFacts(),
         issueStatus: "in_review",
@@ -515,7 +515,9 @@ describe("decideQueuedRunStaleness", () => {
           participantAgentId: "reviewer-1", currentStageType: "review",
           currentParticipant: { type: "agent", agentId: "reviewer-1" } },
       }, NOW)).toEqual({ stale: false });
-      expect(decideQueuedRunStaleness({ ...addresseeFacts(), issueStatus: "done" }, NOW))
+      // A finished task keeps its open card answerable; a cancelled one does not.
+      expect(decideQueuedRunStaleness({ ...addresseeFacts(), issueStatus: "done" }, NOW)).toEqual({ stale: false });
+      expect(decideQueuedRunStaleness({ ...addresseeFacts(), issueStatus: "cancelled" }, NOW))
         .toMatchObject({ stale: true, errorCode: "issue_terminal_status" });
       expect(decideQueuedRunStaleness({ ...addresseeFacts(), pendingResponse: "approval" }, NOW))
         .toMatchObject({ stale: true, errorCode: "issue_waiting_for_response" });

@@ -1,4 +1,4 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issueThreadInteractions, issues } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -11,6 +11,17 @@ import { issueThreadInteractionAttentionAgentAllowed } from "./issue-thread-inte
  * can never become an ordinary assignment.
  */
 export const ADDRESSED_QUESTION_CONTEXT_KEY = "addressedQuestionInteractionId";
+
+/** A run queued because a card was addressed to its agent. A retry keeps `source` but rewrites `wakeReason`. */
+export function isAddressedCardRunContext(context: Record<string, unknown>): boolean {
+  return context.wakeReason === "interaction_pending" || context.source === "issue.interaction.created";
+}
+
+/** SQL form of `isAddressedCardRunContext`; never null, so it can be negated. */
+export function addressedCardRunPredicate() {
+  return sql`(coalesce(${heartbeatRuns.contextSnapshot} ->> 'wakeReason', '') = 'interaction_pending'
+    or coalesce(${heartbeatRuns.contextSnapshot} ->> 'source', '') = 'issue.interaction.created')`;
+}
 
 // The card kinds an addressee can answer. Admission and the prompt share this.
 const ANSWER_ROUTES: Readonly<Record<string, readonly string[]>> = {

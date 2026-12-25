@@ -2179,11 +2179,11 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
 
     async function seedInteraction(input: {
       companyId: string; issueId: string; addresseeAgentId: string | null; createdByAgentId: string;
-      status?: string; dismissed?: boolean; kind?: string; effectiveResolverPolicy?: string;
+      status?: string; dismissed?: boolean; kind?: string; effectiveResolverPolicy?: string; continuationPolicy?: string;
     }) {
       const [row] = await db.insert(issueThreadInteractions).values({
         companyId: input.companyId, issueId: input.issueId, kind: input.kind ?? "ask_user_questions",
-        status: input.status ?? "pending", continuationPolicy: "wake_assignee",
+        status: input.status ?? "pending", continuationPolicy: input.continuationPolicy ?? "wake_assignee",
         ...(input.effectiveResolverPolicy ? { effectiveResolverPolicy: input.effectiveResolverPolicy } : {}),
         addresseeAgentId: input.addresseeAgentId, createdByAgentId: input.createdByAgentId,
         payload: { version: 1, questions: [{ id: "q1", prompt: "Proceed?", selectionMode: "single",
@@ -2194,14 +2194,15 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     }
 
     // The exact payload and context the interaction-creation route sends.
-    function routeWake(issueId: string, interactionId: string, requestedByActorId: string) {
+    function routeWake(issueId: string, interactionId: string, requestedByActorId: string,
+      interactionKind = "ask_user_questions") {
       return {
         source: "automation" as const, triggerDetail: "system" as const, reason: "interaction_pending",
-        payload: { issueId, interactionId, interactionKind: "ask_user_questions", sourceCommentId: null,
+        payload: { issueId, interactionId, interactionKind, sourceCommentId: null,
           sourceRunId: null, mutation: "interaction" },
         idempotencyKey: `interaction-pending:${interactionId}`,
         requestedByActorType: "agent" as const, requestedByActorId,
-        contextSnapshot: { issueId, taskId: issueId, interactionId, interactionKind: "ask_user_questions",
+        contextSnapshot: { issueId, taskId: issueId, interactionId, interactionKind,
           sourceCommentId: null, sourceRunId: null, wakeReason: "interaction_pending",
           source: "issue.interaction.created" },
       };
@@ -2231,6 +2232,162 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       expect(issue).toMatchObject({ assigneeAgentId: f.assigneeAgentId, status: "in_progress" });
       expect(issue.executionRunId).not.toBe(queued!.id);
       expect(issue.checkoutRunId).not.toBe(queued!.id);
+    });
+
+    describe("while the asking agent's own runs hold the task", () => {
+      // The asker owns the task, has a live or queued run on it, and an older wake deferred behind that run.
+      async function seedAskerRun(f: Fixture, status: "running" | "queued", options: { lock?: boolean } = {}) {
+        const { runId, wakeupRequestId } = await seedQueuedRun({ companyId: f.companyId, agentId: f.assigneeAgentId,
+          issueId: f.issueId, wakeReason: "issue_assigned" });
+        // An occupied slot keeps a queued asker run from being claimed by the test's own sweeps.
+        if (status === "queued") await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.assigneeAgentId));
+        else {
+          await db.update(heartbeatRuns).set({ status, startedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+          await db.update(agentWakeupRequests).set({ status: "claimed" }).where(eq(agentWakeupRequests.id, wakeupRequestId));
+        }
+        if (options.lock !== false) await db.update(issues).set({ executionRunId: runId, executionAgentNameKey: "assignee",
+          executionLockedAt: new Date() }).where(eq(issues.id, f.issueId));
+        const [older] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.assigneeAgentId,
+          source: "automation", triggerDetail: "system", reason: "issue_execution_deferred",
+          status: "deferred_issue_execution", requestedAt: new Date(Date.now() - 60_000),
+          payload: { issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId,
+            wakeReason: "issue_children_completed" } } }).returning();
+        return { runId, olderWakeId: older.id };
+      }
+
+      async function finishAskerRun(runId: string) {
+        await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+        await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
+          .where(eq(agentWakeupRequests.status, "deferred_issue_execution"));
+      }
+
+      const readIssue = async (f: Fixture) =>
+        (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0];
+      const ask = (f: Fixture, extra: Partial<Parameters<typeof seedInteraction>[0]> = {}) => seedInteraction({
+        companyId: f.companyId, issueId: f.issueId, addresseeAgentId: f.addresseeAgentId,
+        createdByAgentId: f.assigneeAgentId, ...extra });
+      const addresseeRuns = (f: Fixture) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.addresseeAgentId));
+
+      it.each([
+        ["running", "running" as const, true],
+        ["queued and holding the lock", "queued" as const, true],
+        ["queued without the lock", "queued" as const, false],
+      ])("starts the addressee's run while the asker's run is %s", async (_name, status, lock) => {
+        const f = await seedAddresseeFixture();
+        const asker = await seedAskerRun(f, status, { lock });
+        const interactionId = await ask(f);
+        const queued = await heartbeat.wakeup(f.addresseeAgentId, routeWake(f.issueId, interactionId, f.assigneeAgentId));
+        expect(queued?.agentId).toBe(f.addresseeAgentId);
+        expect(await settledRun(queued!.id)).toMatchObject({ status: "succeeded", errorCode: null });
+        expect(countExecuteCallsForRun(queued!.id)).toBe(1);
+        // The asker keeps its run, its lock and its older deferred wake.
+        expect(await heartbeat.getRun(asker.runId)).toMatchObject({ status });
+        expect(await readIssue(f)).toMatchObject({ assigneeAgentId: f.assigneeAgentId, executionRunId: asker.runId });
+        const [older] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, asker.olderWakeId));
+        expect(older.status).toBe("deferred_issue_execution");
+        await finishAskerRun(asker.runId);
+      });
+
+      it.each(["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts",
+        "suggest_tasks"].flatMap((kind) => ["in_progress", "blocked", "in_review", "done"].map((status) => [kind, status])))(
+        "starts the addressee's run for a %s card on a task that is %s", async (kind, issueStatus) => {
+          const f = await seedAddresseeFixture();
+          const asker = await seedAskerRun(f, "running");
+          await db.update(issues).set({ status: issueStatus }).where(eq(issues.id, f.issueId));
+          const interactionId = await ask(f, { kind, continuationPolicy: "none" });
+          const queued = await heartbeat.wakeup(f.addresseeAgentId, routeWake(f.issueId, interactionId, f.assigneeAgentId, kind));
+          expect(queued?.id).toBeTruthy();
+          expect(await settledRun(queued!.id)).toMatchObject({ status: "succeeded", errorCode: null });
+          expect(await readIssue(f)).toMatchObject({ status: issueStatus, executionRunId: asker.runId });
+          await finishAskerRun(asker.runId);
+        });
+
+      it("still defers a wake that names no pending card for this agent", async () => {
+        const f = await seedAddresseeFixture();
+        const asker = await seedAskerRun(f, "running");
+        const answered = await ask(f, { status: "answered" });
+        expect(await heartbeat.wakeup(f.addresseeAgentId, routeWake(f.issueId, answered, f.assigneeAgentId))).toBeNull();
+        const other = await ask(f);
+        expect(await heartbeat.wakeup(f.otherAgentId, routeWake(f.issueId, other, f.assigneeAgentId))).toBeNull();
+        expect(await addresseeRuns(f)).toEqual([]);
+        await finishAskerRun(asker.runId);
+      });
+
+      it("does not start a queued run whose card is answered first", async () => {
+        const f = await seedAddresseeFixture();
+        const asker = await seedAskerRun(f, "running");
+        const busy = await occupyAddressee(f);
+        const interactionId = await ask(f);
+        const queued = await heartbeat.wakeup(f.addresseeAgentId, routeWake(f.issueId, interactionId, f.assigneeAgentId));
+        expect(queued?.status).toBe("queued");
+        await db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: new Date() })
+          .where(eq(issueThreadInteractions.id, interactionId));
+        await busy.release();
+        await heartbeat.resumeQueuedRuns();
+        expect(await settledRun(queued!.id)).toMatchObject({ status: "cancelled" });
+        expect(countExecuteCallsForRun(queued!.id)).toBe(0);
+        expect(await readIssue(f)).toMatchObject({ executionRunId: asker.runId });
+        await finishAskerRun(asker.runId);
+      });
+
+      // The addressee is busy on another task, so its card run waits in its own queue.
+      async function occupyAddressee(f: Fixture) {
+        const [other] = await db.insert(issues).values({ companyId: f.companyId, title: "Addressee's own task",
+          status: "in_progress", priority: "medium", assigneeAgentId: f.addresseeAgentId }).returning();
+        const { runId } = await seedQueuedRun({ companyId: f.companyId, agentId: f.addresseeAgentId, issueId: other.id,
+          wakeReason: "issue_assigned" });
+        await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+        return { release: () => db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+          .where(eq(heartbeatRuns.id, runId)) };
+      }
+
+      it("keeps a waiting card run out of the task lock, so later wakes neither wait for it nor cancel it", async () => {
+        const f = await seedAddresseeFixture();
+        const busy = await occupyAddressee(f);
+        const interactionId = await ask(f);
+        const queued = await heartbeat.wakeup(f.addresseeAgentId, routeWake(f.issueId, interactionId, f.assigneeAgentId));
+        expect(queued?.status).toBe("queued");
+        for (const reason of ["issue_children_completed", "issue_blockers_resolved"]) {
+          const run = await heartbeat.wakeup(f.assigneeAgentId, { source: "automation", triggerDetail: "system", reason,
+            payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: reason } });
+          expect(run?.agentId).toBe(f.assigneeAgentId);
+          await settledRun(run!.id);
+        }
+        expect(await heartbeat.getRun(queued!.id)).toMatchObject({ status: "queued" });
+        await busy.release();
+        await heartbeat.resumeQueuedRuns();
+        expect(await settledRun(queued!.id)).toMatchObject({ status: "succeeded" });
+      });
+
+      it("runs a second card after the addressee's current run, not after the asker's", async () => {
+        const f = await seedAddresseeFixture();
+        const asker = await seedAskerRun(f, "running");
+        const first = await ask(f), second = await ask(f);
+        const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+        mockAdapterExecute.mockImplementationOnce(async () => {
+          entered.resolve(); await release.promise;
+          return { exitCode: 0, signal: null, timedOut: false, errorMessage: null, provider: "test", model: "test" };
+        });
+        const firstRun = await heartbeat.wakeup(f.addresseeAgentId, routeWake(f.issueId, first, f.assigneeAgentId));
+        let secondRun: Awaited<ReturnType<typeof heartbeat.wakeup>> = null;
+        try {
+          expect(firstRun?.id).toBeTruthy();
+          await entered.promise;
+          // One live run per agent and task, even with free slots for the agent.
+          await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 5 } } })
+            .where(eq(agents.id, f.addresseeAgentId));
+          secondRun = await heartbeat.wakeup(f.addresseeAgentId, routeWake(f.issueId, second, f.assigneeAgentId));
+          expect(secondRun?.contextSnapshot).toMatchObject({ interactionId: second });
+          await heartbeat.resumeQueuedRuns();
+          expect(await heartbeat.getRun(secondRun!.id)).toMatchObject({ status: "queued" });
+          expect(await heartbeat.getRun(firstRun!.id)).toMatchObject({ status: "running" });
+        } finally { release.resolve(); }
+        expect(await settledRun(firstRun!.id)).toMatchObject({ status: "succeeded" });
+        expect(await settledRun(secondRun!.id)).toMatchObject({ status: "succeeded" });
+        expect(await heartbeat.getRun(asker.runId)).toMatchObject({ status: "running" });
+        expect(await readIssue(f)).toMatchObject({ executionRunId: asker.runId });
+        await finishAskerRun(asker.runId);
+      });
     });
 
     it("runs an already-queued addressee wake when it is promoted later", async () => {
