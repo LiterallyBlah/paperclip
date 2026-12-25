@@ -2502,6 +2502,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       expect(wakePayload.addressedInteraction).toEqual({
         id: interactionId, kind: "ask_user_questions", readPath: `/api/issues/${f.issueId}/interactions`,
         answerPaths: [`/api/issues/${f.issueId}/interactions/${interactionId}/respond`],
+        prompt: "Proceed?", promptTruncated: false,
       });
       const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
       expect(card.status).toBe("answered");
