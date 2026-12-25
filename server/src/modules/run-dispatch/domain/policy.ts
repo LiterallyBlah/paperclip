@@ -667,6 +667,9 @@ export function decideQueuedRunStaleness(
     terminalBypass: facts.resumeIntent || facts.wakeCommentIdPresent || (
       facts.isCompletedOnboardingHandoffWake === true &&
       facts.wakeReason === "issue_children_completed" && facts.issueStatus === "done"
+    ) || (
+      // The card stays open for its addressee after the owner finishes the task.
+      facts.isPendingInteractionAddresseeWake === true && facts.issueStatus === "done"
     ),
   });
   if (statusOutcome === "terminal") {

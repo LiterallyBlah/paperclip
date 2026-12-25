@@ -263,7 +263,7 @@ describeEmbeddedPostgres("deferred wake promotion after a queued holder is withd
     expect(await legacyExecutionNeedsReconciliationWithEvidence(db, holder!)).toBe(true);
   });
 
-  it("promotes an answered-question resume wake when the addressee's queued run is withdrawn after the answer", async () => {
+  it("queues an answered-question resume wake at once, and still withdraws the addressee's obsolete queued run", async () => {
     const { companyId, assigneeAgentId, otherAgentId, issueId, holderRunId } = await seed();
     const interactionId = randomUUID();
     await db.insert(issueThreadInteractions).values({
@@ -289,7 +289,7 @@ describeEmbeddedPostgres("deferred wake promotion after a queued holder is withd
       },
     }).where(eq(heartbeatRuns.id, holderRunId));
 
-    const deferredRun = await heartbeat.wakeup(assigneeAgentId, {
+    const resumeRun = await heartbeat.wakeup(assigneeAgentId, {
       source: "automation",
       triggerDetail: "system",
       reason: "issue_commented",
@@ -305,10 +305,10 @@ describeEmbeddedPostgres("deferred wake promotion after a queued holder is withd
       requestedByActorType: "agent",
       requestedByActorId: otherAgentId,
     });
-    expect(deferredRun).toBeNull();
-    const [deferred] = await deferredWakesFor(assigneeAgentId);
-    expect(deferred).toBeDefined();
-    expect(await issueExecutionRunId(issueId)).toBe(holderRunId);
+    // The card run is not the task's execution, so nothing parks behind it.
+    expect(resumeRun?.agentId).toBe(assigneeAgentId);
+    expect(await deferredWakesFor(assigneeAgentId)).toHaveLength(0);
+    expect(await issueExecutionRunId(issueId)).not.toBe(holderRunId);
 
     await heartbeat.resumeQueuedRunsForAgent(companyId, otherAgentId);
 
@@ -316,11 +316,9 @@ describeEmbeddedPostgres("deferred wake promotion after a queued holder is withd
     expect(holder?.status).toBe("cancelled");
     expect(holder?.startedAt).toBeNull();
 
-    const promoted = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferred!.id)).then((r) => r[0]);
-    expect(promoted?.status).not.toBe("deferred_issue_execution");
     const runs = await assigneeRuns(assigneeAgentId, holderRunId);
     expect(runs).toHaveLength(1);
-    expect(runs[0]?.wakeupRequestId).toBe(deferred!.id);
+    expect(runs[0]?.wakeupRequestId).toBe(resumeRun!.wakeupRequestId);
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runs[0]!.id)))[0]?.status).toBe("succeeded");
   });
