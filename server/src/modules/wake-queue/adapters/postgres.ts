@@ -24,7 +24,7 @@ import type { WakeRecoveryAdmissionStore } from "../application/recovery-admissi
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
-import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
@@ -280,6 +280,21 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const invokability = await evaluateAgentInvokabilityFromDb(tx, agent);
       return { id: agent.id, companyId: agent.companyId, name: agent.name, invokable: invokability.invokable,
         paused: !invokability.invokable && invokability.reason === "paused" };
+    },
+
+    async isHeldByEarlierStop({ companyId, issueId, wake }) {
+      const [latest] = await tx.select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, wake.agentId),
+        or(eq(heartbeatRuns.nativeIssueId, issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
+      )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      if (!latest?.finishedAt) return false;
+      const { run: stopped } = await readReleaseRun(tx, { companyId, runId: latest.id });
+      if (!stopped || !isDeliberatelyStoppedRun(stopped)) return false;
+      if (readNonEmptyString(stopped.resultJson?.queuedCommentInterruptQueueId) === wake.id) return false;
+      const [saved] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake.id),
+        lte(agentWakeupRequests.requestedAt, latest.finishedAt))).limit(1);
+      return Boolean(saved);
     },
 
     async hasLiveAgentIssueRun({ companyId, issueId, agentId, excludedRunId }) {
@@ -1470,6 +1485,23 @@ export function createPostgresIssueWakeAdmission(db: Db) {
   };
 }
 
+/** A run someone stopped on purpose, with the stop confirmed; its agent's queued work waits for the next explicit wake. */
+function isDeliberatelyStoppedRun(run: ReleaseRun): boolean {
+  if (isAcknowledgedNativeReassignmentStop(run)) return true;
+  if (run.status !== "cancelled") return false;
+  const cancellation = readRunCancellation(run.resultJson);
+  // A system-scheduled retry placeholder is not the agent's own work: it
+  // only holds the task lock until it is due. Stopping it must hand the
+  // task to the input queued behind it, or that input waits for a sweep.
+  const scheduledRetryPlaceholder = run.retryOfRunId !== null && run.scheduledRetryReason !== null;
+  const queuedOperatorStop = run.runtimeMode === "legacy" &&
+    run.runtimeModeResolvedAt === null && run.startedAt === null && run.processStartedAt === null &&
+    run.processPid === null && run.processGroupId === null && !scheduledRetryPlaceholder &&
+    cancellation?.source === "operator" && cancellation.expected;
+  return Boolean(queuedOperatorStop) || parseObject(run.resultJson?.executionCancellation).state === "acknowledged" ||
+    isAcknowledgedNativeStop(run);
+}
+
 export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAdapterDeps): IssueLockWriter {
   return {
     async withIssueExecutionLock(input, fn): Promise<ReleaseTransactionResult & { run: RunSnapshot }> {
@@ -1584,15 +1616,6 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issueRow.id}`,
             )).limit(1)
           : [];
-        const cancellation = readRunCancellation(run.resultJson);
-        // A system-scheduled retry placeholder is not the agent's own work: it
-        // only holds the task lock until it is due. Stopping it must hand the
-        // task to the input queued behind it, or that input waits for a sweep.
-        const scheduledRetryPlaceholder = run.retryOfRunId !== null && run.scheduledRetryReason !== null;
-        const queuedOperatorStop = run.runtimeMode === "legacy" && run.status === "cancelled" &&
-          run.runtimeModeResolvedAt === null && run.startedAt === null && run.processStartedAt === null &&
-          run.processPid === null && run.processGroupId === null && !scheduledRetryPlaceholder &&
-          cancellation?.source === "operator" && cancellation.expected;
         runSnapshot.configurationRestored = Boolean(issueRow && await projectGitAuthorizationService(tx as unknown as Db)
           .hasAcceptedPreparationAuthorization(input.companyId, issueRow.id, run));
         const preDrainFacts: PreDrainFacts = {
@@ -1609,22 +1632,23 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           // next explicit wake adopts those messages atomically when it
           // queues a run.
           executionCancellationAcknowledged:
-            isAcknowledgedNativeReassignmentStop(run) ||
-            (run.status === "cancelled" &&
-            (queuedOperatorStop || parseObject(run.resultJson?.executionCancellation).state === "acknowledged" || isAcknowledgedNativeStop(run)) &&
-            !interruptedQueue),
+            isAcknowledgedNativeReassignmentStop(run) || (isDeliberatelyStoppedRun(run) && !interruptedQueue),
         };
         const preDrain = decidePreDrain(preDrainFacts);
         // A deliberate stop does not promote the stopped agent's queued work.
-        // When a reassignment committed while that stop was still settling, the
-        // new assignee's wake parked behind this run; it is explicit new work
-        // and must run now, or the task is left with no run at all.
-        const handoffAssigneeAgentId = preDrain.kind === "released" &&
-          decidePreDrain({ ...preDrainFacts, executionCancellationAcknowledged: false }).kind === "proceed" &&
+        // Another agent's wake that parked behind this run (a new assignee's, a
+        // reviewer's) is separate explicit work. It must
+        // run now, or it waits until some later run on the task ends.
+        const stoppedOnly = preDrain.kind === "released" &&
+          decidePreDrain({ ...preDrainFacts, executionCancellationAcknowledged: false }).kind === "proceed";
+        const handoffAssigneeAgentId = stoppedOnly &&
           issueRow?.assigneeAgentId && !issueRow.assigneeUserId && issueRow.assigneeAgentId !== run.agentId
           ? issueRow.assigneeAgentId : undefined;
+        // Stopping a run on a closed task starts nothing unless the task changed hands.
+        const stoppedAgentId = stoppedOnly && (handoffAssigneeAgentId ||
+          !["done", "cancelled"].includes(issueRow?.status ?? "")) ? run.agentId : undefined;
 
-        if (preDrain.kind === "released" && !handoffAssigneeAgentId) {
+        if (preDrain.kind === "released" && !stoppedAgentId) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
@@ -1687,13 +1711,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // A native run blocked for a rejected model or incomplete configuration waits for that
         // change and a retry. The provider refused the request, so there is no execution to
         // reconcile; a reconciliation incident would also hide the run's Retry.
-        if (!runSnapshot.configurationRestored && !handoffAssigneeAgentId && run.runtimeMode === "native" && isConfigurationIncompleteFailedRun(run)
+        if (!runSnapshot.configurationRestored && !stoppedAgentId && run.runtimeMode === "native" && isConfigurationIncompleteFailedRun(run)
           && issueRow.status === "blocked" && issueRow.assigneeAgentId === run.agentId) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
-        if (!runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
+        if (!runSnapshot.configurationRestored && !stoppedAgentId && !agentRunSupersededByFreshContinuation(run)
           && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
@@ -1724,7 +1748,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         }
 
         const locked: LockedIssueExecution = { primaryIssue: toIssueSnapshot(issueRow), run: runSnapshot,
-          recoveryOnly: recoveryOnly && !handoffAssigneeAgentId, ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}),
+          recoveryOnly: recoveryOnly && !stoppedAgentId, ...(stoppedAgentId ? { stoppedAgentId } : {}),
           ...(replayHolds.length ? { replayHeldWake: (wake: DeferredWakeCandidate) => {
             const scope = { wakeId: wake.id, sourceRunIds: replaySourceRunIds(wake.payload, wake.deferredContextSeed) };
             return replayHolds.some(hold => !wakeClearsReplayOnlyHold(hold, scope));
