@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
@@ -7,6 +9,7 @@ import {
   agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environmentLeases, heartbeatRuns, issues,
   issueTreeHolds,
 } from "@paperclipai/db";
+import { runningProcesses } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -207,11 +210,20 @@ describeEmbeddedPostgres("another agent's deferred wake after the holding run en
       }
       let end!: () => void;
       const ended = new Promise<void>(resolve => { end = resolve; });
-      let started!: (id: string) => void;
-      const holderStarted = new Promise<string>(resolve => { started = resolve; });
+      let startedRunId = "";
       execute.mockImplementation(async (ctx: { runId: string; agent: { id: string } }) => {
         if (ctx.agent.id !== s.holderId) return finished();
-        started(ctx.runId);
+        if (ending === "cancelled") {
+          // Stop is proven only by ending the provider's own process.
+          const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+          const exited = once(child, "exit");
+          stops.push(async () => { child.kill("SIGKILL"); await exited; });
+          runningProcesses.set(ctx.runId, { child, graceSec: 1, processGroupId: null });
+          startedRunId = ctx.runId;
+          await exited;
+          return finished({ exitCode: 1, errorMessage: "Stopped" });
+        }
+        startedRunId = ctx.runId;
         await ended;
         if (ending === "failed") return finished({ exitCode: 1, errorMessage: "Provider failed" });
         if (ending === "timed_out") return finished({ exitCode: 1, timedOut: true, errorMessage: "Timed out" });
@@ -219,14 +231,12 @@ describeEmbeddedPostgres("another agent's deferred wake after the holding run en
       });
       await heartbeat.wakeup(s.holderId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
         payload: { issueId: s.issueId }, contextSnapshot: { issueId: s.issueId, taskId: s.issueId, wakeReason: "issue_assigned" } });
-      const holderRunId = await Promise.race([holderStarted, new Promise<never>((_resolve, reject) =>
-        setTimeout(() => reject(new Error("the holder's run did not start")), 20_000).unref())]);
+      const holderRunId = await waitFor(async () => startedRunId, id => id !== "", 20_000);
+      expect(holderRunId, "the holder's run did not start").not.toBe("");
       await beforeEnd(s);
       await wakeReviewer(heartbeat, s);
       if (ending === "cancelled") {
-        const cancelling = heartbeat.cancelRun(holderRunId, "Stopped by the operator");
-        end();
-        await cancelling;
+        await heartbeat.cancelRun(holderRunId, "Stopped by the operator");
       } else end();
       return { s, heartbeat, holderRunId };
     }

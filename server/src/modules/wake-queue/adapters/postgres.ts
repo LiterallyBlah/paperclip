@@ -1637,16 +1637,21 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         const preDrain = decidePreDrain(preDrainFacts);
         // A deliberate stop does not promote the stopped agent's queued work.
         // Another agent's wake that parked behind this run (a new assignee's, a
-        // reviewer's) is separate explicit work. It must
-        // run now, or it waits until some later run on the task ends.
+        // reviewer's) is separate explicit work. It must run now, or it waits
+        // until some later run on the task ends.
         const stoppedOnly = preDrain.kind === "released" &&
           decidePreDrain({ ...preDrainFacts, executionCancellationAcknowledged: false }).kind === "proceed";
         const handoffAssigneeAgentId = stoppedOnly &&
           issueRow?.assigneeAgentId && !issueRow.assigneeUserId && issueRow.assigneeAgentId !== run.agentId
           ? issueRow.assigneeAgentId : undefined;
         // Stopping a run on a closed task starts nothing unless the task changed hands.
-        const stoppedAgentId = stoppedOnly && (handoffAssigneeAgentId ||
-          !["done", "cancelled"].includes(issueRow?.status ?? "")) ? run.agentId : undefined;
+        const [othersWake] = stoppedOnly && issueRow && !handoffAssigneeAgentId && !["done", "cancelled"].includes(issueRow.status)
+          ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, input.companyId), ne(agentWakeupRequests.agentId, run.agentId),
+              eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${issueRow.id}`)).limit(1)
+          : [];
+        const stoppedAgentId = handoffAssigneeAgentId || othersWake ? run.agentId : undefined;
 
         if (preDrain.kind === "released" && !stoppedAgentId) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
