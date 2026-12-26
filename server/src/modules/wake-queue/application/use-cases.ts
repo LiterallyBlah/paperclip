@@ -179,7 +179,10 @@ async function runReleaseDrain(
       continue;
     }
 
-    if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
+    // A deliberate stop never promotes the stopped agent's own queued work,
+    // neither now nor when another agent's later run on the task ends.
+    if (candidate.agentId === locked.stoppedAgentId || (candidate.agentId !== run.agentId &&
+      await ports.transaction.isHeldByEarlierStop({ companyId: run.companyId, issueId: issue.id, wake: candidate }))) {
       preservedWakeIds.push(candidate.id);
       continue;
     }
@@ -368,7 +371,7 @@ async function runReleaseDrain(
   }
 
   // A stopped run never plans recovery for itself, including after a handoff.
-  if (locked.handoffAssigneeAgentId) return { outcome: { kind: "released" }, postCommitEffects };
+  if (locked.stoppedAgentId) return { outcome: { kind: "released" }, postCommitEffects };
   // Automatic recovery of the finishing run stays off while a no-replay hold
   // exists, exactly as before newer wakes could drain past it.
   if (locked.replayHeldWake) return { outcome: { kind: "released" }, postCommitEffects };

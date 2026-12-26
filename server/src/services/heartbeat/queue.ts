@@ -2204,12 +2204,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
    * across a restart). Ordinary admission decides each wake under the task
    * lock and consumes the kept receipt atomically with the run it queues.
    */
-  async function resumeDeferredStageWakes(input: { companyId?: string; issueId?: string } = {}) {
+  async function resumeDeferredStageWakes(input: { companyId?: string; issueId?: string; requestId?: string } = {}) {
     if ((await getSchedulingSuppression()).suppressed) return;
     const now = Date.now();
     const waits = await db.select().from(agentWakeupRequests).where(and(
       input.companyId ? eq(agentWakeupRequests.companyId, input.companyId) : undefined,
       input.issueId ? sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}` : undefined,
+      input.requestId ? eq(agentWakeupRequests.id, input.requestId) : undefined,
       eq(agentWakeupRequests.status, "deferred_issue_execution"),
       inArray(agentWakeupRequests.reason, [...EXECUTION_STAGE_WAKE_REASONS]),
       sql`${agentWakeupRequests.payload}->'executionWait'->>'cause' = ${EXECUTION_STAGE_WAKE_WAIT_CAUSE}`,
@@ -2264,8 +2265,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if ((await getSchedulingSuppression()).suppressed) return;
     await resumeExecutionWaitComments(scope);
     // Kept execution-stage wakes (behind another agent's finishing run) are
-    // part of the same periodic deferred-receipt sweep.
-    if (!scope.requestId) await resumeDeferredStageWakes(scope.companyId ? { companyId: scope.companyId } : {});
+    // part of the same periodic deferred-receipt sweep. The delivery worker
+    // always names one wake, so a scoped call must resume its stage wake too:
+    // no other periodic caller exists.
+    await resumeDeferredStageWakes({
+      ...(scope.companyId ? { companyId: scope.companyId } : {}),
+      ...(scope.requestId ? { requestId: scope.requestId } : {}),
+    });
     const cutoff = await getWorktreeExecutionCutoff();
     const pendingInterrupts = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
       .from(agentWakeupRequests).innerJoin(companies, eq(companies.id, agentWakeupRequests.companyId))
@@ -2399,8 +2405,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
         sql`${issues.id} = ${wakeupPayloadIssueUuidSql}`,
         // A card addressee or a mentioned agent need not own the task. A
-        // former owner's ordinary messages stay for the assignment handoff.
+        // former owner's ordinary messages stay for the assignment handoff,
+        // and so do wakes that belong to the task's owner. Any other wake
+        // without saved input is a direct request for its agent: nothing else
+        // starts it when the promotion at run end was missed.
         or(eq(issues.assigneeAgentId, agentWakeupRequests.agentId),
+          and(notInArray(issues.status, ["done", "cancelled"]),
+            sql`coalesce(jsonb_array_length(case when jsonb_typeof(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}') = 'array'
+              then ${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' end), 0) = 0`,
+            sql`not coalesce(${dependencyResolvedWakePayloadSql}, false)`,
+            sql`not coalesce(${assignmentWakePayloadSql}, false)`,
+            sql`coalesce(${agentWakeupRequests.payload}->>'mutation', '') not in ('interaction', 'annotation_reaction')`),
           sql`${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,wakeReason}' = 'issue_comment_mentioned'`,
           sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`)))
       .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
@@ -4386,6 +4401,32 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 idempotencyKey: opts.idempotencyKey ?? null,
               });
               return { kind: "deferred" as const, admitted: true as const };
+            }
+            // Another agent's run has ended but still owns the task until its
+            // cleanup finishes. Keep this agent's wake exactly as if the run
+            // were still live; the shared deferral would end a wake without
+            // saved input. One saved wake per agent is enough.
+            if (executionBlocker.cause === EXECUTION_STAGE_WAKE_WAIT_CAUSE && executionBlocker.agentId &&
+                executionBlocker.agentId !== agentId && !executionWaitRequestId && !durableRequest && !wakeCommentId &&
+                !readNonEmptyString(enrichedContextSnapshot.nativeStatusWakeIntentId) &&
+                !hasInteractionContinuationWakeContext(enrichedContextSnapshot)) {
+              const [saved] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+                eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
+                eq(agentWakeupRequests.status, "deferred_issue_execution"),
+                sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(1);
+              if (!saved) {
+                await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
+                await tx.insert(agentWakeupRequests).values({
+                  ...durableReceiptFields,
+                  companyId: agent.companyId, agentId, source, triggerDetail, reason: "issue_execution_deferred",
+                  payload: { ...payload, issueId: issue.id, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot },
+                  status: "deferred_issue_execution",
+                  requestedByActorType: opts.requestedByActorType ?? null,
+                  requestedByActorId: opts.requestedByActorId ?? null,
+                  idempotencyKey: opts.idempotencyKey ?? null,
+                });
+                return { kind: "deferred" as const, admitted: true as const };
+              }
             }
             return recovery.defer({
               existingRequestId: executionWaitRequestId,

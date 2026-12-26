@@ -16,12 +16,11 @@ export type LockedIssueExecution = {
   /** Plan bounded recovery without draining messages while the finishing owner cleans up. */
   recoveryOnly?: boolean;
   /**
-   * The finishing run was deliberately stopped, and the issue now belongs to
-   * this other agent (a reassignment committed while that stop was settling).
-   * Promote only that assignee's deferred wake; the stopped run's own queued
-   * work stays put and no recovery is planned for it.
+   * The finishing run was deliberately stopped. Its agent's own queued work
+   * stays put and no recovery is planned for it. Wakes for other agents that
+   * waited behind the run are separate requests and still start.
    */
-  handoffAssigneeAgentId?: string;
+  stoppedAgentId?: string;
   /**
    * Set when a settled no-replay hold is the only execution gate. It reports
    * whether one deferred wake is still held by it: the lost run's own wake,
@@ -125,6 +124,8 @@ export type PromoteDeferredWakeInput = {
 export interface WakeQueueTransaction {
   findInvokableAgent(input: { companyId: string; agentId: string }): Promise<InvokableAgentSnapshot | null>;
   findNextDeferredWake(input: { companyId: string; issueId: string; excludedWakeIds?: string[] }): Promise<DeferredWakeCandidate | null>;
+  /** True when the agent's latest run for the issue was deliberately stopped after this wake was saved. */
+  isHeldByEarlierStop(input: { companyId: string; issueId: string; wake: DeferredWakeCandidate }): Promise<boolean>;
   /** True when the agent already has a queued, running or retrying run for the issue, other than `excludedRunId`. */
   hasLiveAgentIssueRun(input: { companyId: string; issueId: string; agentId: string; excludedRunId: string }): Promise<boolean>;
   getQueuedCommentLiveness(input: {

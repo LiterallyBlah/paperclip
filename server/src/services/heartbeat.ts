@@ -378,6 +378,7 @@ import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import {
   and,
+  asc,
   eq,
   exists,
   inArray,
@@ -4623,13 +4624,27 @@ export function heartbeatService(
         });
       }
       if (latestRun?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(latestRun.status)) {
-        const [pending] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
-          eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+        // Any agent's wake on the task may have waited for this cleanup, not
+        // only this agent's own queue. An interrupt belongs to its own run.
+        const pending = await db.select({ id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId,
+          interrupt: sql<boolean>`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
+        }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, run.companyId),
           eq(agentWakeupRequests.status, "deferred_issue_execution"),
           sql`${agentWakeupRequests.payload}->>'issueId' = ${String(latestRun.contextSnapshot?.issueId)}`,
-        )).limit(1);
-        if (pending) await (pending.payload?.queuedCommentInterrupt
-          ? resumeQueuedCommentInterrupt(run.companyId, pending.id)
+        )).orderBy(asc(agentWakeupRequests.requestedAt));
+        const own = pending.filter(wake => wake.agentId === run.agentId);
+        const interrupt = own.find(wake => wake.interrupt);
+        // The first pass may already have started one waiting agent. The next
+        // one follows that run instead of starting beside it.
+        const [live] = pending.length > 0 && own.length === 0
+          ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, run.companyId),
+              sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${String(latestRun.contextSnapshot?.issueId)}`,
+              inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]))).limit(1)
+          : [];
+        if (pending.length > 0 && !live) await (interrupt
+          ? resumeQueuedCommentInterrupt(run.companyId, interrupt.id)
           : releaseIssueExecutionAndPromote(latestRun, { suppressImmediateRecovery: true })).catch(err => {
           logger.error({ err, runId: run.id }, "failed to promote legacy comment queue after cleanup");
         });
