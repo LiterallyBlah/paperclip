@@ -2754,13 +2754,14 @@ export function heartbeatService(
         issueContext &&
         !issueContext.responsibleUserId
       ) {
+        const unownedIssueId = issueContext.id;
         await retryRunSetupLockTimeout(() => db
           .update(issues)
           .set({ responsibleUserId, updatedAt: new Date() })
           .where(
             and(
               eq(issues.companyId, agent.companyId),
-              eq(issues.id, issueContext.id),
+              eq(issues.id, unownedIssueId),
               isNull(issues.responsibleUserId),
             ),
           ));
