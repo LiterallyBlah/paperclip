@@ -198,6 +198,61 @@ describe.skipIf(!support.supported)("run accounting writers under concurrent run
       expect((run.usageJson?.budgetDispatch as { handedOffAt?: string }).handedOffAt).toBeTruthy();
     });
 
+    /** A dispatch gate on a short lock timeout, for a run whose row another
+     * session can hold like a slow accounting transaction. */
+    async function lockedGate(dispatch: () => Promise<unknown>) {
+      const f = await fixture({ limitCents: 1_000, reservationCents: "100" });
+      const runId = await f.run();
+      const reservation = await reserveRunBudget(db, f.companyId, runId, null);
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
+      const impatient = createDb(database.connectionString, { lockTimeoutMs: 200 });
+      let transactions = 0;
+      const counted = new Proxy(impatient, { get(target, key) {
+        if (key !== "transaction") return Reflect.get(target, key);
+        return (...args: Parameters<Db["transaction"]>) => { transactions++; return target.transaction(...args); };
+      } });
+      return { runId, transactions: () => transactions, close: () => impatient.$client.end(),
+        gate: () => createPostgresRunDispatchAdapter(counted).dispatchResolvedInteractionIfCurrent({ companyId: f.companyId, runId,
+          reservationId: (reservation as { id: string }).id, expectedStatus: "running", now: new Date(), dispatch }) };
+    }
+
+    it("hands off once after losing a lock wait to a slow run-row transaction", async () => {
+      let dispatched = 0;
+      const locked = await lockedGate(async () => { dispatched++; });
+      let release!: () => void;
+      const released = new Promise<void>(resolve => { release = resolve; });
+      try {
+        let holder!: Promise<void>;
+        await new Promise<void>(held => {
+          holder = db.transaction(async tx => {
+            await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, locked.runId)).for("update");
+            held();
+            await released;
+          });
+        });
+        const outcome = locked.gate();
+        // A second transaction means the first one lost its lock wait.
+        while (locked.transactions() < 2) await new Promise(resolve => setTimeout(resolve, 5));
+        release();
+        await holder;
+        await expect(outcome).resolves.toMatchObject({ dispatched: true });
+        expect(dispatched).toBe(1);
+      } finally { release(); await locked.close(); }
+    });
+
+    it("fails with 55P03 and dispatches nothing when the row stays held", async () => {
+      let dispatched = 0;
+      const locked = await lockedGate(async () => { dispatched++; });
+      try {
+        await db.transaction(async tx => {
+          await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, locked.runId)).for("update");
+          await expect(locked.gate()).rejects.toMatchObject({ cause: { code: "55P03" } });
+        });
+        expect(locked.transactions()).toBe(3);
+        expect(dispatched).toBe(0);
+      } finally { await locked.close(); }
+    });
+
     it("admits while back-to-back writers update the run row", async () => {
       const f = await fixture({ limitCents: 100_000, reservationCents: "1" });
       for (let i = 0; i < 6; i++) {

@@ -1048,6 +1048,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0531_mean_skreet.sql",
   "0532_freezing_gertrude_yorkes.sql",
   "0534_peaceful_arachne.sql",
+  "0537_budget_exposure_pending_indexes.sql",
 ]);
 
 async function applyPendingMigrationsManually(

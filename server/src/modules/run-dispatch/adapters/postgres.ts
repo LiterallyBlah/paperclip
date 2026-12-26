@@ -57,6 +57,7 @@ import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js"
 import { issueService } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
 import { ADDRESSED_QUESTION_CONTEXT_KEY, readAddressedInteractionForWake } from "../../../services/addressed-interaction-wake.js";
+import { retryRunSetupLockTimeout } from "../../../services/transient-lock-contention.js";
 import { verifyIssueMonitorWake } from "../../../services/issue-monitors.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
 import {
@@ -1620,7 +1621,9 @@ export function createPostgresRunDispatchAdapter(
       return { dispatched: true as const, claim };
     };
 
-    const admission = await withIssueThenRunLocks(
+    // Each phase is one whole transaction. Retry a lost lock wait per phase: the
+    // committed claim of the first phase refuses a repeat of the whole gate.
+    const admission = await retryRunSetupLockTimeout(() => withIssueThenRunLocks(
       input,
       () => {
         throw new RunDispatchApplicationError(
@@ -1630,12 +1633,13 @@ export function createPostgresRunDispatchAdapter(
       },
       dispatchLockedRun,
       "read committed",
-    );
+    ));
     if (!admission.dispatched) return admission;
     // Accounting has committed. Close the separate issue/run ownership race
     // under short row locks, without reacquiring company accounting or awaiting
     // provider work. Mutating budget evaluation never runs in this second phase.
-    return withRunOwnershipLocks<DispatchResolvedInteractionOutcome<T>>(input, () => ({ dispatched: false as const,
+    let handedOff = false;
+    return retryRunSetupLockTimeout(() => withRunOwnershipLocks<DispatchResolvedInteractionOutcome<T>>(input, () => ({ dispatched: false as const,
       cancellation: { outcome: "lost_race" as const } }), async (tx, run) => {
       const claim = parseObject(parseObject(run.usageJson).budgetDispatch);
       const stopRecovery = await readClaimedNativeStopRecovery(tx, run, input.recoveryLeaseOwner);
@@ -1698,11 +1702,12 @@ export function createPostgresRunDispatchAdapter(
         || ${JSON.stringify({ budgetDispatch: { ...claim, handedOffAt: new Date().toISOString() } })}::jsonb` })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
       let resultPromise: Promise<T>;
+      handedOff = true;
       try { resultPromise = Promise.resolve(input.dispatch(() => {})); }
       catch (error) { resultPromise = Promise.reject(error); }
       void resultPromise.catch(() => {});
       return { dispatched: true as const, resultPromise };
-    }, "ownership");
+    }, "ownership"), () => !handedOff);
   }
 
   return {

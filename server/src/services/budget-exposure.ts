@@ -109,7 +109,7 @@ async function readObservedSpends(
       policy.scopeType === "agent" ? eq(costEvents.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? eq(costEvents.projectId, policy.scopeId) : undefined,
       hasTimeBounds ? and(gte(costEvents.occurredAt, start), lt(costEvents.occurredAt, end)) : undefined)!;
-    const held = and(eq(budgetReservations.companyId, policy.companyId), eq(budgetReservations.state, "held"),
+    const held = and(eq(budgetReservations.companyId, policy.companyId), sql`${budgetReservations.state} = 'held'`,
       policy.scopeType === "agent" ? eq(budgetReservations.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? eq(budgetReservations.projectId, policy.scopeId) : undefined)!;
     // Hosted browser work is a separate paid operation from its parent run.
@@ -141,8 +141,12 @@ async function readObservedSpends(
     const inWindow = policy.windowKind === "calendar_month_utc"
       ? sql`coalesce(${heartbeatRuns.finishedAt}, ${now.toISOString()}::timestamptz) >= ${start.toISOString()}::timestamptz
         and coalesce(${heartbeatRuns.finishedAt}, ${now.toISOString()}::timestamptz) < ${end.toISOString()}::timestamptz` : sql`true`;
-    const lateReceiptDebt = sql`coalesce(${usage}->>'accountingLateReceiptPending', 'false') = 'true'`;
-    const run = and(eq(heartbeatRuns.companyId, policy.companyId), or(eq(heartbeatRuns.costAccountingPending, true), lateReceiptDebt),
+    // Literals, not parameters, and no coalesce: a generic plan can then prove
+    // these match heartbeat_runs_company_cost_pending_idx and
+    // heartbeat_runs_company_late_receipt_pending_idx. A missing flag is NULL,
+    // which every filter below treats as false.
+    const lateReceiptDebt = sql`(${usage}->>'accountingLateReceiptPending') = 'true'`;
+    const run = and(eq(heartbeatRuns.companyId, policy.companyId), or(sql`${heartbeatRuns.costAccountingPending} = true`, lateReceiptDebt),
       policy.scopeType === "agent" ? eq(heartbeatRuns.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? sql`${usage}->'ledgerScope'->>'projectId' = ${policy.scopeId}` : undefined)!;
     const terminal = and(run, inArray(heartbeatRuns.status, ["succeeded", "failed", "timed_out", "cancelled", "interrupted"]), or(inWindow, lateReceiptDebt))!;
@@ -167,16 +171,20 @@ async function readObservedSpends(
     // The receipt-unavailable exemption covers only that run's settled final
     // charge; later growth from a complete receipt is ordinary usage.
     const finalCharge = sql`${costEvents.idempotencyKey} = 'heartbeat:' || ${costEvents.heartbeatRunId}::text || ':final'`;
-    const exemptFromUnpricedBlock = sql`((${finalCharge}
-        and exists (select 1 from ${heartbeatRuns} lost_receipt_run where lost_receipt_run.id = ${costEvents.heartbeatRunId}
-          and lost_receipt_run.company_id = ${costEvents.companyId}
-          and (lost_receipt_run.usage_json->>'accountingReceiptUnavailable' = 'true'
-            or lost_receipt_run.usage_json->>'accountingClosureTimedOut' = 'true'
-            or lost_receipt_run.usage_json->>'accountingCaptureFailed' = 'true'
-            or coalesce(lost_receipt_run.usage_json->'pricingProvenance'->>'evidence', '') like '%lost on restore%')))
-      or ${costEvents.costCents} > 0
+    // The charge's own columns come first: the run is looked up only for a
+    // charge they do not settle. `lostReceipt` must stay identical to the
+    // predicate of heartbeat_runs_company_lost_receipt_idx, so a run that kept
+    // its receipt is answered by the index, without unpacking its usage_json.
+    const lostReceipt = sql`((lost_receipt_run.usage_json->>'accountingReceiptUnavailable') = 'true'
+            or (lost_receipt_run.usage_json->>'accountingClosureTimedOut') = 'true'
+            or (lost_receipt_run.usage_json->>'accountingCaptureFailed') = 'true'
+            or (lost_receipt_run.usage_json->'pricingProvenance'->>'evidence') like '%lost on restore%')`;
+    const exemptFromUnpricedBlock = sql`(${costEvents.costCents} > 0
       or (${costEvents.billingType} in ('metered_api', 'api', 'subscription') and ${costEvents.inputTokens} = 0 and ${costEvents.cachedInputTokens} = 0
-        and ${costEvents.outputTokens} = 0))`;
+        and ${costEvents.outputTokens} = 0)
+      or (${finalCharge}
+        and exists (select 1 from ${heartbeatRuns} lost_receipt_run where lost_receipt_run.id = ${costEvents.heartbeatRunId}
+          and lost_receipt_run.company_id = ${costEvents.companyId} and ${lostReceipt})))`;
     ledgerColumns[`unpriced${index}`] = sql`count(*) filter (where ${ledger} and ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included'
       and not ${exemptFromUnpricedBlock})::int`;
     runColumns[`live${index}`] = sql`coalesce(sum(${liveCost}) filter (where ${run} and ${inWindow}), 0)::text`;
