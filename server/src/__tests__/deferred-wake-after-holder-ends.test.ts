@@ -7,7 +7,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environmentLeases, heartbeatRuns,
-  issueComments, issues, issueTreeHolds,
+  issues, issueTreeHolds,
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
@@ -301,17 +301,11 @@ describeEmbeddedPostgres("another agent's deferred wake after the holding run en
         return finished();
       });
       stops.push(async () => { openAll = true; for (const open of gates.values()) open(); });
-      // A third agent owns and holds the task. Both others are mentioned, so each may run although neither owns it.
-      await db.update(issues).set({ assigneeAgentId: s.thirdId }).where(eq(issues.id, s.issueId));
-      await db.update(heartbeatRuns).set({ agentId: s.thirdId }).where(eq(heartbeatRuns.id, s.holderRunId));
-      const woken = [s.holderId, s.otherId];
+      // Neither waiting agent owns the task. A person's manual wake queues each of them behind the holder.
+      const woken = [s.otherId, s.thirdId];
       for (const agentId of woken) {
-        const [comment] = await db.insert(issueComments).values({ companyId: s.companyId, issueId: s.issueId,
-          authorType: "user", authorUserId: "board-owner", body: "Please look" }).returning();
-        await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_comment_mentioned",
-          payload: { issueId: s.issueId, commentId: comment!.id },
-          contextSnapshot: { issueId: s.issueId, taskId: s.issueId, commentId: comment!.id, wakeCommentId: comment!.id,
-            wakeReason: "issue_comment_mentioned", source: "comment.mention" },
+        await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "Please look",
+          payload: { issueId: s.issueId }, contextSnapshot: { issueId: s.issueId, taskId: s.issueId, wakeReason: "Please look" },
           requestedByActorType: "user", requestedByActorId: "board-owner" });
       }
       const [older, newer] = (oldest === "first" ? woken : [...woken].reverse()) as [string, string];
