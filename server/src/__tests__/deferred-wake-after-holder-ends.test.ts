@@ -317,7 +317,10 @@ describeEmbeddedPostgres("another agent's deferred wake after the holding run en
         expect(rows).toHaveLength(1);
       }
 
-      await heartbeat.cancelRun(s.holderRunId, "Stopped by the operator");
+      // The holder's process is gone, so the run ends as lost and its wakes are promoted.
+      await db.update(heartbeatRuns).set({ processPid: 2_147_483_000, updatedAt: new Date(Date.now() - 60 * 60_000),
+        processStartedAt: new Date(Date.now() - 60_000) }).where(eq(heartbeatRuns.id, s.holderRunId));
+      await heartbeat.reapOrphanedRuns();
       await waitFor(async () => started.length, count => count > 0, 20_000);
       expect(started).toEqual([older]);
       expect(await runsOf(s, newer)).toHaveLength(0);
