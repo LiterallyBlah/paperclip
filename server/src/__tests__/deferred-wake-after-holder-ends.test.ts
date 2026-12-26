@@ -6,8 +6,8 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environmentLeases, heartbeatRuns, issues,
-  issueTreeHolds,
+  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environmentLeases, heartbeatRuns,
+  issueComments, issues, issueTreeHolds,
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
@@ -287,6 +287,56 @@ describeEmbeddedPostgres("another agent's deferred wake after the holding run en
         ...Array.from({ length: 4 }, () => heartbeat.resumeDeferredExecutionReceipts(scope))]);
       await heartbeat.resumeDeferredExecutionReceipts(scope);
       await expectRanOnce(s, s.otherId);
+    });
+
+    it.each(["first", "second"] as const)("starts two waiting agents oldest first, one at a time, when the %s one woken has waited longest", async oldest => {
+      const s = await seed();
+      const heartbeat = heartbeatService(db);
+      const started: string[] = [];
+      const gates = new Map<string, () => void>();
+      let openAll = false;
+      execute.mockImplementation(async (ctx: { agent: { id: string } }) => {
+        started.push(ctx.agent.id);
+        if (!openAll) await new Promise<void>(resolve => { gates.set(ctx.agent.id, resolve); });
+        return finished();
+      });
+      stops.push(async () => { openAll = true; for (const open of gates.values()) open(); });
+      // A third agent owns and holds the task. Both others are mentioned, so each may run although neither owns it.
+      await db.update(issues).set({ assigneeAgentId: s.thirdId }).where(eq(issues.id, s.issueId));
+      await db.update(heartbeatRuns).set({ agentId: s.thirdId }).where(eq(heartbeatRuns.id, s.holderRunId));
+      const woken = [s.holderId, s.otherId];
+      for (const agentId of woken) {
+        const [comment] = await db.insert(issueComments).values({ companyId: s.companyId, issueId: s.issueId,
+          authorType: "user", authorUserId: "board-owner", body: "Please look" }).returning();
+        await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_comment_mentioned",
+          payload: { issueId: s.issueId, commentId: comment!.id },
+          contextSnapshot: { issueId: s.issueId, taskId: s.issueId, commentId: comment!.id, wakeCommentId: comment!.id,
+            wakeReason: "issue_comment_mentioned", source: "comment.mention" },
+          requestedByActorType: "user", requestedByActorId: "board-owner" });
+      }
+      const [older, newer] = (oldest === "first" ? woken : [...woken].reverse()) as [string, string];
+      // The older row is written last, so an unordered read would find the newer one first.
+      for (const [agentId, minutes] of [[newer, 1], [older, 2]] as const) {
+        const rows = await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - minutes * 60_000) })
+          .where(and(eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")))
+          .returning();
+        expect(rows).toHaveLength(1);
+      }
+
+      await heartbeat.cancelRun(s.holderRunId, "Stopped by the operator");
+      await waitFor(async () => started.length, count => count > 0, 20_000);
+      expect(started).toEqual([older]);
+      expect(await runsOf(s, newer)).toHaveLength(0);
+      expect(await wakesOf(s, newer)).toMatchObject([{ status: "deferred_issue_execution" }]);
+
+      gates.get(older)!();
+      await waitFor(async () => started.length, count => count > 1, 40_000);
+      expect(started).toEqual([older, newer]);
+      expect((await runsOf(s, older)).map(row => row.status)).toEqual(["succeeded"]);
+
+      gates.get(newer)!();
+      await expectRanOnce(s, older);
+      await expectRanOnce(s, newer);
     });
 
     it("starts nothing on a paused task", async () => {
