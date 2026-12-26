@@ -7,7 +7,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environmentLeases, heartbeatRuns,
-  issues, issueTreeHolds,
+  issueComments, issues, issueTreeHolds,
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
@@ -290,37 +290,49 @@ describeEmbeddedPostgres("another agent's deferred wake after the holding run en
     });
 
     it.each(["first", "second"] as const)("starts two waiting agents oldest first, one at a time, when the %s one woken has waited longest", async oldest => {
-      const s = await seed();
+      const s = await seed({ liveHolder: false });
       const heartbeat = heartbeatService(db);
       const started: string[] = [];
       const gates = new Map<string, () => void>();
       let openAll = false;
-      execute.mockImplementation(async (ctx: { agent: { id: string } }) => {
+      let holderRunId = "";
+      execute.mockImplementation(async (ctx: { runId: string; agent: { id: string } }) => {
+        if (ctx.agent.id === s.holderId) {
+          // As in endHolder: stop is proven only by ending the provider's own process.
+          const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+          const exited = once(child, "exit");
+          stops.push(async () => { child.kill("SIGKILL"); await exited; });
+          runningProcesses.set(ctx.runId, { child, graceSec: 1, processGroupId: null });
+          holderRunId = ctx.runId;
+          await exited;
+          return finished({ exitCode: 1, errorMessage: "Stopped" });
+        }
         started.push(ctx.agent.id);
         if (!openAll) await new Promise<void>(resolve => { gates.set(ctx.agent.id, resolve); });
         return finished();
       });
       stops.push(async () => { openAll = true; for (const open of gates.values()) open(); });
-      // Neither waiting agent owns the task. A person's manual wake queues each of them behind the holder.
+      await heartbeat.wakeup(s.holderId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+        payload: { issueId: s.issueId }, contextSnapshot: { issueId: s.issueId, taskId: s.issueId, wakeReason: "issue_assigned" } });
+      await waitFor(async () => holderRunId, id => id !== "", 20_000);
+      expect(holderRunId, "the holder's run did not start").not.toBe("");
+      // Neither waiting agent owns the task, so each waits with a comment mention, which lets a non-owner run.
       const woken = [s.otherId, s.thirdId];
-      for (const agentId of woken) {
-        await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "Please look",
-          payload: { issueId: s.issueId }, contextSnapshot: { issueId: s.issueId, taskId: s.issueId, wakeReason: "Please look" },
-          requestedByActorType: "user", requestedByActorId: "board-owner" });
-      }
       const [older, newer] = (oldest === "first" ? woken : [...woken].reverse()) as [string, string];
-      // The older row is written last, so an unordered read would find the newer one first.
+      // The older wake is written last, so an unordered read would find the newer one first.
       for (const [agentId, minutes] of [[newer, 1], [older, 2]] as const) {
-        const rows = await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - minutes * 60_000) })
-          .where(and(eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")))
-          .returning();
-        expect(rows).toHaveLength(1);
+        const [comment] = await db.insert(issueComments).values({ companyId: s.companyId, issueId: s.issueId,
+          authorUserId: "board-owner", body: "Please look." }).returning();
+        const requestedAt = new Date(Date.now() - minutes * 60_000);
+        await db.insert(agentWakeupRequests).values({ companyId: s.companyId, agentId, source: "automation",
+          triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+          requestedByActorType: "user", requestedByActorId: "board-owner", requestedAt, updatedAt: requestedAt,
+          payload: { issueId: s.issueId, commentId: comment!.id, _paperclipWakeContext: { issueId: s.issueId,
+            taskId: s.issueId, wakeReason: "issue_comment_mentioned", wakeCommentId: comment!.id,
+            wakeCommentIds: [comment!.id] } } });
       }
 
-      // The holder's process is gone, so the run ends as lost and its wakes are promoted.
-      await db.update(heartbeatRuns).set({ processPid: 2_147_483_000, updatedAt: new Date(Date.now() - 60 * 60_000),
-        processStartedAt: new Date(Date.now() - 60_000) }).where(eq(heartbeatRuns.id, s.holderRunId));
-      await heartbeat.reapOrphanedRuns();
+      await heartbeat.cancelRun(holderRunId, "Stopped by the operator");
       await waitFor(async () => started.length, count => count > 0, 20_000);
       expect(started).toEqual([older]);
       expect(await runsOf(s, newer)).toHaveLength(0);
