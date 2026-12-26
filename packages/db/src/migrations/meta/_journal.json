@@ -3746,6 +3746,13 @@
       "when": 1797206320678,
       "tag": "0536_routine_assignee_adapter_overrides",
       "breakpoints": true
+    },
+    {
+      "idx": 537,
+      "version": "7",
+      "when": 1798252894249,
+      "tag": "0537_budget_exposure_pending_indexes",
+      "breakpoints": true
     }
   ]
 }

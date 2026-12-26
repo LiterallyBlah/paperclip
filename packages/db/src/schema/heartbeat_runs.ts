@@ -189,6 +189,22 @@ export const heartbeatRuns = pgTable(
       .concurrently(),
     queuedCreatedIdx: index("heartbeat_runs_queued_created_idx").on(table.companyId, table.createdAt, table.id)
       .where(sql`${table.status} = 'queued'`).concurrently(),
+    // Budget exposure reads one agent's (or company's) unfinished accounting
+    // while policy and agent rows are locked. Both halves of its OR need an
+    // index, or it reads usage_json of every run the agent ever finished.
+    companyCostPendingIdx: index("heartbeat_runs_company_cost_pending_idx").on(table.companyId, table.agentId)
+      .where(sql`${table.costAccountingPending} = true`).concurrently(),
+    companyLateReceiptPendingIdx: index("heartbeat_runs_company_late_receipt_pending_idx").on(table.companyId, table.agentId)
+      .where(sql`(${table.usageJson}->>'accountingLateReceiptPending') = 'true'`).concurrently(),
+    // Runs whose final charge settled without its receipt. Budget exposure asks
+    // this once per unpriced charge; the predicate must stay identical to
+    // `lostReceipt` in the server's budget-exposure.ts, or each question
+    // unpacks that run's usage_json again.
+    companyLostReceiptIdx: index("heartbeat_runs_company_lost_receipt_idx").on(table.companyId, table.id)
+      .where(sql`(${table.usageJson}->>'accountingReceiptUnavailable') = 'true'
+        or (${table.usageJson}->>'accountingClosureTimedOut') = 'true'
+        or (${table.usageJson}->>'accountingCaptureFailed') = 'true'
+        or (${table.usageJson}->'pricingProvenance'->>'evidence') like '%lost on restore%'`).concurrently(),
     costAccountingPendingIdx: index("heartbeat_runs_cost_accounting_pending_idx").on(table.updatedAt, table.id).where(sql`${table.costAccountingPending} = true`),
     costDataQualityIdx: index("heartbeat_runs_cost_data_quality_idx")
       .on(table.companyId, sql`coalesce(${table.finishedAt}, ${table.createdAt}) desc`, table.id)
