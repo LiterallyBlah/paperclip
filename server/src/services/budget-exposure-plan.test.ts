@@ -63,12 +63,12 @@ describe.skipIf(!support.supported)("budget exposure of runs and unpriced charge
       const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "assignment",
         status: "succeeded", finishedAt: now, usageJson }).returning({ id: heartbeatRuns.id });
       await db.insert(costEvents).values({ companyId: f.companyId, agentId: f.agentId, heartbeatRunId: run.id, provider: "test", model: "test",
-        billingType: "metered_api", costStatus: "unpriced", costCents: "0", inputTokens: 10, occurredAt: now,
+        billingType: "metered_api", costStatus: "unpriced", costCents: 0, inputTokens: 10, occurredAt: now,
         idempotencyKey: `heartbeat:${run.id}:${final ? "final" : "late"}`, ...overrides });
     };
     for (const lost of [{ accountingReceiptUnavailable: true }, { accountingClosureTimedOut: "true" }, { accountingCaptureFailed: true },
       { pricingProvenance: { evidence: "usage lost on restore of the instance" } }]) await charge(lost);
-    await charge({}, { costCents: "1" });
+    await charge({}, { costCents: 1 });
     await charge({}, { inputTokens: 0 });
     await charge({}, { billingType: "subscription_included" });
     expect((await computeObservedSpend(db, f.policy, now)).unpricedEventCount).toBe(0);
