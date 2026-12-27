@@ -457,13 +457,13 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
       expect(await lease(seeded.leaseId)).toMatchObject({ status: "pending_cleanup", failureReason: "ssh_remote_stop_unconfirmed" });
 
       const retryId = drained.retryRunIds[0]!;
-      const decisions = () => vi.mocked(logger.info).mock.calls.map(([fields]) => fields as { runId?: string; reason?: string; errorCode?: string })
-        .filter(fields => fields?.runId === retryId).map(fields => fields.reason ?? fields.errorCode);
-      vi.mocked(logger.info).mockClear();
       await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      // The retry is due at once, so only the unconfirmed stop can hold it.
+      const due = (await readRun(retryId)).scheduledRetryAt!;
+      expect((await heartbeat.promoteDueScheduledRetries(due)).runIds).toEqual([]);
       await heartbeat.resumeQueuedRuns();
-      expect(decisions()).toContain("predecessor_cleanup_pending");
-      expect(await readRun(retryId)).toMatchObject({ status: "queued", startedAt: null });
+      expect(await readRun(retryId)).toMatchObject({ status: "scheduled_retry", startedAt: null,
+        resultJson: { executionWait: { cause: "execution_owner_active", runId: seeded.runId } } });
 
       await pauseAgent(seeded.agentId);
       await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupRetryAfterMs'` })
