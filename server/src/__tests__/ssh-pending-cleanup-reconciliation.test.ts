@@ -1,5 +1,7 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { promisify } from "node:util";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -10,6 +12,7 @@ import {
   environmentLeases,
   environments,
   heartbeatRuns,
+  issues,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -35,11 +38,23 @@ import {
   SSH_EXECUTION_EXIT_KEY,
 } from "../services/ssh-pending-cleanup-reconciliation.js";
 
+import { logger } from "../middleware/logger.js";
+import { findUnconfirmedRemoteRun, parseRemoteRunProcessResult, REMOTE_PROCESS_CHECK_KEY,
+  REMOTE_PROCESS_CONFIRM_WINDOW_MS, type RemoteRunProcessCommand } from "../services/heartbeat/remote-run-process.js";
+
+const RESULT = "paperclip-remote-run-process.v1";
+const answer = (state: string) => vi.fn<RemoteRunProcessCommand>(async () => ({ stdout: `${RESULT} ${state}\n` }));
+const unreachable = () => vi.fn<RemoteRunProcessCommand>(async () => { throw new Error("connect timed out"); });
+/** The target is this machine: the real script runs here, without SSH. */
+const localTarget = () => vi.fn<RemoteRunProcessCommand>(async (_config, command) =>
+  promisify(execFile)("sh", ["-c", command], { env: { PATH: process.env.PATH } }));
+
 const support = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
 
-// Synthetic fixtures only: no SSH connection, remote command or network call is
-// made. The SSH driver's acquire (which contacts the host) is never invoked.
+// Synthetic fixtures only: no SSH connection or network call is made. The SSH
+// driver's acquire (which contacts the host) is never invoked, and the remote
+// process check always runs through an injected command.
 describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
@@ -104,7 +119,8 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
   }
 
   const lease = async (id: string) => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]!;
-  const sweeper = () => heartbeatService(db, {
+  const sweeper = (remoteRunProcessCommand: RemoteRunProcessCommand = unreachable()) => heartbeatService(db, {
+    remoteRunProcessCommand,
     environmentRuntime: environmentRuntimeService(db) as unknown as HeartbeatEnvironmentRuntime,
   });
 
@@ -287,5 +303,158 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
     const others = await db.select().from(environmentLeases).where(and(
       eq(environmentLeases.providerLeaseId, providerLeaseId), eq(environmentLeases.status, "active")));
     expect(others.map(row => row.id)).toEqual([live]);
+  });
+
+  describe("remote run process recovery", () => {
+    const children: ChildProcess[] = [];
+    const target = (runId: string | null) => {
+      const child = spawn("sleep", ["60"], { detached: true, stdio: "ignore",
+        env: { PATH: process.env.PATH, ...(runId ? { PAPERCLIP_RUN_ID: runId } : {}) } });
+      children.push(child);
+      return child;
+    };
+    const running = (child: ChildProcess) => child.exitCode === null && child.signalCode === null;
+
+    afterEach(async () => {
+      for (const child of children.splice(0)) child.kill("SIGKILL");
+      await db.execute(sql`truncate table companies, environments cascade`);
+    });
+
+    /** A running SSH run that a restart left without a server. */
+    async function detachedRun() {
+      const { companyId, agentId, environmentId } = await seed();
+      const issueId = randomUUID();
+      const runId = await insertRun({ companyId, agentId, status: "running", exitCode: null, finishedAt: null });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Remote work", status: "in_progress", priority: "medium",
+        assigneeAgentId: agentId, responsibleUserId: "responsible-user", issueNumber: 1, identifier: `R-${issueId.slice(0, 6)}`,
+        checkoutRunId: runId, executionRunId: runId });
+      await db.update(heartbeatRuns).set({ issueId, contextSnapshot: { issueId }, processPid: 4242, processGroupId: 4242,
+        processHostHash: "remote", executionStage: "dispatching", updatedAt: long() }).where(eq(heartbeatRuns.id, runId));
+      const leaseId = await insertLease({ companyId, agentId, environmentId, runId, status: "active" });
+      await db.update(environmentLeases).set({ issueId }).where(eq(environmentLeases.id, leaseId));
+      return { companyId, agentId, environmentId, issueId, runId, leaseId };
+    }
+    const readRun = async (id: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!;
+    const readIssue = async (id: string) => (await db.select().from(issues).where(eq(issues.id, id)))[0]!;
+    const otherRuns = async (companyId: string, runId: string) => await db.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, runId)));
+    const pauseAgent = async (id: string) => { await db.update(agents).set({ status: "paused" }).where(eq(agents.id, id)); };
+
+    it("settles a run whose remote process is gone and releases its lease", async () => {
+      const seeded = await detachedRun();
+      await pauseAgent(seeded.agentId);
+      await sweeper(answer("gone")).reapOrphanedRuns();
+      const run = await readRun(seeded.runId);
+      expect(run.status).toBe("failed");
+      expect(run.errorCode).toBe("process_lost");
+      expect(run.error).toContain("no longer running on its target");
+      const row = await lease(seeded.leaseId);
+      expect(["active", "pending_cleanup"]).not.toContain(row.status);
+      expect(row.metadata?.remoteExecutionTermination).toMatchObject({ runId: seeded.runId, leaseId: seeded.leaseId, state: "stopped" });
+      expect((await readIssue(seeded.issueId)).executionRunId).not.toBe(seeded.runId);
+    });
+
+    it("stops only the run's own processes, never the process that now has the recorded pid", async () => {
+      const seeded = await detachedRun();
+      await pauseAgent(seeded.agentId);
+      const own = target(seeded.runId), reused = target(null), otherRun = target(randomUUID());
+      await db.update(heartbeatRuns).set({ processPid: reused.pid!, processGroupId: reused.pid! }).where(eq(heartbeatRuns.id, seeded.runId));
+      await sweeper(localTarget()).reapOrphanedRuns();
+      expect(running(own)).toBe(false);
+      expect(own.signalCode).toBe("SIGTERM");
+      expect(running(reused)).toBe(true);
+      expect(running(otherRun)).toBe(true);
+      const run = await readRun(seeded.runId);
+      expect(run.status).toBe("failed");
+      expect(run.error).toContain("was stopped on its target");
+    }, 30_000);
+
+    it("does not signal a marked process that is older than its run", async () => {
+      const seeded = await detachedRun();
+      const older = target(seeded.runId);
+      const probe = localTarget();
+      // A lower age limit makes a new process "too old" without a long wait.
+      const aged: RemoteRunProcessCommand = (config, command, options) =>
+        probe(config, command.replace(/ \d+$/, " -1"), options);
+      await sweeper(aged).reapOrphanedRuns();
+      expect(running(older)).toBe(true);
+      expect((await readRun(seeded.runId)).status).toBe("running");
+      expect((await lease(seeded.leaseId)).metadata?.[REMOTE_PROCESS_CHECK_KEY]).toMatchObject({ state: "waiting", reason: "identity_mismatch" });
+    }, 30_000);
+
+    it("waits for an unreachable target, then settles the run and holds its retry until the stop is confirmed", async () => {
+      const seeded = await detachedRun();
+      const down = unreachable();
+      await sweeper(down).reapOrphanedRuns();
+      expect(down).toHaveBeenCalledTimes(1);
+      expect(await readRun(seeded.runId)).toMatchObject({ status: "running", errorCode: "process_detached" });
+      expect((await lease(seeded.leaseId)).status).toBe("active");
+      expect(await otherRuns(seeded.companyId, seeded.runId)).toEqual([]);
+
+      const early = (await lease(seeded.leaseId)).metadata!;
+      await db.update(environmentLeases).set({ metadata: { ...early, [REMOTE_PROCESS_CHECK_KEY]: {
+        ...(early[REMOTE_PROCESS_CHECK_KEY] as object),
+        firstUnconfirmedAt: new Date(Date.now() - REMOTE_PROCESS_CONFIRM_WINDOW_MS - 1_000).toISOString() } } })
+        .where(eq(environmentLeases.id, seeded.leaseId));
+      vi.mocked(logger.info).mockClear();
+      const heartbeat = sweeper(down);
+      await heartbeat.reapOrphanedRuns();
+      expect((await readRun(seeded.runId)).status).toBe("failed");
+      expect(await lease(seeded.leaseId)).toMatchObject({ status: "pending_cleanup", failureReason: "remote_process_unconfirmed" });
+      const scope = { companyId: seeded.companyId, issueId: seeded.issueId, retryOfRunId: null };
+      expect(await findUnconfirmedRemoteRun(db, scope)).toBe(seeded.runId);
+      expect(await findUnconfirmedRemoteRun(db, { ...scope, issueId: null, retryOfRunId: seeded.runId })).toBe(seeded.runId);
+
+      // A new run for the task is not started while the old process may live.
+      const next = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: next, companyId: seeded.companyId, agentId: seeded.agentId, issueId: seeded.issueId,
+        invocationSource: "on_demand", status: "queued", nextEventSeq: 1, contextSnapshot: { issueId: seeded.issueId } });
+      await heartbeat.resumeQueuedRuns();
+      expect((await otherRuns(seeded.companyId, seeded.runId)).filter(run => run.startedAt || run.status === "running")).toEqual([]);
+      expect(vi.mocked(logger.info).mock.calls.some(([fields]) =>
+        (fields as { reason?: string })?.reason === "remote_process_unconfirmed")).toBe(true);
+      await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      expect(await findUnconfirmedRemoteRun(db, scope)).toBe(seeded.runId);
+
+      // The target answers again: the hold ends.
+      await pauseAgent(seeded.agentId);
+      await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupLeaseExpiresAtMs' - 'pendingCleanupInFlight'`,
+        updatedAt: long() }).where(eq(environmentLeases.id, seeded.leaseId));
+      await sweeper(answer("gone")).sweepPendingCleanupLeases({ backoffMs: 0 });
+      expect(await lease(seeded.leaseId)).toMatchObject({ status: "expired", cleanupStatus: "success" });
+      expect(await findUnconfirmedRemoteRun(db, scope)).toBeNull();
+    }, 60_000);
+
+    it("does not ask a target that is no longer the one the run used", async () => {
+      const seeded = await detachedRun();
+      await db.update(environments).set({ config: { host: "other.invalid", port: 22, username: "agent", remoteWorkspacePath: "/srv/work" } })
+        .where(eq(environments.id, seeded.environmentId));
+      const probe = answer("gone");
+      await sweeper(probe).reapOrphanedRuns();
+      expect(probe).not.toHaveBeenCalled();
+      expect((await readRun(seeded.runId)).status).toBe("running");
+      expect((await lease(seeded.leaseId)).metadata?.[REMOTE_PROCESS_CHECK_KEY]).toMatchObject({ reason: "target_changed" });
+    });
+
+    it("releases the lease of a finished run and keeps the lease of a live run", async () => {
+      const { companyId, agentId, environmentId } = await seed();
+      const finished = await insertRun({ companyId, agentId, status: "cancelled", exitCode: null });
+      const live = await insertRun({ companyId, agentId, status: "running", exitCode: null, finishedAt: null });
+      const finishedLease = await insertLease({ companyId, agentId, environmentId, runId: finished });
+      const liveLease = await insertLease({ companyId, agentId, environmentId, runId: live });
+      const probe = answer("gone");
+      await sweeper(probe).sweepPendingCleanupLeases({ backoffMs: 0 });
+      expect(await lease(finishedLease)).toMatchObject({ status: "expired", cleanupStatus: "success" });
+      expect((await lease(liveLease)).status).toBe("pending_cleanup");
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(probe.mock.calls[0]![1]).toContain(finished);
+    });
+
+    it("accepts only one complete answer line", () => {
+      expect(parseRemoteRunProcessResult(`${RESULT} gone\n`)).toEqual({ state: "gone", stopped: false });
+      for (const partial of ["", `${RESULT} gone`, `${RESULT} gone\n${RESULT} stopped\n`, `${RESULT} other\n`]) {
+        expect(parseRemoteRunProcessResult(partial).state).toBe("unconfirmed");
+      }
+    });
   });
 });

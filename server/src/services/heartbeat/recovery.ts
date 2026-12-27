@@ -57,6 +57,7 @@ import { preparingControllerOwnerStamp } from "../native-runtime/native-owner-st
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { readEnvironmentStopFailure, type PluginEnvironmentStopFailure } from "@paperclipai/plugin-sdk";
 import { isSshPendingCleanupLease, reconcileSshPendingCleanup, SSH_UNSUPPORTED_CLEANUP_OPERATION } from "../ssh-pending-cleanup-reconciliation.js";
+import { createRemoteProcessPass, createRemoteRunProcesses, REMOTE_PROCESS_CONFIRM_WINDOW_MS, type RemoteProcessPass, type RemoteRunProcessCommand } from "./remote-run-process.js";
 import { runUsedConversationAdapter } from "../conversation-continuation.js";
 import { legacyExecutionNeedsReconciliationWithEvidence, settleShutdownStoppedGatewayRun, terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
@@ -173,6 +174,8 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   >;
   getRunWorkspaceSettlement: ReturnType<typeof createHeartbeatRunState>["getRunWorkspaceSettlement"];
   environmentRuntime: ReturnType<typeof environmentRuntimeService>;
+  /** Test seam: runs the remote process check instead of connecting over SSH. */
+  remoteRunProcessCommand?: RemoteRunProcessCommand;
   pluginWorkerManager?: WorkspaceWorkers;
   environmentsSvc: Pick<ReturnType<typeof environmentService>, "getById" | "getLeaseById" | "releaseLease">;
   instructionCopies: Pick<ReturnType<typeof agentInstructionWorkingCopyService>, "recoverStopped" | "recoverCaptured">;
@@ -442,6 +445,24 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     startNextQueuedRunForAgent,
   } = dependencies;
   const scheduledRetryCancellation = createScheduledRetryCancellationRecovery(db, cancelRunInternal);
+  const remoteRunProcesses = createRemoteRunProcesses(db, dependencies.remoteRunProcessCommand);
+
+  /** A finished SSH run without an observed exit: ask its target, stop what
+   * remains, and settle the lease from that answer. A run that is live, or that
+   * this or another server still executes, is never touched. */
+  async function confirmFinishedSshRunStopped(lease: NonNullable<Awaited<ReturnType<typeof environmentsSvc.getLeaseById>>>,
+    attemptId: string, pass: RemoteProcessPass) {
+    const runId = lease.heartbeatRunId;
+    if (!runId || activeRunExecutions.has(runId) || runningProcesses.has(runId) || adapterExecutionControls.has(runId)) return null;
+    const [run] = await db.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, lease.companyId)));
+    if (!run || run.runtimeMode === "native" || !(HEARTBEAT_RUN_TERMINAL_STATUSES as readonly string[]).includes(run.status)) return null;
+    const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
+    if (!row || row.metadata?.pendingCleanupAttemptId !== attemptId) return null;
+    if ((await remoteRunProcesses.stopOnTarget(run, row, pass)).state !== "gone") return null;
+    const metadata = await remoteRunProcesses.recordStopped(row);
+    return metadata ? await reconcileSshPendingCleanup(db, { ...row, metadata }, { attemptId }) : null;
+  }
 
   async function enqueueProcessLossRetry(
     run: typeof heartbeatRuns.$inferSelect,
@@ -1998,6 +2019,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
     let destroyed = 0;
     let capped = 0;
+    const remoteProcessPass = createRemoteProcessPass();
     for (const row of rows) {
       if (pendingCleanupAttemptsInFlight.has(row.id)) continue;
       if (!hasStopOnlyCleanup(row) && await parkAbandonedWorkspaceFilesLease(db, row, ["pending_cleanup"])) continue;
@@ -2106,7 +2128,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           runId: row.heartbeatRunId ?? undefined, details: { attempt: attempts + 1, reason: "environment_deleted" },
         });
         if (sshReconciliation) {
-          const outcome = await reconcileSshPendingCleanup(db, lease, { attemptId: claimed });
+          let outcome = await reconcileSshPendingCleanup(db, lease, { attemptId: claimed });
+          if (outcome.outcome === "unresolved"
+            && (outcome.reason === "remote_exit_not_observed" || outcome.reason === "execution_generation_mismatch")) {
+            outcome = await confirmFinishedSshRunStopped(lease, claimed, remoteProcessPass) ?? outcome;
+          }
           if (outcome.outcome === "settled") {
             destroyed += 1;
             await logActivity(db, {
@@ -2802,6 +2828,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     );
 
     const reaped: string[] = [];
+    const remoteProcessPass = createRemoteProcessPass();
     const currentNativeController = await currentNativeControllerIdentity();
 
     for (const {
@@ -2980,9 +3007,17 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         }
       }
 
+      // A pid from another process space says nothing about this host. Ask the
+      // run's own SSH target instead. A server that is proven alive still owns
+      // its run, so its process is never stopped from here.
+      const remoteProcess = legacyProcessProof?.verdict === "unprovable" && legacyProcessProof.reason === "different_process_space"
+        && legacyControllerProof?.verdict !== "alive"
+        ? await remoteRunProcesses.resolveDetachedRun(run, remoteProcessPass) : null;
+      const remoteProcessSettles = remoteProcess?.outcome === "gone" || remoteProcess?.outcome === "hold";
+
       const processPidAlive = nativeRun
         ? checksPersistedChildLiveness && !!run.processPid && isProcessAlive(run.processPid)
-        : !!legacyProcessProof && legacyProcessProof.verdict !== "gone";
+        : !!legacyProcessProof && legacyProcessProof.verdict !== "gone" && !remoteProcessSettles;
       const processGroupAlive =
         nativeRun &&
         checksPersistedChildLiveness &&
@@ -2998,7 +3033,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       if (processPidAlive || processGroupAlive) {
         if (run.errorCode !== DETACHED_PROCESS_ERROR_CODE) {
           const detachedMessage = legacyProcessProof?.verdict === "unprovable"
-            ? `Lost in-memory process handle, and cannot prove child pid ${run.processPid ?? run.processGroupId} stopped (${legacyProcessProof.reason}); stop the run to release it`
+            ? remoteProcess?.outcome === "waiting"
+              ? `Lost in-memory process handle, and the target did not confirm that the remote process stopped (${remoteProcess.reason}); checking again for up to ${REMOTE_PROCESS_CONFIRM_WINDOW_MS / 60_000} minutes`
+              : `Lost in-memory process handle, and cannot prove child pid ${run.processPid ?? run.processGroupId} stopped (${legacyProcessProof.reason}); stop the run to release it`
             : processPidAlive && legacyProcessProof?.reason !== "process_group_alive"
               ? `Lost in-memory process handle, but child pid ${run.processPid} is still alive`
               : `Lost in-memory process handle, but persisted process group ${run.processGroupId} is still alive`;
@@ -3132,7 +3169,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           restartInterruptedBeforeDispatch ||
           monitorDispatchLostWithoutFutureWake ||
           (controllerReplaced && conversationContinuationEligible));
-      const baseMessage = buildProcessLossMessage(settledRun);
+      const baseMessage = remoteProcess?.outcome === "hold"
+        ? `Process lost -- the target did not confirm that the remote process stopped (${remoteProcess.reason}); no new run starts until it does`
+        : remoteProcess?.outcome === "gone"
+          ? remoteProcess.stopped
+            ? "Process lost -- the remote process was still running without a server, and was stopped on its target"
+            : "Process lost -- the remote process is no longer running on its target"
+          : buildProcessLossMessage(settledRun);
       const processLossDiagnostic = buildProcessLossDiagnostic({
         run: settledRun,
         nowMs: Date.now(),

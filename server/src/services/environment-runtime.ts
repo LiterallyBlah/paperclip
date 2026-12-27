@@ -41,7 +41,7 @@ import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/nati
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
-import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { hasBoundRemoteStopReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { SSH_EXECUTION_EXIT_KEY, sshExecutionExitEvidence } from "./ssh-pending-cleanup-reconciliation.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
@@ -1283,8 +1283,14 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
       // exit the adapter observed for this lease's execution, when there is
       // one, so later cleanup settlement does not depend on run process fields.
       const exit = await sshExecutionExitEvidence(db, input.lease);
-      return await environmentsSvc.releaseLease(input.lease.id, input.status,
-        exit ? { metadataPatch: { [SSH_EXECUTION_EXIT_KEY]: exit } } : undefined);
+      // Restart recovery confirmed on the target that this run's process is
+      // gone. Keep that receipt, which a plain release removes.
+      const receipt = hasBoundRemoteStopReceipt(input.lease)
+        ? input.lease.metadata?.remoteExecutionTermination as Record<string, unknown> : undefined;
+      return await environmentsSvc.releaseLease(input.lease.id, input.status, exit || receipt ? {
+        ...(exit ? { metadataPatch: { [SSH_EXECUTION_EXIT_KEY]: exit } } : {}),
+        ...(receipt ? { remoteExecutionTermination: receipt, cleanupStatus: "success" as const } : {}),
+      } : undefined);
     },
 
     async realizeWorkspace(input) {

@@ -17,6 +17,8 @@ import { remoteTerminationReceipt } from "./remote-execution-termination.js";
  * Accepted evidence, both bound to the same company, run, lease and execution:
  * - `remote_termination_receipt`: a `paperclip.remote-termination.v1` receipt
  *   already on the lease for this company/run/lease/provider/provider lease.
+ *   The cleanup sweep obtains one for a finished run by asking the target
+ *   (heartbeat/remote-run-process.ts), also when the run was cancelled.
  * - `observed_remote_exit`: the run row records an exit the adapter observed
  *   from the remote command: status `succeeded`/`failed`, integer exit code
  *   0-254 (255 is the ssh client's own transport failure), no signal, and a
