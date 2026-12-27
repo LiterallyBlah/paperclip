@@ -34,6 +34,8 @@ for (const surface of ["Chat", "Tasks"]) test(`long mobile approval cards scroll
   await page.route("**/api/workspace-preferences/me", route => route.fulfill({
     json: { ...preferences, coordinatorWorkspaceEnabled: true },
   }));
+  // An announcement can open over the card mid-test and take the raw touch input.
+  await page.route("**/api/announcements/current", route => route.fulfill({ json: null }));
   const agent = await json(await request.post(`${base}/agents`, { data: {
     name: "Mobile review agent", adapterType: "process", adapterConfig: { command: "/usr/bin/false" },
     runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
