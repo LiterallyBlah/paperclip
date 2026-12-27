@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, heartbeatRuns, heartbeatRunEvents, issues, issueRecoveryActions, nativeRunFinalizations, environmentLeases, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, createDb } from "@paperclipai/db";
+import { agents, heartbeatRuns, heartbeatRunEvents, issues, issueRecoveryActions, nativeRunFinalizations, environmentLeases, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, createDb, backgroundReaderDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { companySkillService } from "../services/company-skills.js";
 import { skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
@@ -452,13 +452,15 @@ describePostgres("immutable skill version cache", () => {
       await touchSkillVersionCache(f.companyId, f.skillId, id, Date.now() - 7_200_000);
     }
     const statements: string[] = [];
-    const debug = db.$client.options.debug;
-    db.$client.options.debug = (_connection, query) => { statements.push(query); };
+    // Run history is read on the background pool, the rest on the main pool.
+    const clients = [db.$client, backgroundReaderDb(db).$client];
+    const debug = clients.map(client => client.options.debug);
+    for (const client of clients) client.options.debug = (_connection, query) => { statements.push(query); };
     try {
       expect(await sweepSkillVersionCache(db, { companyId: f.companyId })).toMatchObject({ evicted: 6 });
       expect(statements.filter(query => /from "agents"/.test(query))).toHaveLength(2);
       expect(statements.filter(query => /from "heartbeat_runs"/.test(query))).toHaveLength(2);
-    } finally { db.$client.options.debug = debug; }
+    } finally { clients.forEach((client, index) => { client.options.debug = debug[index]; }); }
   });
 
   it("lets preparation finish during slow byte inspection and rechecks its new pin", async () => {

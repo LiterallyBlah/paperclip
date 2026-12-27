@@ -7,6 +7,7 @@ import { installDatabaseWorkSignals } from "./work-signals.js";
 import { installDatabaseResponseCapture } from "./response-capture.js";
 import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
 import { drizzleWithLazyTransactionQueries } from "./lazy-transaction-queries.js";
+import { TransactionWatch } from "./long-transaction-log.js";
 import * as schema from "./schema/index.js";
 
 const MIGRATIONS_FOLDER = fileURLToPath(new URL("./migrations", import.meta.url));
@@ -444,10 +445,12 @@ function runInOpenTransaction(
   fn: (tx: unknown) => Promise<unknown>,
   rest: unknown[],
   settle: (open: OpenTransaction) => void,
+  watch: TransactionWatch | null,
 ) {
   const open: OpenTransaction = { active: true, afterCommit: [] };
   return transaction(async (tx: unknown) => {
-    bufferSavepointCallbacks(tx);
+    watch?.observe(tx);
+    bufferSavepointCallbacks(tx, watch);
     try { return await openTransactions.run(open, () => fn(tx)); }
     finally { open.active = false; }
   }, ...rest).then((result) => {
@@ -456,7 +459,7 @@ function runInOpenTransaction(
   });
 }
 
-function bufferSavepointCallbacks(tx: unknown) {
+function bufferSavepointCallbacks(tx: unknown, watch: TransactionWatch | null) {
   const runner = tx as TransactionRunner;
   if (typeof runner?.transaction !== "function") return;
   const savepoint = runner.transaction.bind(runner);
@@ -465,21 +468,25 @@ function bufferSavepointCallbacks(tx: unknown) {
     return runInOpenTransaction(savepoint, fn as (tx: unknown) => Promise<unknown>, rest, (open) => {
       if (parent?.active) parent.afterCommit.push(...open.afterCommit);
       else for (const callback of open.afterCommit) runAfterCommitCallback(callback);
-    });
+    }, watch);
   };
 }
 
-function markOpenTransactions(db: Db) {
+function markOpenTransactions(db: Db, applicationName: string) {
   const transaction = db.transaction.bind(db) as (...args: unknown[]) => Promise<unknown>;
-  db.transaction = ((fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) =>
-    runInOpenTransaction(transaction, fn, rest, (open) => {
+  db.transaction = ((fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+    const watch = TransactionWatch.create(applicationName);
+    const result = runInOpenTransaction(transaction, fn, rest, (open) => {
       for (const callback of open.afterCommit) runAfterCommitCallback(callback);
-    })) as Db["transaction"];
+    }, watch);
+    return watch ? result.finally(() => watch.stop()) : result;
+  }) as Db["transaction"];
 }
 
 export const DRIVER_DEFAULT_POOL_MAX_CONNECTIONS = 10;
 export const PRIVATE_POOL_MAX_CONNECTIONS = {
   liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2,
+  backgroundReader: 3,
 } as const;
 export const DATABASE_LISTENER_CONNECTIONS = 2;
 
@@ -693,6 +700,33 @@ export async function closeFileStorageDb(db: Db, timeoutSeconds: number): Promis
   await fileStorageDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
 }
 
+// Background readers scan run history and can be slow on a busy host. They must
+// not occupy the request pool, so they share three lazy connections per owner.
+export const BACKGROUND_READER_STATEMENT_TIMEOUT_MS = 60_000;
+const backgroundReaderDbFactories = new WeakMap<object, () => Db>();
+const backgroundReaderDbs = new WeakMap<object, Db>();
+const endedBackgroundReaderOwners = new WeakSet<object>();
+
+/** The pool for background reads that a later pass repeats after a timeout.
+ * Transactions and test doubles are returned unchanged. The pool ends with its
+ * owner. */
+export function backgroundReaderDb(db: Db): Db {
+  const existing = backgroundReaderDbs.get(db);
+  if (existing) return existing;
+  const factory = backgroundReaderDbFactories.get(db);
+  if (!factory) return db;
+  if (endedBackgroundReaderOwners.has(db)) throw new Error("background_reader_pool_closed");
+  const created = factory();
+  backgroundReaderDbs.set(db, created);
+  backgroundReaderDbs.set(created, created);
+  return created;
+}
+
+async function closeBackgroundReaderDb(db: Db, timeoutSeconds: number): Promise<void> {
+  endedBackgroundReaderOwners.add(db);
+  await backgroundReaderDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+}
+
 export function createDb(url: string, options?: DatabaseClientOptions) {
   const resolved = resolveDatabaseClientOptions(options ?? databaseClientOptionsFromEnv());
   return createDbClient(url, resolved);
@@ -712,7 +746,7 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   // that know the complete operation is idempotent.
   const db = installDatabaseWorkSignals(drizzleWithLazyTransactionQueries(sql, schema), owner);
   installDatabaseResponseCapture(db, schema);
-  markOpenTransactions(db);
+  markOpenTransactions(db, resolved.applicationName ?? DEFAULT_DATABASE_APPLICATION_NAME);
   if (preparedState) preparedQueryStates.set(db, preparedState);
   const ownerSet = owner ? dedicatedConnectionSets.get(owner) : undefined;
   if (dedicatedSet) {
@@ -747,6 +781,15 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   fileStorageDbFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.fileStorage, applicationName: "paperclip-file-storage",
   }, db));
+  if (!owner) {
+    backgroundReaderDbFactories.set(db, () => createDbClient(url, {
+      ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.backgroundReader, applicationName: "paperclip-background-reader",
+      // Unset means that this database may sit behind a pooler that refuses the startup parameter.
+      statementTimeoutMs: resolved.statementTimeoutMs === undefined ? undefined
+        : Math.min(resolved.statementTimeoutMs || Infinity, BACKGROUND_READER_STATEMENT_TIMEOUT_MS),
+    }, db));
+    trackClientEnd(db, timeoutSeconds => closeBackgroundReaderDb(db, timeoutSeconds ?? 1));
+  }
   return db;
 }
 
@@ -1049,6 +1092,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0532_freezing_gertrude_yorkes.sql",
   "0534_peaceful_arachne.sql",
   "0537_budget_exposure_pending_indexes.sql",
+  "0538_fuzzy_tomas.sql",
 ]);
 
 async function applyPendingMigrationsManually(

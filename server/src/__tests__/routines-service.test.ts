@@ -3516,6 +3516,89 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     }
   }
 
+  // The dispatch transaction used to wait for a second connection
+  // twice, once to create the issue and once to queue its run.
+  it("dispatches on a pool of one connection and queues the run with no transaction open", async () => {
+    const { companyId, agentId, routine } = await seedFixture();
+    const single = createDb(externalUrl ?? tempDb!.connectionString, { maxConnections: 1 });
+    const seen: unknown[] = [];
+    try {
+      const svc = routineService(single, { heartbeat: { wakeup: async (wakeupAgentId, wakeupOpts) => {
+        const issueId = String(wakeupOpts.payload?.issueId);
+        // Another session sees the committed issue and run, and can lock the routine.
+        seen.push(...await db.select({ status: routineRuns.status, linkedIssueId: routineRuns.linkedIssueId, issueStatus: issues.status })
+          .from(routineRuns).innerJoin(issues, eq(issues.id, routineRuns.linkedIssueId)).where(eq(issues.id, issueId)));
+        await db.transaction(tx => tx.select({ id: routines.id }).from(routines).where(eq(routines.id, routine.id)).for("update", { noWait: true }));
+        const [queued] = await single.insert(heartbeatRuns).values({ companyId, agentId: wakeupAgentId, invocationSource: "assignment",
+          status: "queued", contextSnapshot: { issueId } }).returning();
+        await single.update(issues).set({ executionRunId: queued!.id, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+        return queued;
+      } } });
+      const [first, second] = await runBeforeDeadlockTimeout(Promise.all([
+        svc.runRoutine(routine.id, { source: "manual" }, { agentId }),
+        svc.runRoutine(routine.id, { source: "manual" }, { agentId }),
+      ]));
+      expect([first.status, second.status].sort()).toEqual(["coalesced", "issue_created"]);
+      expect(first.linkedIssueId).toBe(second.linkedIssueId);
+      expect(seen).toEqual([{ status: "issue_created", linkedIssueId: first.linkedIssueId, issueStatus: "todo" }]);
+    } finally {
+      await single.$client.end({ timeout: 1 });
+    }
+  });
+
+  // The session can end part-way, for example on the idle-in-transaction limit.
+  it.each(["in a statement", "while idle"] as const)(
+    "leaves no issue or run when the dispatch session ends %s after the issue is created, and dispatches again", async (when) => {
+    const { companyId, agentId, routine } = await seedFixture();
+    const single = createDb(externalUrl ?? tempDb!.connectionString, { maxConnections: 1 });
+    const transaction = single.transaction.bind(single);
+    let issuesBeforeEnd = -1;
+    let wakeups = 0;
+    try {
+      const svc = routineService(single, { heartbeat: { wakeup: async (wakeupAgentId, wakeupOpts) => {
+        wakeups += 1;
+        const issueId = String(wakeupOpts.payload?.issueId);
+        const [queued] = await single.insert(heartbeatRuns).values({ companyId, agentId: wakeupAgentId, invocationSource: "assignment",
+          status: "queued", contextSnapshot: { issueId } }).returning();
+        await single.update(issues).set({ executionRunId: queued!.id, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+        return queued;
+      } } });
+      if (when === "in a statement") {
+        // Linking the run to its new issue is the first statement after the create.
+        await db.execute(sql`create function end_dispatch_session() returns trigger language plpgsql as $$
+          begin perform pg_terminate_backend(pg_backend_pid()); return new; end $$`);
+        await db.execute(sql`create trigger end_dispatch_session before update on routine_runs
+          for each row when (new.linked_issue_id is not null) execute function end_dispatch_session()`);
+      } else {
+        single.transaction = ((work: Parameters<typeof transaction>[0], ...rest: []) => transaction(async tx => {
+          const result = await work(tx);
+          issuesBeforeEnd = (await tx.select({ id: issues.id }).from(issues).where(eq(issues.companyId, companyId))).length;
+          const [session] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+          await db.execute(sql`select pg_terminate_backend(${session!.pid}::int)`);
+          await expect.poll(async () => (await db.execute(sql`select 1 from pg_stat_activity where pid = ${session!.pid}::int`)).length).toBe(0);
+          return result;
+        }, ...rest)) as typeof single.transaction;
+      }
+      await expect(runBeforeDeadlockTimeout(svc.runRoutine(routine.id, { source: "manual" }, { agentId }))).rejects.toThrow();
+      if (when === "while idle") expect(issuesBeforeEnd).toBe(1);
+      expect(wakeups).toBe(0);
+      expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toEqual([]);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toEqual([]);
+      expect(await db.select().from(routineRuns).where(eq(routineRuns.companyId, companyId))).toEqual([]);
+
+      single.transaction = transaction;
+      await db.execute(sql`drop trigger if exists end_dispatch_session on routine_runs`);
+      const next = await runBeforeDeadlockTimeout(svc.runRoutine(routine.id, { source: "manual" }, { agentId }));
+      expect(next.status).toBe("issue_created");
+      expect(wakeups).toBe(1);
+      expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, companyId))).toEqual([{ id: next.linkedIssueId }]);
+    } finally {
+      await db.execute(sql`drop trigger if exists end_dispatch_session on routine_runs`);
+      await db.execute(sql`drop function if exists end_dispatch_session()`);
+      await single.$client.end({ timeout: 1 });
+    }
+  });
+
   it("dispatches a manual agent-run routine with a parent task without deadlocking", async () => {
     const { companyId, agentId, issueSvc, projectId, svc } = await seedFixture();
     const parent = await issueSvc.create(companyId, {

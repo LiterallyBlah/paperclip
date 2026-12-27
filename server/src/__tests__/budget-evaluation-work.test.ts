@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, budgetEvaluationWork, budgetIncidents, budgetPolicies, companies, costEvents, createDb, projects } from "@paperclipai/db";
 import { budgetService, budgetServiceInTransaction, flushBudgetEvaluationWork } from "../services/budgets.js";
 import { costService, createCostEventInTransaction } from "../services/costs.js";
-import { withAccountingTransaction, withOperationAccountingTransaction } from "../services/accounting-transaction.js";
+import { ACCOUNTING_TRANSACTION_ATTEMPTS, withAccountingTransaction, withOperationAccountingTransaction } from "../services/accounting-transaction.js";
 import { computeObservedSpends, type SpendPolicy } from "../services/budget-exposure.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { registerBudgetEnforcementWork } from "../services/budget-enforcement-worker.js";
@@ -112,6 +112,114 @@ postgres("independent accounting and deferred budget decisions", () => {
     await flushBudgetEvaluationWork(db, f);
     expect((await db.select().from(companies).where(eq(companies.id, f.companyId)))[0].pauseReason).toBe("manual");
   });
+
+  /** Holds locks on another connection until released. */
+  async function holding(statements: ReturnType<typeof sql>[]) {
+    let release!: () => void, ready!: () => void;
+    const locked = new Promise<void>(resolve => { ready = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const done = db.transaction(async tx => { for (const statement of statements) await tx.execute(statement); ready(); await gate; });
+    await Promise.race([locked, done]);
+    return async () => { release(); await done; };
+  }
+  const agentPolicy = (companyId: string, agentId: string, amount: number) => budgetService(db).upsertPolicy(companyId,
+    { scopeType: "agent", scopeId: agentId, amount }, null);
+  const deactivate = (companyId: string) => db.update(budgetPolicies).set({ isActive: false }).where(eq(budgetPolicies.companyId, companyId));
+  async function held(agentId: string) {
+    const [agent] = await db.select({ holds: agents.lifecycleHolds }).from(agents).where(eq(agents.id, agentId));
+    return (agent!.holds as string[]).includes("budget");
+  }
+
+  // Evaluation held agent rows for minutes, for policies that were all inactive.
+  it("consumes inputs without an agent lock or a spend query when every policy is inactive", async () => {
+    const f = await fixture(1000);
+    await agentPolicy(f.companyId, f.agentId, 100);
+    await flushBudgetEvaluationWork(db, f);
+    await deactivate(f.companyId);
+    await costService(db).createEvent(f.companyId, charge(f.agentId, randomUUID(), 500));
+    // An agent lock would fail, and a read of the ledger would wait.
+    const release = await holding([sql`select id from agents where id = ${f.agentId} for update`,
+      sql`lock table cost_events in access exclusive mode`]);
+    try {
+      const work = flushBudgetEvaluationWork(db, f);
+      expect(await Promise.race([work, new Promise(resolve => setTimeout(resolve, 5000, "blocked"))])).toBe(1); // test-budget:allow-sleep: deadline that elapses only when the test fails
+    } finally { await release(); }
+    expect(await pending(f.companyId)).toHaveLength(0);
+    expect(await held(f.agentId)).toBe(false);
+  });
+
+  it("releases what a policy paused before it was switched off", async () => {
+    const f = await fixture(1000);
+    await agentPolicy(f.companyId, f.agentId, 100);
+    await costService(db).createEvent(f.companyId, charge(f.agentId, randomUUID(), 120));
+    await flushBudgetEvaluationWork(db, f);
+    expect(await held(f.agentId)).toBe(true);
+    await deactivate(f.companyId);
+    await costService(db).createEvent(f.companyId, charge(f.agentId, randomUUID(), 1));
+    expect(await flushBudgetEvaluationWork(db, f)).toBe(1);
+    expect(await held(f.agentId)).toBe(false);
+    expect(await db.select().from(budgetIncidents).where(and(eq(budgetIncidents.companyId, f.companyId), eq(budgetIncidents.status, "open")))).toEqual([]);
+  });
+
+  it("sums active policies before it locks their agents, and restarts when a policy changes meanwhile", async () => {
+    const f = await fixture(1000);
+    await agentPolicy(f.companyId, f.agentId, 100);
+    await flushBudgetEvaluationWork(db, f);
+    await costService(db).createEvent(f.companyId, charge(f.agentId, randomUUID(), 120));
+    const release = await holding([sql`lock table cost_events in access exclusive mode`]);
+    const work = flushBudgetEvaluationWork(db, f);
+    try {
+      await expect.poll(async () => (await db.execute(sql`select 1 from pg_locks where relation = 'cost_events'::regclass and not granted`)).length,
+        { timeout: 5000 }).toBeGreaterThan(0);
+      await db.transaction(tx => tx.select({ id: agents.id }).from(agents).where(eq(agents.id, f.agentId)).for("update", { noWait: true }));
+      // The waiting pass read the old limit; it must not pause the agent for it.
+      await db.update(budgetPolicies).set({ amount: 500 }).where(and(eq(budgetPolicies.companyId, f.companyId), eq(budgetPolicies.scopeType, "agent")));
+    } finally { await release(); }
+    expect(await work).toBe(1);
+    expect(await held(f.agentId)).toBe(false);
+    await costService(db).createEvent(f.companyId, charge(f.agentId, randomUUID(), 380));
+    await flushBudgetEvaluationWork(db, f);
+    expect(await held(f.agentId)).toBe(true);
+  });
+
+  // Any write to a locked row during an early sum restarts the pass. Without a
+  // fallback to locking first, regular writes postpone the hard stop forever.
+  it.each(["agent", "company"] as const)("applies a hard stop although the %s row is written during every unlocked sum", async scopeType => {
+    const f = await fixture(scopeType === "company" ? 100 : 1000);
+    if (scopeType === "agent") await agentPolicy(f.companyId, f.agentId, 100);
+    await flushBudgetEvaluationWork(db, f);
+    await costService(db).createEvent(f.companyId, charge(f.agentId, randomUUID(), 120));
+    const write = scopeType === "agent" ? sql`update agents set last_heartbeat_at = clock_timestamp() where id = ${f.agentId}`
+      : sql`update companies set issue_counter = issue_counter + 1 where id = ${f.companyId}`;
+    const waiting = (mode: string) => expect.poll(async () => (await db.execute(sql`select 1 from pg_locks
+      where relation = 'cost_events'::regclass and mode = ${mode} and not granted`)).length, { timeout: 5000 }).toBeGreaterThan(0);
+    const holdLedger = () => holding([sql`lock table cost_events in access exclusive mode`]);
+    let ledger = holdLedger();
+    await ledger;
+    const work = flushBudgetEvaluationWork(db, f);
+    let written = 0;
+    try {
+      for (; written < ACCOUNTING_TRANSACTION_ATTEMPTS; written++) {
+        await waiting("AccessShareLock"); // The pass is in its sum.
+        const refused = await db.transaction(async tx => { await tx.execute(sql`set local lock_timeout = '200ms'`); await tx.execute(write); })
+          .then(() => false, error => { expect(error.cause?.code ?? error.code).toBe("55P03"); return true; });
+        if (refused || written + 1 === ACCOUNTING_TRANSACTION_ATTEMPTS) break;
+        // Queue the next hold before releasing this one, so it stops the next sum too.
+        const next = holdLedger();
+        await waiting("AccessExclusiveLock");
+        await (await ledger)();
+        ledger = next;
+        await ledger;
+      }
+    } finally { await (await ledger)(); }
+    expect(await work).toBe(1);
+    expect(written).toBe(1);
+    expect(await pending(f.companyId)).toHaveLength(0);
+    if (scopeType === "agent") expect(await held(f.agentId)).toBe(true);
+    else expect((await db.select().from(companies).where(eq(companies.id, f.companyId)))[0].pauseReason).toBe("budget");
+    expect(await db.select().from(budgetIncidents).where(and(eq(budgetIncidents.companyId, f.companyId),
+      eq(budgetIncidents.thresholdType, "hard"), eq(budgetIncidents.status, "open")))).toHaveLength(1);
+  }, 30_000);
 
   it("does not apply another agent's unevaluated hard stop to a separately limited agent", async () => {
     const f = await fixture(0);

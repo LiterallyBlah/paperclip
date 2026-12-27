@@ -692,6 +692,17 @@ function isRoutineUuidInput(id: string): boolean {
   return /^(?:[0-9a-f]{4}-?){7}[0-9a-f]{4}$/i.test(value);
 }
 
+/** Runs dispatches of one routine in order. A waiting dispatch holds no
+ * database connection. */
+const routineDispatches = new Map<string, Promise<unknown>>();
+async function serializeRoutineDispatch<T>(routineId: string, work: () => Promise<T>): Promise<T> {
+  const previous = routineDispatches.get(routineId);
+  const current = previous ? previous.then(work, work) : work();
+  routineDispatches.set(routineId, current);
+  try { return await current; }
+  finally { if (routineDispatches.get(routineId) === current) routineDispatches.delete(routineId); }
+}
+
 export function routineService(
   db: Db,
   deps: {
@@ -1851,11 +1862,14 @@ export function routineService(
     const idempotentRunId = input.routineIdempotency && input.idempotencyKey
       ? routineScopedRunId(input.routine.id, input.source, input.idempotencyKey) : null;
     let reusedExistingRun = false;
-    const run = await db.transaction(async (tx) => {
+    // Set when the committed dispatch created an issue that still needs its run.
+    let dispatched: { issue: Awaited<ReturnType<typeof issueSvc.create>>; triggeredAt: Date; nextRunAt: Date | null | undefined;
+      lastEnqueuedAt: Date | null; wakeup: Omit<Parameters<typeof queueIssueAssignmentWakeup>[0], "heartbeat" | "issue"> } | null = null;
+    const dispatch = () => db.transaction(async (tx) => {
+      dispatched = null;
       const txDb = tx as unknown as Db;
-      await tx.execute(
-        sql`select id from ${routines} where ${routines.id} = ${input.routine.id} and ${routines.companyId} = ${input.routine.companyId} for update`,
-      );
+      const [lockedRoutine] = await tx.select({ lastEnqueuedAt: routines.lastEnqueuedAt }).from(routines)
+        .where(and(eq(routines.id, input.routine.id), eq(routines.companyId, input.routine.companyId))).for("update");
       const revisionActor = input.source !== "manual" && input.routine.latestRevisionId
         ? await tx.select({ agentId: routineRevisions.createdByAgentId, userId: routineRevisions.createdByUserId })
           .from(routineRevisions).where(and(eq(routineRevisions.companyId, input.routine.companyId),
@@ -1996,7 +2010,8 @@ export function routineService(
         }
 
         try {
-          createdIssue = await issueSvc.create(input.routine.companyId, {
+          // The savepoint keeps this transaction usable when the insert conflicts.
+          createdIssue = await tx.transaction(savepoint => issueSvc.create(input.routine.companyId, {
             projectId,
             projectWorkspaceId,
             goalId: input.routine.goalId,
@@ -2026,7 +2041,7 @@ export function routineService(
             executionWorkspaceId: input.executionWorkspaceId ?? null,
             executionWorkspacePreference: input.executionWorkspacePreference ?? null,
             executionWorkspaceSettings: input.executionWorkspaceSettings ?? null,
-          });
+          }, savepoint));
         } catch (error) {
           const isOpenExecutionConflict =
             !!error &&
@@ -2063,19 +2078,6 @@ export function routineService(
           return updated ?? createdRun;
         }
 
-        // Keep the dispatch lock until the issue is linked to a queued heartbeat run.
-        await queueIssueAssignmentWakeup({
-          heartbeat,
-          issue: createdIssue,
-          reason: "issue_assigned",
-          mutation: "create",
-          contextSource: "routine.dispatch",
-          responsibleUserId,
-          requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
-          requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
-          requestedByActorCompanyId: interactionActorCompanyId,
-          rethrowOnError: true,
-        });
         const updated = await finalizeRun(createdRun.id, {
           status: "issue_created",
           linkedIssueId: createdIssue.id,
@@ -2088,14 +2090,18 @@ export function routineService(
           issueId: createdIssue.id,
           nextRunAt,
         }, txDb);
+        dispatched = { issue: createdIssue, triggeredAt, nextRunAt, lastEnqueuedAt: lockedRoutine?.lastEnqueuedAt ?? null, wakeup: {
+          reason: "issue_assigned",
+          mutation: "create",
+          contextSource: "routine.dispatch",
+          responsibleUserId,
+          requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
+          requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
+          requestedByActorCompanyId: interactionActorCompanyId,
+          rethrowOnError: true,
+        } };
         return updated ?? createdRun;
       } catch (error) {
-        if (createdIssue) {
-          await notifyApprovalWork(txDb, createdIssue.companyId);
-          await notifyDecisionTargetIssueRemoval(txDb, createdIssue.id);
-          await notifyStatusCardIssueChange(txDb, createdIssue.companyId);
-          await txDb.delete(issues).where(eq(issues.id, createdIssue.id));
-        }
         const failureReason = error instanceof Error ? error.message : String(error);
         const failed = await finalizeRun(createdRun.id, {
           status: "failed",
@@ -2110,6 +2116,38 @@ export function routineService(
           nextRunAt,
         }, txDb);
         return failed ?? createdRun;
+      }
+    });
+    // The transaction holds the routine row and one connection, so the wakeup,
+    // which needs a connection of its own, runs after commit. The next dispatch
+    // of this routine waits here, without a connection, until the issue has its
+    // queued run or is removed; only then can it tell whether to coalesce. If the
+    // process stops in between, stranded-assignment recovery starts the issue.
+    const run = await serializeRoutineDispatch(input.routine.id, async () => {
+      const committed = await dispatch();
+      if (!dispatched) return committed;
+      const { issue, triggeredAt, nextRunAt, lastEnqueuedAt, wakeup } = dispatched;
+      try {
+        await queueIssueAssignmentWakeup({ heartbeat, issue, ...wakeup });
+        return committed;
+      } catch (error) {
+        return db.transaction(async (tx) => {
+          const txDb = tx as unknown as Db;
+          await tx.update(routines).set({ lastEnqueuedAt }).where(eq(routines.id, input.routine.id));
+          await notifyApprovalWork(txDb, issue.companyId);
+          await notifyDecisionTargetIssueRemoval(txDb, issue.id);
+          await notifyStatusCardIssueChange(txDb, issue.companyId);
+          await txDb.delete(issues).where(eq(issues.id, issue.id));
+          const failed = await finalizeRun(committed.id, {
+            status: "failed",
+            failureReason: error instanceof Error ? error.message : String(error),
+            linkedIssueId: null,
+            completedAt: new Date(),
+          }, txDb);
+          await updateRoutineTouchedState({ routineId: input.routine.id, triggerId: input.trigger?.id ?? null,
+            triggeredAt, status: "failed", nextRunAt }, txDb);
+          return failed ?? committed;
+        });
       }
     });
 
