@@ -150,9 +150,62 @@ export function parseRemoteRunProcessResult(stdout: string): RemoteRunProcessRes
   }
 }
 
-/** One pass over many runs asks an unreachable target only once. */
+/** One pass over many leases asks a target that refuses connections only once. */
 export type RemoteProcessPass = { unreachable: Set<string> };
 export const createRemoteProcessPass = (): RemoteProcessPass => ({ unreachable: new Set() });
+
+/** The ssh client's own exit code when it could not connect or lost the connection. */
+const SSH_TRANSPORT_FAILURE = 255;
+/** sshd refuses unauthenticated connections above 10 by default (MaxStartups). */
+const MAX_PARALLEL_CHECKS = 8;
+
+/**
+ * Runs the target checks of one recovery pass side by side. `rows()` gives every
+ * row once, then gives each row with a check again as soon as its own answer is
+ * known, so a slow target check does not delay the other runs.
+ */
+export function createRemoteCheckQueue<Row extends { run: { id: string } }, Answer>(
+  source: Row[],
+  onError: (runId: string, error: unknown) => void,
+) {
+  const answers = new Map<string, Answer>();
+  const waiting: Array<() => Promise<void>> = [];
+  const ready: Row[] = [];
+  let open = 0;
+  let wake = () => {};
+
+  function startNext() {
+    while (open < MAX_PARALLEL_CHECKS && waiting.length > 0) {
+      open += 1;
+      void waiting.shift()!().finally(() => { open -= 1; startNext(); wake(); });
+    }
+  }
+
+  return {
+    has: (runId: string) => answers.has(runId),
+    answer: (runId: string) => answers.get(runId) ?? null,
+    start(runId: string, check: () => Promise<Answer>) {
+      waiting.push(async () => {
+        try {
+          answers.set(runId, await check());
+          ready.push(...source.filter(row => row.run.id === runId));
+        } catch (error) {
+          // One failed check leaves only its own run for a later pass.
+          onError(runId, error);
+        }
+      });
+      startNext();
+    },
+    async *rows() {
+      yield* source;
+      while (open > 0 || ready.length > 0) {
+        const row = ready.shift();
+        if (row) yield row;
+        else await new Promise<void>(resolve => { wake = resolve; });
+      }
+    },
+  };
+}
 
 export function createRemoteRunProcesses(db: Db, command: RemoteRunProcessCommand = runSshCommand) {
   /** Find the run's processes on the lease's own target, and stop any that remain. */
@@ -182,11 +235,12 @@ export function createRemoteRunProcesses(db: Db, command: RemoteRunProcessComman
         `exec sh -c ${shellQuote(REMOTE_RUN_PROCESS_SCRIPT)} paperclip-run-process ${shellQuote(run.id)} ${maxAgeSec}`,
         { timeoutMs: COMMAND_TIMEOUT_MS });
       result = parseRemoteRunProcessResult(stdout);
-    } catch {
-      // The error text can hold connection details, so it is not kept.
+    } catch (error) {
+      // The error text can hold connection details, so it is not kept. A check
+      // that only ran out of time says nothing about the next one.
+      if ((error as { code?: unknown } | null)?.code === SSH_TRANSPORT_FAILURE) pass.unreachable.add(target);
       result = { state: "unconfirmed", reason: "unreachable" };
     }
-    if (result.state === "unconfirmed" && result.reason === "unreachable") pass.unreachable.add(target);
     return result;
   }
 
@@ -213,7 +267,7 @@ export function createRemoteRunProcesses(db: Db, command: RemoteRunProcessComman
      * `waiting`: ask again later. `hold`: the window ended; its lease now holds
      * every retry until `sweepPendingCleanupLeases` confirms the stop.
      */
-    async resolveDetachedRun(run: Run, pass: RemoteProcessPass, now = new Date()): Promise<
+    async resolveDetachedRun(run: Run, now = new Date()): Promise<
       { outcome: "gone"; stopped: boolean } | { outcome: "waiting"; reason: string } | { outcome: "hold"; reason: string } | null
     > {
       if (run.runtimeMode === "native") return null;
@@ -222,6 +276,7 @@ export function createRemoteRunProcesses(db: Db, command: RemoteRunProcessComman
         eq(environmentLeases.provider, "ssh"),
       )).orderBy(desc(environmentLeases.acquiredAt));
       if (leases.length === 0) return null;
+      const pass = createRemoteProcessPass();
       let stopped = false;
       let blocked: { lease: Lease; reason: string } | null = null;
       for (const lease of leases) {

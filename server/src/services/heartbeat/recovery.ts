@@ -57,7 +57,7 @@ import { preparingControllerOwnerStamp } from "../native-runtime/native-owner-st
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { readEnvironmentStopFailure, type PluginEnvironmentStopFailure } from "@paperclipai/plugin-sdk";
 import { isSshPendingCleanupLease, reconcileSshPendingCleanup, SSH_UNSUPPORTED_CLEANUP_OPERATION } from "../ssh-pending-cleanup-reconciliation.js";
-import { createRemoteProcessPass, createRemoteRunProcesses, REMOTE_PROCESS_CONFIRM_WINDOW_MS, type RemoteProcessPass, type RemoteRunProcessCommand } from "./remote-run-process.js";
+import { createRemoteCheckQueue, createRemoteProcessPass, createRemoteRunProcesses, REMOTE_PROCESS_CONFIRM_WINDOW_MS, type RemoteProcessPass, type RemoteRunProcessCommand } from "./remote-run-process.js";
 import { runUsedConversationAdapter } from "../conversation-continuation.js";
 import { legacyExecutionNeedsReconciliationWithEvidence, settleShutdownStoppedGatewayRun, terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
@@ -2828,10 +2828,14 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     );
 
     const reaped: string[] = [];
-    const remoteProcessPass = createRemoteProcessPass();
+    const remoteChecks = createRemoteCheckQueue<(typeof activeRuns)[number], Awaited<ReturnType<typeof remoteRunProcesses.resolveDetachedRun>>>(
+      activeRuns, (runId, error) => {
+        logger.warn({ err: error, runId }, "remote process check failed; a later pass retries");
+        scope.onDeferredDeadline?.(Date.now() + 30_000);
+      });
     const currentNativeController = await currentNativeControllerIdentity();
 
-    for (const {
+    for await (const {
       run,
       adapterType,
       nativeCoordinatorPhase,
@@ -2841,7 +2845,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       nativeControllerProcessStartedAt,
       nativeControllerLeaseExpiresAt,
       nativeWorkspaceFinalizationPending,
-    } of activeRuns) {
+    } of remoteChecks.rows()) {
       if (run.runtimeMode === "native" && readNativeStartupCleanup(run)) continue;
       if (run.runtimeMode === "legacy" && isRunHandedOffForShutdown(run.id)) continue;
       if (parseObject(run.contextSnapshot).nativeQuestionCancellation) continue;
@@ -3009,10 +3013,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
       // A pid from another process space says nothing about this host. Ask the
       // run's own SSH target instead. A server that is proven alive still owns
-      // its run, so its process is never stopped from here.
-      const remoteProcess = legacyProcessProof?.verdict === "unprovable" && legacyProcessProof.reason === "different_process_space"
-        && legacyControllerProof?.verdict !== "alive"
-        ? await remoteRunProcesses.resolveDetachedRun(run, remoteProcessPass) : null;
+      // its run, so its process is never stopped from here. The checks of all runs
+      // are open together; this run passes every guard above again with its answer.
+      const asksTarget = legacyProcessProof?.verdict === "unprovable" && legacyProcessProof.reason === "different_process_space"
+        && legacyControllerProof?.verdict !== "alive";
+      if (asksTarget && !remoteChecks.has(run.id)) {
+        remoteChecks.start(run.id, () => remoteRunProcesses.resolveDetachedRun(run));
+        continue;
+      }
+      const remoteProcess = asksTarget ? remoteChecks.answer(run.id) : null;
       const remoteProcessSettles = remoteProcess?.outcome === "gone" || remoteProcess?.outcome === "hold";
 
       const processPidAlive = nativeRun

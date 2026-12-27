@@ -425,6 +425,55 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
       expect(await findUnconfirmedRemoteRun(db, scope)).toBeNull();
     }, 60_000);
 
+    it("settles several runs on one target in one pass, without waiting for a slow or failed check", async () => {
+      const slow = await detachedRun(), down = await detachedRun(), first = await detachedRun(), second = await detachedRun();
+      const all = [slow, down, first, second];
+      for (const seeded of all) await pauseAgent(seeded.agentId);
+      let release = () => {};
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const probe = vi.fn<RemoteRunProcessCommand>(async (_config, command) => {
+        if (command.includes(slow.runId)) await held;
+        if (command.includes(down.runId)) throw Object.assign(new Error("connection refused"), { code: 255 });
+        return { stdout: `${RESULT} gone\n` };
+      });
+      const pass = sweeper(probe).reapOrphanedRuns();
+      try {
+        // The slow check is still open while the others settle.
+        await vi.waitFor(async () => {
+          expect((await readRun(first.runId)).status).toBe("failed");
+          expect((await readRun(second.runId)).status).toBe("failed");
+          expect((await lease(down.leaseId)).metadata?.[REMOTE_PROCESS_CHECK_KEY]).toMatchObject({ state: "waiting", reason: "unreachable" });
+        }, { timeout: 20_000, interval: 100 });
+        expect((await readRun(slow.runId)).status).toBe("running");
+      } finally {
+        release();
+      }
+      const { runIds } = await pass;
+      expect([...runIds].sort()).toEqual([slow.runId, first.runId, second.runId].sort());
+      expect((await readRun(slow.runId)).status).toBe("failed");
+      expect((await readRun(down.runId)).status).toBe("running");
+      for (const seeded of all) {
+        expect(probe.mock.calls.filter(([, command]) => command.includes(seeded.runId))).toHaveLength(1);
+      }
+    }, 60_000);
+
+    it.each([
+      ["a check that ran out of time does not skip the next lease", null, 2, "expired"],
+      ["a target that refuses connections is asked once per sweep", 255, 1, "pending_cleanup"],
+    ] as const)("%s", async (_label, code, calls, status) => {
+      const { companyId, agentId, environmentId } = await seed();
+      const ids: string[] = [];
+      for (let index = 0; index < 2; index += 1) {
+        const runId = await insertRun({ companyId, agentId, status: "cancelled", exitCode: null });
+        ids.push(await insertLease({ companyId, agentId, environmentId, runId }));
+      }
+      const probe = answer("gone").mockRejectedValueOnce(Object.assign(new Error("failed"), { code }));
+      await sweeper(probe).sweepPendingCleanupLeases({ backoffMs: 0 });
+      expect(probe).toHaveBeenCalledTimes(calls);
+      const statuses = [(await lease(ids[0]!)).status, (await lease(ids[1]!)).status].sort();
+      expect(statuses).toEqual([status, "pending_cleanup"].sort());
+    });
+
     it("does not ask a target that is no longer the one the run used", async () => {
       const seeded = await detachedRun();
       await db.update(environments).set({ config: { host: "other.invalid", port: 22, username: "agent", remoteWorkspacePath: "/srv/work" } })
