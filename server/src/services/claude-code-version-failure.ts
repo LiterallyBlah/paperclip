@@ -5,6 +5,7 @@ import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { parseObject } from "../adapters/utils.js";
 import { mergeExecutionEnv, readRoutineExecutionEnvironments } from "./execution-environment-bindings.js";
+import { assigneeAdapterOverridesForAgent } from "./assignee-adapter-overrides.js";
 import {
   buildExecutionWorkspaceAdapterConfig,
   parseIssueAssigneeAdapterOverrides,
@@ -89,7 +90,7 @@ export async function claudeCodeRetryBlocks(db: Db, companyId: string, candidate
   if (!failed.size) return blocked;
   const sourceProject = alias(projects, "claude_workspace_source_project");
   const rows = await db.select({
-    issueId: issues.id, agentId: agents.id, adapterConfig: agents.adapterConfig, overrides: issues.assigneeAdapterOverrides,
+    issueId: issues.id, agentId: agents.id, adapterConfig: agents.adapterConfig, overrides: issues.assigneeAdapterOverrides, executionState: issues.executionState,
     defaultEnvironmentId: agents.defaultEnvironmentId, permissions: agents.permissions, runtimeConfig: agents.runtimeConfig,
     originKind: issues.originKind, originId: issues.originId, originRunId: issues.originRunId,
     executionPolicy: issues.executionPolicy, workspaceSettings: issues.executionWorkspaceSettings,
@@ -149,7 +150,11 @@ export async function claudeCodeRetryBlocks(db: Db, companyId: string, candidate
     const config = buildExecutionWorkspaceAdapterConfig({
       agentConfig: parseObject(row.adapterConfig),
       adapterConfigOverrides: parseIssueAssigneeAdapterOverrides(
-        failure.pendingOverrides === undefined ? row.overrides : failure.pendingOverrides,
+        assigneeAdapterOverridesForAgent(row.agentId, {
+          assigneeAgentId: row.agentId,
+          assigneeAdapterOverrides: failure.pendingOverrides === undefined ? row.overrides : failure.pendingOverrides,
+          executionState: row.executionState,
+        }),
       )?.adapterConfig,
       projectPolicy: null, issueSettings: null, mode: "agent_default", legacyUseProjectWorkspace: null,
     });

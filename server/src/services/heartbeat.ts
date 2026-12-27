@@ -334,6 +334,7 @@ import {
 import { retainManagedClaudeTranscripts } from "./managed-claude-transcripts.js";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection } from "@paperclipai/shared";
 import { aiConnectionRouterService, AiConnectionModelUnavailable, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
+import { assigneeAdapterOverridesForAgent } from "./assignee-adapter-overrides.js";
 import { resolveRunAiConnection, withRunAiConnection, type RunAiConnectionResolution } from "./task-ai-connection-pin.js";
 import {
   getExecutionBlocker,
@@ -2317,7 +2318,7 @@ export function heartbeatService(
       // agent's binding below (provider-limit holds, pool routing, account
       // selection, session fingerprints) sees the effective binding.
       const dispatchPinTask = dispatchIssueId
-        ? await db.select({ assigneeAgentId: issues.assigneeAgentId, assigneeAdapterOverrides: issues.assigneeAdapterOverrides })
+        ? await db.select({ assigneeAgentId: issues.assigneeAgentId, assigneeAdapterOverrides: issues.assigneeAdapterOverrides, executionState: issues.executionState })
           .from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, dispatchIssueId))).then(rows => rows[0] ?? null)
         : null;
       let runAiConnection: RunAiConnectionResolution = await resolveRunAiConnection(db, {
@@ -2577,7 +2578,7 @@ export function heartbeatService(
       let issueAssigneeOverrides =
         issueContext && issueContext.assigneeAgentId === agent.id
           ? parseIssueAssigneeAdapterOverrides(
-              issueContext.assigneeAdapterOverrides,
+              assigneeAdapterOverridesForAgent(agent.id, issueContext),
             )
           : null;
       const experimentalInstanceSettings =

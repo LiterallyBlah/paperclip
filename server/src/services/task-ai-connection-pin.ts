@@ -1,6 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { aiConnectionPools, toolConnections, type Db } from "@paperclipai/db";
 import { aiRuntimeConnectionBindingSchema, type AiRuntimeConnectionBinding } from "@paperclipai/shared";
+import { assigneeAdapterOverridesForAgent } from "./assignee-adapter-overrides.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { readAiConnectionConfigurationFailure } from "../lib/ai-connection-configuration-failure.js";
 
@@ -116,12 +117,12 @@ export async function checkTaskAiConnectionPin(db: Db, input: {
  */
 export async function resolveRunAiConnection(db: Db, input: {
   agent: RunAgent;
-  issue: PinTask;
+  issue: (NonNullable<PinTask> & { executionState: unknown }) | null | undefined;
   responsibleUserId: string | null;
 }): Promise<RunAiConnectionResolution> {
   const selected = selectRunAiConnectionBinding({ agentId: input.agent.id, agentRuntimeConfig: input.agent.runtimeConfig, issue: input.issue });
   if (selected.source !== "task_pin" || !selected.pin) return selected;
-  const adapterConfig = { ...record(input.agent.adapterConfig), ...record(record(input.issue?.assigneeAdapterOverrides).adapterConfig) };
+  const adapterConfig = { ...record(input.agent.adapterConfig), ...record(record(assigneeAdapterOverridesForAgent(input.agent.id, input.issue)).adapterConfig) };
   const problem = await checkTaskAiConnectionPin(db, {
     agent: input.agent, adapterConfig, responsibleUserId: input.responsibleUserId, binding: selected.pin,
   });
