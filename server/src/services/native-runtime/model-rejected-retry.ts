@@ -1,5 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { assigneeAdapterOverridesForAgent } from "../assignee-adapter-overrides.js";
 import { parseIssueAssigneeAdapterOverrides } from "../execution-workspace-policy.js";
 import { projectPaperclipRunnerTaskConfig, resolvePaperclipRunnerProviderProfile } from "./provider-profile.js";
 
@@ -36,7 +37,7 @@ function effectiveModel(agentConfig: Record<string, unknown>, overrideConfig: Re
 export async function rejectedModelRetryRefusal(db: Pick<Db, "select">, input: {
   failedRun: { id: string; status: string; errorCode: string | null; runtimeMode?: string | null };
   agent: { id: string; companyId: string; name: string; adapterConfig: unknown };
-  issue: { id: string; assigneeAgentId: string | null; assigneeAdapterOverrides: unknown } | null;
+  issue: { id: string; assigneeAgentId: string | null; assigneeAdapterOverrides: unknown; executionState: unknown } | null;
 }): Promise<RejectedModelRetryRefusal | null> {
   const { agent, issue, failedRun } = input;
   if (failedRun.runtimeMode !== "native" || failedRun.status !== "failed" || failedRun.errorCode !== "native_provider_model_rejected") return null;
@@ -47,7 +48,7 @@ export async function rejectedModelRetryRefusal(db: Pick<Db, "select">, input: {
     eq(heartbeatRuns.errorCode, "native_provider_model_rejected")));
   const rejectedModel = modelOf({ model: failed?.rejectedModel });
   if (!rejectedModel) return null;
-  const overrideConfig = issue?.assigneeAgentId === agent.id ? parseIssueAssigneeAdapterOverrides(issue.assigneeAdapterOverrides)?.adapterConfig ?? null : null;
+  const overrideConfig = parseIssueAssigneeAdapterOverrides(assigneeAdapterOverridesForAgent(agent.id, issue))?.adapterConfig ?? null;
   const override = modelOf(overrideConfig);
   const configured = effectiveModel(record(agent.adapterConfig), record(overrideConfig), agent.companyId);
   if (configured !== rejectedModel) return null;
