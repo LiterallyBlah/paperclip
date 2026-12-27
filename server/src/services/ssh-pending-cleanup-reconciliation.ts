@@ -1,6 +1,10 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
-import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { hasBoundRemoteStopReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 
 /**
  * SSH pending-cleanup reconciliation.
@@ -17,6 +21,8 @@ import { remoteTerminationReceipt } from "./remote-execution-termination.js";
  * Accepted evidence, both bound to the same company, run, lease and execution:
  * - `remote_termination_receipt`: a `paperclip.remote-termination.v1` receipt
  *   already on the lease for this company/run/lease/provider/provider lease.
+ *   The cleanup sweep obtains one for a finished run by asking the target
+ *   (heartbeat/remote-run-process.ts), also when the run was cancelled.
  * - `observed_remote_exit`: the run row records an exit the adapter observed
  *   from the remote command: status `succeeded`/`failed`, integer exit code
  *   0-254 (255 is the ssh client's own transport failure), no signal, and a
@@ -27,6 +33,9 @@ import { remoteTerminationReceipt } from "./remote-execution-termination.js";
  * cancelled/timed-out run or a disconnected ssh client (exit 255) is not
  * evidence. Cancelled SSH runs still need an exact termination receipt in the
  * lifecycle stop gate; this module does not relax that rule.
+ *
+ * Settlement frees the task like any lease release: the same transaction makes
+ * the wakes that waited for this lease due, for example the next reviewer's.
  *
  * Settlement is a single fenced write: the cleanup attempt id, status, provider,
  * provider lease, run, acquisition time, any receipt, and the run's exit facts
@@ -42,7 +51,7 @@ const SCHEMA = "paperclip.ssh-cleanup-reconciliation.v1";
 export const SSH_UNSUPPORTED_CLEANUP_OPERATION = "ssh_remote_execution_stop";
 const EXIT_OBSERVED_RUN_STATUSES = ["succeeded", "failed"] as const;
 
-type Lease = Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "heartbeatRunId" | "status"
+type Lease = Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "environmentId" | "heartbeatRunId" | "status"
   | "provider" | "providerLeaseId" | "acquiredAt" | "releasedAt" | "failureReason" | "metadata"> & {
   cleanupStatus: string | null;
 };
@@ -160,6 +169,26 @@ export async function sshExecutionExitEvidence(db: Db, lease: Lease, now = new D
   };
 }
 
+/** Failure reason of a lease that waits for its target to confirm a stop. */
+export const SSH_STOP_UNCONFIRMED_FAILURE_REASON = "ssh_remote_stop_unconfirmed";
+
+/**
+ * Paperclip stopped this run after its remote command had started: a cancel, a
+ * timeout, or a planned server shutdown (`interrupted`). That ended
+ * the local ssh client. It does not prove that the processes on the target
+ * ended, so the lease must keep the task until the target confirms it.
+ */
+export async function sshStopNeedsConfirmation(db: Db, lease: Lease): Promise<boolean> {
+  if (lease.provider !== "ssh" || !lease.heartbeatRunId || !lease.providerLeaseId || !lease.environmentId
+    || hasBoundRemoteStopReceipt(lease)) return false;
+  const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId),
+    eq(heartbeatRuns.runtimeMode, "legacy"), inArray(heartbeatRuns.status, ["cancelled", "timed_out", "interrupted"]),
+    or(isNotNull(heartbeatRuns.processStartedAt), isNotNull(heartbeatRuns.processPid)),
+  ));
+  return Boolean(run);
+}
+
 function boundRecordedExit(lease: Lease) {
   const value = lease.metadata?.[SSH_EXECUTION_EXIT_KEY] as Record<string, unknown> | undefined;
   if (!value || value.schema !== EXIT_SCHEMA || value.companyId !== lease.companyId
@@ -213,22 +242,34 @@ export async function reconcileSshPendingCleanup(
     evidence: Record<string, unknown>,
     conditions: ReturnType<typeof sql>[],
   ): Promise<SshCleanupReconciliation> => {
-    const [row] = await db.update(environmentLeases).set({
-      status: "expired",
-      cleanupStatus: "success",
-      failureReason: "ssh_cleanup_reconciled",
-      releasedAt: sql`coalesce(${environmentLeases.releasedAt}, ${now.toISOString()}::timestamptz)`,
-      lastUsedAt: now,
-      updatedAt: now,
-      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
-        [SSH_CLEANUP_RECONCILIATION_KEY]: {
-          schema: SCHEMA, state: "settled", source, evidence: { ...evidenceBase, ...evidence },
-          prior: priorCleanupState(lease), attemptId: options.attemptId, settledAt: now.toISOString(),
-        },
-        pendingCleanupInFlight: false,
-        pendingCleanupLeaseExpiresAtMs: 0,
-      })}::jsonb`,
-    }).where(and(...fence(lease, options.attemptId), ...conditions)).returning();
+    const condition = and(...fence(lease, options.attemptId), ...conditions);
+    const row = await db.transaction(async tx => {
+      const [held] = await tx.select({ issueId: environmentLeases.issueId }).from(environmentLeases)
+        .where(condition).for("update");
+      if (!held) return null;
+      const scope = { companyId: lease.companyId, runId: lease.heartbeatRunId! };
+      await notifyEnvironmentCleanup(tx, { ...scope, leaseId: lease.id });
+      await notifyChatInboundWakeNotices(tx, { ...scope, issueId: held.issueId ?? undefined });
+      await notifyDeferredExecutionWork(tx, { companyId: lease.companyId });
+      await promoteDeferredWorkIntents(tx, { ...scope, trigger: "lock_released", issueId: held.issueId });
+      const [settled] = await tx.update(environmentLeases).set({
+        status: "expired",
+        cleanupStatus: "success",
+        failureReason: "ssh_cleanup_reconciled",
+        releasedAt: sql`coalesce(${environmentLeases.releasedAt}, ${now.toISOString()}::timestamptz)`,
+        lastUsedAt: now,
+        updatedAt: now,
+        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+          [SSH_CLEANUP_RECONCILIATION_KEY]: {
+            schema: SCHEMA, state: "settled", source, evidence: { ...evidenceBase, ...evidence },
+            prior: priorCleanupState(lease), attemptId: options.attemptId, settledAt: now.toISOString(),
+          },
+          pendingCleanupInFlight: false,
+          pendingCleanupLeaseExpiresAtMs: 0,
+        })}::jsonb`,
+      }).where(condition).returning();
+      return settled ?? null;
+    });
     return row ? { outcome: "settled", source, lease: row } : { outcome: "lost_attempt" };
   };
 

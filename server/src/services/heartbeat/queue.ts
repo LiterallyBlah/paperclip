@@ -64,6 +64,7 @@ import { ONBOARDING_CHAT_GREETING_REASON } from "../onboarding-chat-prompt.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup, replaySourceRunIds } from "../execution-blocker.js";
+import { findUnconfirmedRemoteRun } from "./remote-run-process.js";
 import { nativeManualAdmissionHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
 import { validateNativeWorkspaceReconstruction } from "../native-runtime/native-workspace-reconstruction.js";
@@ -1558,6 +1559,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           return declined("predecessor_cleanup_pending", previousRunId);
         }
       }
+      // The old process on an SSH target is not confirmed gone. Every new run on
+      // this task waits, also one that replaces no run or a fresh continuation.
+      const unconfirmedRunId = await findUnconfirmedRemoteRun(tx, { companyId: run.companyId, issueId: issueId ?? null, retryOfRunId: run.retryOfRunId });
+      if (unconfirmedRunId && unconfirmedRunId !== run.id) return declined("remote_process_unconfirmed", unconfirmedRunId);
       // A non-owner card run holds no task lock, so the lock cannot keep the same
       // agent from running twice on this task. The issue row lock serialises this read.
       if (issueId) {

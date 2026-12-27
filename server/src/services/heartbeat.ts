@@ -132,6 +132,7 @@ import {
   isProcessAlive,
   createHeartbeatRecovery,
 } from "./heartbeat/recovery.js";
+import type { RemoteRunProcessCommand } from "./heartbeat/remote-run-process.js";
 import {
   failedPreparationOwnsBoundedRetry,
   failedRunRetryBudgetSpent,
@@ -842,6 +843,8 @@ export interface HeartbeatServiceOptions {
   }) => Promise<void>;
   pluginWorkerManager?: PluginWorkerManager;
   environmentRuntime?: HeartbeatEnvironmentRuntime;
+  /** Test seam: runs the remote process check instead of connecting over SSH. */
+  remoteRunProcessCommand?: RemoteRunProcessCommand;
   runtimeEnv?: Record<string, string | undefined>;
   /**
    * Provider-boundary seam for persisted native-run recovery tests. Keeping
@@ -1156,6 +1159,7 @@ export function heartbeatService(
     registerNativeWorkspaceFinalizationWork,
     registerNativeEnvironmentSettlementWork,
   } = createHeartbeatRecovery(db, {
+    remoteRunProcessCommand: options.remoteRunProcessCommand,
     pluginWorkerManager: options.pluginWorkerManager,
     enterShutdown: () => { shutdownInProgress = true; },
     scheduleBoundedRetryForRun,
