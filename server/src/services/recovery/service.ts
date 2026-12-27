@@ -25,6 +25,7 @@ import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
+import { readLatestRecoveryActionRun } from "./recovery-action-run.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
@@ -3889,23 +3890,6 @@ export function recoveryService(
     return scheduledRun;
   }
 
-  async function latestRecoveryActionRun(
-    action: typeof issueRecoveryActions.$inferSelect,
-  ) {
-    return db
-      .select()
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, action.companyId),
-          sql`${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' = ${action.id}`,
-        ),
-      )
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-  }
-
   async function sourceHasNewPathOutsideRecoveryAction(
     action: typeof issueRecoveryActions.$inferSelect,
   ) {
@@ -3965,7 +3949,7 @@ export function recoveryService(
     if (!isCoordinatorRoutedRecoveryAction(action) || !action.ownerAgentId) return null;
     const routing = readRecoveryOwnerRouting(action.evidence);
     if (routing?.coordinator !== "assigned") return null;
-    const latest = await latestRecoveryActionRun(action);
+    const latest = await readLatestRecoveryActionRun(db, action);
     if (
       latest &&
       latest.agentId === action.ownerAgentId &&
@@ -4381,7 +4365,7 @@ export function recoveryService(
           continue;
         }
 
-        const latestRun = await latestRecoveryActionRun(action);
+        const latestRun = await readLatestRecoveryActionRun(db, action);
         const persistedAttempt = Math.max(
           action.attemptCount,
           Math.max(
