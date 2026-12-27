@@ -1901,6 +1901,36 @@ export async function syncDirectoryToSsh(input: {
   }
 }
 
+/**
+ * Give the owner full access to `dir` and every real directory below it.
+ * Symbolic links are never followed: the tree was written by a remote machine,
+ * and a link can point anywhere on this one.
+ */
+async function makeDirectoriesRemovable(dir: string): Promise<void> {
+  const stats = await fs.lstat(dir);
+  if (!stats.isDirectory()) return;
+  if ((stats.mode & 0o700) !== 0o700) await fs.chmod(dir, (stats.mode & 0o777) | 0o700);
+  for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) await makeDirectoriesRemovable(path.join(dir, entry.name));
+  }
+}
+
+/**
+ * Remove a sync-back staging folder. Its contents can include directories
+ * without write permission (Go module caches), which `fs.rm` cannot empty.
+ * A failure is logged and never fails the run.
+ */
+async function removeSyncBackStagingDir(stagingDir: string): Promise<void> {
+  // If this fails part-way, the removal below reports what is left.
+  await makeDirectoriesRemovable(stagingDir).catch(() => undefined);
+  try {
+    await fs.rm(stagingDir, { recursive: true, force: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "unknown";
+    console.warn(`[paperclip] Could not remove SSH sync-back folder ${stagingDir} (${code}); continuing.`);
+  }
+}
+
 export async function syncDirectoryFromSsh(input: {
   spec: SshRemoteExecutionSpec;
   remoteDir: string;
@@ -2020,7 +2050,7 @@ export async function syncDirectoryFromSsh(input: {
     await progress?.fail();
     throw error;
   } finally {
-    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+    await removeSyncBackStagingDir(stagingDir);
     await auth.cleanup();
   }
 }
@@ -2205,7 +2235,7 @@ async function restoreWorkspaceRootFromSsh(input: {
           maxBuffer: 16 * 1024,
         }).catch(() => undefined);
       }
-      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+      await removeSyncBackStagingDir(stagingDir);
     }
     return;
   }
