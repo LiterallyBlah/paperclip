@@ -145,6 +145,7 @@ import {
   closeLivenessDb,
   closeCheckpointDb,
   closeFileStorageDb,
+  reportLongTransactions,
   embeddedPostgresPasswordUri,
   embeddedPostgresPassword,
   closeDedicatedDbConnections,
@@ -791,6 +792,7 @@ async function startServerWithDatabaseTeardown(
   };
   startupDatabase.close = closeDatabaseClients;
   installRunIntakeStallWatch(db);
+  reportLongTransactions((report) => logger.warn(report, "database transaction open for a long time"));
   startupTimeline.mark("database");
   setSentryRunLinkResolver(createSentryRunLinkResolver(db));
   await migrateCloudConfiguration(db as any);

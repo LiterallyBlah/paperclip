@@ -200,10 +200,18 @@ pool settings):
 | Source | Connections |
 | --- | --- |
 | Main pool | `DATABASE_POOL_MAX` (driver default 10) |
-| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2 | 9 |
+| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2, background reader 3 | 12 |
 | Notification listeners: plugin lifecycle 1, deployment notifications 1 | 2 |
 | Dedicated clients: 2 x `DATABASE_DEDICATED_CONNECTION_MAX` in use (one nested client per holder) + 4 idle | 52 with the default limit |
-| Total with defaults | 73 |
+| Total with defaults | 76 |
+
+The background reader pool serves reads of run history that a later pass repeats
+(cost accounting, accounting integrity and pinned skill versions). When the main
+pool has a statement timeout, this pool cancels a statement after 60 seconds.
+
+The server logs one warning, `database transaction open for a long time`, for
+each of its transactions that is still open after 60 seconds. The line has the
+application name, age, state and parameterized query text, never bound values.
 
 A separate `DATABASE_MIGRATION_URL` adds a second owner with its own pools.
 Admission over the limit after the wait bound can exceed this total.

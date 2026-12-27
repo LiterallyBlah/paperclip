@@ -8,6 +8,7 @@ import {
   SERVER_DATABASE_SESSION_GUARDS,
   withDedicatedDbConnection,
 } from "./client.js";
+import { reportLongTransactions, type LongTransactionReport } from "./long-transaction-log.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   getEmbeddedPostgresTestSupport,
@@ -112,4 +113,49 @@ describe.skipIf(!support.supported)("database session guards on a real PostgreSQ
       await control.end({ timeout: 1 });
     }
   }, 20_000);
+
+  it("reports a transaction that stays open once, with its state and query text but no values", async () => {
+    const db = createDb(database.connectionString, { maxConnections: 2, applicationName: "long-tx-test" });
+    const reports: LongTransactionReport[] = [];
+    const stop = reportLongTransactions(report => reports.push(report), 100);
+    try {
+      await db.transaction(async tx => {
+        await tx.execute(sql`select ${"secret-value"}::text as idle_probe`);
+        // Work on another pool connection leaves this transaction idle.
+        await db.execute(sql`select pg_sleep(0.3)`);
+      });
+      await db.transaction(async tx => {
+        await tx.transaction(async nested => { await nested.execute(sql`select pg_sleep(${0.3})`); });
+      });
+      await db.transaction(async tx => { await tx.execute(sql`select 1`); });
+      await new Promise(resolve => setTimeout(resolve, 150));
+    } finally {
+      stop();
+      await db.$client.end({ timeout: 1 });
+    }
+    expect(reports).toEqual([
+      { applicationName: "long-tx-test", ageMs: expect.any(Number), state: "idle in transaction", query: "select $1::text as idle_probe" },
+      { applicationName: "long-tx-test", ageMs: expect.any(Number), state: "active", query: "select pg_sleep($1)" },
+    ]);
+    expect(reports.every(report => report.ageMs >= 95)).toBe(true);
+  });
+
+  it("finds rows that reference a deleted gateway token through an index", async () => {
+    const db = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const references = await db.execute<{ child: string }>(sql`
+        select conrelid::regclass::text as child from pg_constraint
+        where contype = 'f' and confrelid = 'tool_mcp_gateway_tokens'::regclass order by 1`);
+      expect(references.map(row => row.child)).toEqual(
+        ["tool_access_audit_events", "tool_call_events", "tool_gateway_sessions", "tool_invocations"]);
+      // The planner prefers a scan of an empty table; ask what it can use for the
+      // statement that the foreign key runs.
+      await db.execute(sql`set enable_seqscan = off`);
+      for (const { child } of references) {
+        const plan = await db.execute<{ "QUERY PLAN": string }>(sql.raw(
+          `explain update only ${child} set gateway_token_id = null where '${"0".repeat(8)}-0000-4000-8000-000000000000'::uuid operator(pg_catalog.=) gateway_token_id`));
+        expect(plan.map(row => row["QUERY PLAN"]).join("\n")).toMatch(/gateway_token_idx/);
+      }
+    } finally { await db.$client.end({ timeout: 1 }); }
+  });
 });

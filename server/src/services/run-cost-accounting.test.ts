@@ -341,6 +341,28 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(transaction).not.toHaveBeenCalled();
   });
 
+  // The pending scan runs on the background pool, whose statements time out.
+  it("keeps a run pending when the scan times out and settles it on the next pass", async () => {
+    const { runId } = await seed();
+    const guarded = createDb(database.connectionString, { maxConnections: 2, statementTimeoutMs: 300 });
+    const reconcile = createCostAccountingReconciler(guarded);
+    let release!: () => void, locked!: () => void;
+    const ready = new Promise<void>(resolve => { locked = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const holding = db.transaction(async tx => { await tx.execute(sql`lock table heartbeat_runs in access exclusive mode`); locked(); await gate; });
+    try {
+      await Promise.race([ready, holding]);
+      await expect(readCostAccountingWork(guarded, Date.now(), directory)).rejects.toMatchObject({ cause: { code: "57014" } });
+      await expect(reconcile()).rejects.toMatchObject({ cause: { code: "57014" } });
+      release(); await holding;
+      expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, runId))).toHaveLength(0);
+      expect((await readCostAccountingWork(guarded, Date.now(), directory)).pending).toBe(true);
+      await reconcile();
+      expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, runId))).toHaveLength(1);
+      expect((await readCostAccountingWork(guarded, Date.now(), directory)).pending).toBe(false);
+    } finally { release(); await holding; await guarded.$client.end({ timeout: 1 }); }
+  });
+
   it("settles once without delivering cancellation in the caller", async () => {
     const { companyId, runId } = await seed();
     const cancelWorkForScope = vi.fn(async () => { throw new Error("Cancellation must be asynchronous"); });

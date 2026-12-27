@@ -25,6 +25,8 @@ export {
   closeCheckpointDb,
   fileStorageDb,
   closeFileStorageDb,
+  backgroundReaderDb,
+  BACKGROUND_READER_STATEMENT_TIMEOUT_MS,
   closeRegisteredClients,
   getPostgresDataDirectory,
   ensurePostgresDatabase,
@@ -79,3 +81,4 @@ export * from "./schema/index.js";
 export { databaseWorkScopeKey, primeDatabaseWorkTransactionId, signalDatabaseWork, subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork } from "./work-signals.js";
 export { withDatabaseOperation } from "./response-capture.js";
 export { databaseStatementCount } from "./statement-count.js";
+export { LONG_TRANSACTION_REPORT_MS, reportLongTransactions, type LongTransactionReport } from "./long-transaction-log.js";

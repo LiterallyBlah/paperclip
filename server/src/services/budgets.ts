@@ -760,7 +760,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
   }
 
   async function reconcileScope(companyId: string, scopeType: BudgetScopeType, scopeId: string,
-    prepared?: { scope: ScopeRecord; policies: PolicyRow[]; observations: ObservedSpend[] }) {
+    prepared?: { scope: ScopeRecord; policies: PolicyRow[]; observations: Array<ObservedSpend | undefined> }) {
     const scope = prepared?.scope ?? await resolveScopeRecord(db, scopeType, scopeId);
     if (scope.companyId !== companyId) throw notFound("Budget scope not found");
     const policies = prepared?.policies ?? await db.select().from(budgetPolicies).where(and(
@@ -770,7 +770,8 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     const title = scopeType === "company" ? "Company" : scopeType === "agent" ? "Agent" : "Project";
     const cause: InvocationBlockCause = scopeType === "company" && scope.paused ? "company_paused" : "budget_exhausted";
     for (const [index, policy] of policies.entries()) {
-      const observed = observations[index];
+      // An inactive policy may have no observation: neither check below reads it.
+      const observed = observations[index]!;
       if (hardStopReached(policy, observed)) {
         await createIncidentIfNeeded(policy, "hard", observed);
         await pauseAndCancelScopeForBudget(
@@ -1490,15 +1491,17 @@ export async function hasPendingBudgetEnforcement(db: Db): Promise<boolean> {
 
 /** Policy-only coordination, off the financial path. RR detects a policy edit
  * or newer evaluator after this snapshot; every pass advances its publication
- * fence even when no threshold transition is needed. */
-async function fenceBudgetPolicies(tx: Db, companyId: string, extra?: { scopeType: string; scopeId: string }) {
+ * fence even when no threshold transition is needed. `scopesOf` limits the
+ * resource locks to the policies whose scope this pass may change. */
+async function fenceBudgetPolicies(tx: Db, companyId: string, extra?: { scopeType: string; scopeId: string },
+  scopesOf?: ReadonlySet<string>) {
   const policies = await tx.select().from(budgetPolicies).where(eq(budgetPolicies.companyId, companyId))
     .orderBy(budgetPolicies.id).for("update");
   // Existing control/configuration writers own their resource before changing
   // policies. Never wait for those resources while holding the policy fence:
   // relinquish this transaction so the control writer can finish. These locks
   // are only for aggregate publication, never receipt or settlement commits.
-  const scopes = [...policies, ...(extra ? [extra] : [])];
+  const scopes = [...policies.filter(policy => !scopesOf || scopesOf.has(policy.id)), ...(extra ? [extra] : [])];
   try {
     for (const [table, scopeType] of [[companies, "company"], [agents, "agent"], [projects, "project"]] as const) {
       const ids = [...new Set(scopes.filter(scope => scope.scopeType === scopeType).map(scope => scope.scopeId))].sort();
@@ -1538,8 +1541,12 @@ export async function flushBudgetEvaluationWorkPage(db: Db, options: { companyId
         if (!inputs.length) return 0;
         const agents = new Set(inputs.map(input => input.agentId));
         const projects = new Set(inputs.map(input => input.projectId));
-        const policies = (await fenceBudgetPolicies(tx, companyId)).filter(policy => policy.scopeType === "company"
-          || (policy.scopeType === "agent" ? agents : projects).has(policy.scopeId));
+        // An inactive policy matters only while its scope still has a budget pause
+        // or it has an open incident to release.
+        const policies = (await tx.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, companyId),
+          or(eq(budgetPolicies.isActive, true), budgetOwnedScope, openIncidentScope))).orderBy(budgetPolicies.id))
+          .filter(policy => policy.scopeType === "company"
+            || (policy.scopeType === "agent" ? agents : projects).has(policy.scopeId));
         const existing: PolicyRow[] = [];
         const scopes = new Map<string, ScopeRecord>();
         for (const policy of policies) {
@@ -1553,11 +1560,17 @@ export async function flushBudgetEvaluationWorkPage(db: Db, options: { companyId
             // the company policy, without resurrecting the deleted scope.
           }
         }
-        const observations = await computeObservedSpends(tx, existing, now);
+        // Sum before taking any lock. This transaction reads one snapshot, so the
+        // totals are the same after the fence, and a policy or scope that changed
+        // since that snapshot makes the fence fail with 40001 and restarts the pass.
+        const active = existing.filter(policy => policy.isActive);
+        const observations = await computeObservedSpends(tx, active, now);
+        const observedByPolicy = new Map(active.map((policy, index) => [policy.id, observations[index]]));
+        await fenceBudgetPolicies(tx, companyId, undefined, new Set(existing.map(policy => policy.id)));
         const service = budgetServiceInTransaction(tx, publications, { evaluate: true, now });
-        await service.evaluateAffectedScopes(companyId, null, null, { policies: existing, observations });
+        await service.evaluateAffectedScopes(companyId, null, null, { policies: active, observations });
         for (const [key, scope] of scopes) {
-          const scoped = existing.map((policy, index) => ({ policy, observed: observations[index] }))
+          const scoped = existing.map(policy => ({ policy, observed: observedByPolicy.get(policy.id) }))
             .filter(({ policy }) => `${policy.scopeType}:${policy.scopeId}` === key);
           if (!scoped.length) continue;
           await service.reconcileScope(companyId, scoped[0].policy.scopeType as BudgetScopeType, scoped[0].policy.scopeId,

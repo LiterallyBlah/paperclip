@@ -195,6 +195,21 @@ describe("budget accounting delivery", () => {
     expect(work.accounting).toHaveBeenCalledTimes(3);
   });
 
+  it("retries accounting after a background read times out in the check or in the pass", async () => {
+    const s = setup();
+    const timeout = Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    const recover = vi.fn(async () => {});
+    recover.mockRejectedValueOnce(timeout);
+    work.accounting.mockRejectedValueOnce(timeout).mockResolvedValue({ pending: false, nextRunAt: null });
+    const worker = registerCostAccountingWork(s.db, s.coordinator, recover);
+    subscriptions.push(worker.stop);
+    await worker.ready;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(recover.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(work.accounting.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(s.coordinator.nextWakeAt()).toBeNull();
+  });
+
   // A sandbox stop or lease release can close a remote run's lost receipt.
   it.each([DELIVERY_QUEUES.environmentCleanup, DELIVERY_QUEUES.retainedNativeSessionCleanup])(
     "wakes accounting when %s work commits", async queue => {

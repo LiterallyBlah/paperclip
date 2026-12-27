@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { backgroundReaderDb, heartbeatRuns, type Db } from "@paperclipai/db";
 import { normalizeCents, usdToCents, type AccountingFinding, type AccountingHealth, type AccountingInspection } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
 import { receiptFingerprint } from "./receipt-fingerprint.js";
@@ -61,7 +61,7 @@ async function inspect(tx: Db, companyId: string): Promise<AccountingInspection>
 export function accountingIntegrityService(db: Db, hooks: BudgetServiceHooks = {},
   recoverLegacyReceipt = (companyId: string, runId: string) => recoverLegacyProcessSettlement(db, companyId, runId)) {
   return {
-    inspect: (companyId: string) => withAccountingReadSnapshot(db, companyId, tx => inspect(tx, companyId)),
+    inspect: (companyId: string) => withAccountingReadSnapshot(backgroundReaderDb(db), companyId, tx => inspect(tx, companyId)),
     repair: (companyId: string, fingerprint: string, reason: string, actorId: string) => withOperationAccountingTransaction(db, companyId, async (tx, publications) => {
       if (!reason.trim()) throw conflict("A repair reason is required");
       const before = await inspect(tx, companyId);
@@ -87,7 +87,7 @@ export function accountingIntegrityService(db: Db, hooks: BudgetServiceHooks = {
         throw error;
       }
     },
-    health: (companyId: string): Promise<AccountingHealth> => withAccountingReadSnapshot(db, companyId, async tx => {
+    health: (companyId: string): Promise<AccountingHealth> => withAccountingReadSnapshot(backgroundReaderDb(db), companyId, async tx => {
       const [counts] = await tx.execute<{ pending: number; unpriced: number; oldest: string | null; cancellations: number; reserved: string }>(sql`
         select (select count(*)::int from heartbeat_runs where company_id = ${companyId} and cost_accounting_pending and status in ('succeeded','failed','timed_out','cancelled','interrupted')) as pending,
         (select count(*)::int from cost_events where company_id = ${companyId} and cost_status = 'unpriced' and billing_type <> 'subscription_included') as unpriced,

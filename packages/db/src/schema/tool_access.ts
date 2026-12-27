@@ -733,6 +733,9 @@ export const toolGatewaySessions = pgTable(
     index("tool_gateway_sessions_run_idx").on(table.companyId, table.runId),
     index("tool_gateway_sessions_issue_idx").on(table.companyId, table.issueId),
     index("tool_gateway_sessions_gateway_idx").on(table.companyId, table.gatewayId),
+    // Deleting a token clears this reference in every child row; without the index that scans the table.
+    index("tool_gateway_sessions_gateway_token_idx").on(table.gatewayTokenId)
+      .where(sql`${table.gatewayTokenId} is not null`).concurrently(),
   ],
 );
 
@@ -818,6 +821,9 @@ export const toolInvocations = pgTable(
     index("tool_invocations_run_idx").on(table.companyId, table.runId),
     index("tool_invocations_issue_idx").on(table.companyId, table.issueId),
     index("tool_invocations_gateway_idx").on(table.companyId, table.gatewayId),
+    // Deleting a token clears this reference in every child row; without the index that scans the table.
+    index("tool_invocations_gateway_token_idx").on(table.gatewayTokenId)
+      .where(sql`${table.gatewayTokenId} is not null`).concurrently(),
     index("tool_invocations_connection_error_idx").on(table.connectionId, table.createdAt).where(sql`${table.errorMessage} is not null`),
     uniqueIndex("tool_invocations_company_idempotency_uq").on(table.companyId, table.idempotencyKey),
   ],
@@ -1145,6 +1151,9 @@ export const toolCallEvents = pgTable(
     index("tool_call_events_issue_idx").on(table.companyId, table.issueId),
     index("tool_call_events_invocation_idx").on(table.invocationId),
     index("tool_call_events_gateway_idx").on(table.companyId, table.gatewayId),
+    // Deleting a token clears this reference in every child row; without the index that scans the table.
+    index("tool_call_events_gateway_token_idx").on(table.gatewayTokenId)
+      .where(sql`${table.gatewayTokenId} is not null`).concurrently(),
     index("tool_call_events_connection_error_idx").on(table.connectionId, table.createdAt).where(sql`${table.errorMessage} is not null`),
   ],
 );
@@ -1255,5 +1264,8 @@ export const toolAccessAuditEvents = pgTable(
     index("tool_access_audit_company_created_idx").on(table.companyId, table.createdAt),
     index("tool_access_audit_connection_idx").on(table.connectionId),
     index("tool_access_audit_gateway_idx").on(table.companyId, table.gatewayId),
+    // Deleting a token clears this reference in every child row; without the index that scans the table.
+    index("tool_access_audit_gateway_token_idx").on(table.gatewayTokenId)
+      .where(sql`${table.gatewayTokenId} is not null`).concurrently(),
   ],
 );

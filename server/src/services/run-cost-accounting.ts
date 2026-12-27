@@ -2,7 +2,7 @@ import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js"
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { centsToUnits, centsToUsd, usdToUnits, unitsToCents } from "@paperclipai/shared";
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { budgetReservations, agents, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, runUsageReceipts, issues, projects, decisionInvocations, promptInjectionInvocations, responsibilitySummaryInvocations, type Db } from "@paperclipai/db";
+import { budgetReservations, agents, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, runUsageReceipts, issues, projects, decisionInvocations, promptInjectionInvocations, responsibilitySummaryInvocations, backgroundReaderDb, type Db } from "@paperclipai/db";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 import { conflict } from "../errors.js";
@@ -490,7 +490,9 @@ function actionableRunAccounting(at: Date = new Date()) {
 
 /** Only unfinished, actionable debt warrants retries. Incomplete provider
  * receipts retain their accounting/idle hold and wake when evidence arrives. */
-export async function readCostAccountingWork(db: Db, now = Date.now(), receiptDirectory?: string) {
+export async function readCostAccountingWork(database: Db, now = Date.now(), receiptDirectory?: string) {
+  // A timeout rejects this check; the delivery worker keeps the work and checks again.
+  const db = backgroundReaderDb(database);
   const cutoff = new Date(now);
   const [pending] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(actionableRunAccounting(cutoff)).limit(1);
   const [deadline] = await db.execute<{ at: Date | string | null }>(sql`
@@ -533,7 +535,8 @@ export async function readCostAccountingWork(db: Db, now = Date.now(), receiptDi
 }
 
 export async function reconcileRunCosts(db: Db, hooks: BudgetServiceHooks = {}) {
-  const pending = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(actionableRunAccounting())
+  // Only this scan uses the background pool. A timeout writes nothing, so the next pass finds the same runs.
+  const pending = await backgroundReaderDb(db).select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(actionableRunAccounting())
     .orderBy(asc(heartbeatRuns.updatedAt), asc(heartbeatRuns.id)).limit(100);
   let accounted = 0;
   const receiptIndex = pending.length > 0 ? await indexPendingUsageReceipts() : undefined;
