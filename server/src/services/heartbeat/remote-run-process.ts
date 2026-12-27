@@ -77,13 +77,16 @@ marked() {
 }
 # An unreadable process that can belong to this run. It is never signalled for
 # itself, but the run is not proven gone while it lives. Login helpers are always
-# unreadable. The nearest run id among its ancestors shows whose process it is.
+# unreadable, and so is the user's own systemd manager: it holds a capability on
+# newer releases. The nearest run id among its ancestors shows whose process it is.
 # Without one, only a process of a container service on this host is left out: it
 # has its own process ids and a container cgroup that this shell is not in. A
 # sandbox alone is not enough, because a run can start its tools in one.
 unknown() {
   stat_of "$1" && [ $(( (self - start) / hz )) -le "$max" ] || return 1
-  case "$(cat "/proc/$1/comm" 2>/dev/null)" in sshd|sshd-*|sftp-server|ssh-agent|'(sd-pam)') return 1;; esac
+  case "$(cat "/proc/$1/comm" 2>/dev/null)" in sshd|sshd-*|sftp-server|ssh-agent|'(sd-pam)') return 1;;
+    systemd) [ "$ppid" != 1 ] || case "$(cat "/proc/$1/cgroup" 2>/dev/null)" in */user@*.service/init.scope*) return 1;; esac;;
+  esac
   a=$ppid
   while [ "$a" -gt 1 ]; do
     marked "$a"

@@ -446,6 +446,9 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
 
     it("holds the retry of a run that a planned shutdown interrupted until its target confirms the stop", async () => {
       const seeded = await detachedRun();
+      // The claim records the adapter. Only a conversation adapter is continued.
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } } })
+        .where(eq(heartbeatRuns.id, seeded.runId));
       const heartbeat = sweeper(unreachable());
       const drained = await heartbeat.drainRunningRunsForShutdown("SIGTERM", new Date(), [seeded.runId]);
       expect(drained.interruptedRunIds).toEqual([seeded.runId]);
