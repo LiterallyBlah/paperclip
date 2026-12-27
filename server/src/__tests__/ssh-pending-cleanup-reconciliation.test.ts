@@ -1,5 +1,8 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -32,6 +35,7 @@ vi.mock("../middleware/logger.js", () => ({
 
 import { heartbeatService, type HeartbeatEnvironmentRuntime } from "../services/heartbeat.ts";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { hasPendingRunCleanup } from "../services/execution-blocker.js";
 import { agentExecutionsHaveStopped } from "../services/agent-execution-stop.js";
 import {
   reconcileSshPendingCleanup,
@@ -377,6 +381,94 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
       expect(run.status).toBe("failed");
       expect(run.error).toContain("was stopped on its target");
     }, 30_000);
+
+    // The kernel hides the environment of a program that its user cannot read, and
+    // of one with file capabilities, such as a scanner. Root can read them all.
+    describe.skipIf(process.getuid?.() === 0)("when the target hides the environment of a tool", () => {
+      let directory = "", tool = "";
+      const pids: number[] = [];
+      beforeAll(() => {
+        directory = mkdtempSync(join(tmpdir(), "paperclip-unreadable-"));
+        tool = join(directory, "sleep");
+        copyFileSync("/bin/sleep", tool);
+        chmodSync(tool, 0o111);
+      });
+      afterEach(() => { for (const pid of pids.splice(0)) { try { process.kill(pid, "SIGKILL"); } catch { /* It has already gone. */ } } });
+      afterAll(() => rmSync(directory, { recursive: true, force: true }));
+
+      const alive = (pid: number) => {
+        try { return !/\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; }
+      };
+      /** Runs a shell in its own process group. It prints the tool's pid. */
+      const start = async (runId: string, script: string) => {
+        const shell = spawn("sh", ["-c", script, "sh", tool], { detached: true, stdio: ["ignore", "pipe", "ignore"],
+          env: { PATH: process.env.PATH, PAPERCLIP_RUN_ID: runId } });
+        const output = await new Promise<Buffer>((resolve, reject) => { shell.stdout.once("data", resolve); shell.once("error", reject); });
+        const pid = Number(output.toString().trim());
+        pids.push(pid, shell.pid!);
+        // The environment is hidden only after the tool has replaced its shell.
+        await vi.waitFor(() => expect(() => readFileSync(`/proc/${pid}/environ`)).toThrow());
+        return { pid, shell: shell.pid! };
+      };
+      const underShell = '"$1" 60 >/dev/null & echo $!; wait';
+
+      it.each([
+        ["was left by a shell that has exited", '"$1" 60 >/dev/null & echo $!'],
+        ["leads its own process group", 'setsid "$1" 60 >/dev/null & echo $!'],
+      ])("keeps the run unsettled and does not signal a tool that %s", async (_case, script) => {
+        const seeded = await detachedRun();
+        const { pid, shell } = await start(seeded.runId, script);
+        await vi.waitFor(() => expect(alive(shell)).toBe(false));
+        await sweeper(localTarget()).reapOrphanedRuns();
+        expect(alive(pid)).toBe(true);
+        expect((await readRun(seeded.runId)).status).toBe("running");
+        expect((await lease(seeded.leaseId)).metadata?.[REMOTE_PROCESS_CHECK_KEY]).toMatchObject({ state: "waiting", reason: "unverifiable" });
+      }, 30_000);
+
+      it("stops a tool in the process group of the run's own shell", async () => {
+        const seeded = await detachedRun();
+        await pauseAgent(seeded.agentId);
+        const { pid, shell } = await start(seeded.runId, underShell);
+        await sweeper(localTarget()).reapOrphanedRuns();
+        expect([alive(shell), alive(pid)]).toEqual([false, false]);
+        expect((await readRun(seeded.runId)).status).toBe("failed");
+      }, 30_000);
+
+      it("does not wait for a tool of another run", async () => {
+        const seeded = await detachedRun();
+        await pauseAgent(seeded.agentId);
+        const { pid, shell } = await start(randomUUID(), underShell);
+        await sweeper(localTarget()).reapOrphanedRuns();
+        expect([alive(shell), alive(pid)]).toEqual([true, true]);
+        expect((await readRun(seeded.runId)).status).toBe("failed");
+      }, 30_000);
+    });
+
+    it("holds the retry of a run that a planned shutdown interrupted until its target confirms the stop", async () => {
+      const seeded = await detachedRun();
+      const heartbeat = sweeper(unreachable());
+      const drained = await heartbeat.drainRunningRunsForShutdown("SIGTERM", new Date(), [seeded.runId]);
+      expect(drained.interruptedRunIds).toEqual([seeded.runId]);
+      expect(drained.retryRunIds).toHaveLength(1);
+      expect(await readRun(seeded.runId)).toMatchObject({ status: "interrupted", errorCode: "server_shutdown_interrupted" });
+      expect(await lease(seeded.leaseId)).toMatchObject({ status: "pending_cleanup", failureReason: "ssh_remote_stop_unconfirmed" });
+
+      const retryId = drained.retryRunIds[0]!;
+      const decisions = () => vi.mocked(logger.info).mock.calls.map(([fields]) => fields as { runId?: string; reason?: string; errorCode?: string })
+        .filter(fields => fields?.runId === retryId).map(fields => fields.reason ?? fields.errorCode);
+      vi.mocked(logger.info).mockClear();
+      await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      await heartbeat.resumeQueuedRuns();
+      expect(decisions()).toContain("predecessor_cleanup_pending");
+      expect(await readRun(retryId)).toMatchObject({ status: "queued", startedAt: null });
+
+      await pauseAgent(seeded.agentId);
+      await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupRetryAfterMs'` })
+        .where(eq(environmentLeases.id, seeded.leaseId));
+      await sweeper(answer("gone")).sweepPendingCleanupLeases({ backoffMs: 0 });
+      expect(await lease(seeded.leaseId)).toMatchObject({ status: "expired", cleanupStatus: "success" });
+      expect(await hasPendingRunCleanup(db, seeded.companyId, seeded.runId)).toBe(false);
+    }, 60_000);
 
     it("does not signal a marked process that is older than its run", async () => {
       const seeded = await detachedRun();

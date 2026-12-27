@@ -173,7 +173,8 @@ export async function sshExecutionExitEvidence(db: Db, lease: Lease, now = new D
 export const SSH_STOP_UNCONFIRMED_FAILURE_REASON = "ssh_remote_stop_unconfirmed";
 
 /**
- * Paperclip stopped this run after its remote command had started. That ended
+ * Paperclip stopped this run after its remote command had started: a cancel, a
+ * timeout, or a planned server shutdown (`interrupted`). That ended
  * the local ssh client. It does not prove that the processes on the target
  * ended, so the lease must keep the task until the target confirms it.
  */
@@ -182,7 +183,7 @@ export async function sshStopNeedsConfirmation(db: Db, lease: Lease): Promise<bo
     || hasBoundRemoteStopReceipt(lease)) return false;
   const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId),
-    eq(heartbeatRuns.runtimeMode, "legacy"), inArray(heartbeatRuns.status, ["cancelled", "timed_out"]),
+    eq(heartbeatRuns.runtimeMode, "legacy"), inArray(heartbeatRuns.status, ["cancelled", "timed_out", "interrupted"]),
     or(isNotNull(heartbeatRuns.processStartedAt), isNotNull(heartbeatRuns.processPid)),
   ));
   return Boolean(run);

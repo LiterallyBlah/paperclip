@@ -53,28 +53,68 @@ export type RemoteRunProcessCommand = (config: SshConnectionConfig, command: str
 export const REMOTE_RUN_PROCESS_SCRIPT = String.raw`
 id=$1; max=$2
 out() { printf '${RESULT_PREFIX} %s\n' "$1"; exit 0; }
-# Sets pgrp and start for a pid. The command name can hold any character, so
+nl='
+'
+# Sets ppid, pgrp and start for a pid. The command name can hold any character, so
 # fields are read after the last ") ".
 stat_of() {
   s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
   s=${"$"}{s##*") "}
   set -- $s
   [ $# -ge 20 ] || return 1
-  state=$1; pgrp=$3; start=${"$"}{20}
-  case "$pgrp$start" in ''|*[!0-9]*) return 1;; esac
+  state=$1; ppid=$2; pgrp=$3; start=${"$"}{20}
+  case "$ppid$pgrp$start" in ''|*[!0-9]*) return 1;; esac
   [ "$state" != Z ] && [ "$state" != X ]
 }
+# Sets env, one variable on each line. Fails when the kernel does not let this
+# user read it, for example for a program that has file capabilities.
+env_of() { env=$(tr '\0\n' '\n ' 2>/dev/null < "/proc/$1/environ"); }
+# 0: this run's process. 1: not this run's. 2: unreadable, so not known.
 marked() {
-  { tr '\0\n' '\n ' < "/proc/$1/environ" | grep -qxF "PAPERCLIP_RUN_ID=$id"; } 2>/dev/null
+  env_of "$1" || return 2
+  case "$nl$env$nl" in *"$nl"PAPERCLIP_RUN_ID="$id$nl"*) return 0;; esac
+  return 1
+}
+# An unreadable process that can belong to this run. It is never signalled for
+# itself, but the run is not proven gone while it lives. Login helpers are always
+# unreadable. The nearest run id among its ancestors shows whose process it is.
+# Without one, only a process of a container service on this host is left out: it
+# has its own process ids and a container cgroup that this shell is not in. A
+# sandbox alone is not enough, because a run can start its tools in one.
+unknown() {
+  stat_of "$1" && [ $(( (self - start) / hz )) -le "$max" ] || return 1
+  case "$(cat "/proc/$1/comm" 2>/dev/null)" in sshd|sshd-*|sftp-server|ssh-agent|'(sd-pam)') return 1;; esac
+  a=$ppid
+  while [ "$a" -gt 1 ]; do
+    marked "$a"
+    case $? in
+      0) return 0;;
+      1) case "$nl$env" in *"$nl"PAPERCLIP_RUN_ID=?*) return 1;; esac;;
+    esac
+    stat_of "$a" || break
+    a=$ppid
+  done
+  ids=$(grep '^NSpid:' "/proc/$1/status" 2>/dev/null)
+  group=$(cat "/proc/$1/cgroup" 2>/dev/null)
+  stat_of "$1" || return 1
+  [ "$group" != "$(cat /proc/self/cgroup 2>/dev/null)" ] || return 0
+  case "$group" in */docker[-/]*|*/libpod-*|*/cri-containerd-*|*/crio-*) ;; *) return 0;; esac
+  set -- $ids
+  [ $# -le 2 ]
 }
 # The same process as recorded, and still marked as this run's.
 same() { stat_of "$1" && [ "$start" = "$2" ] && marked "$1"; }
 scan() {
-  list=
+  list=; hidden=
   for d in /proc/[0-9]*; do
     [ -O "$d" ] || continue
     p=${"$"}{d#/proc/}
-    marked "$p" && stat_of "$p" || continue
+    marked "$p"
+    case $? in
+      1) continue;;
+      2) unknown "$p" && hidden=1; continue;;
+    esac
+    stat_of "$p" || continue
     [ $(( (self - start) / hz )) -le "$max" ] || out identity_mismatch
     list="$list $p:$pgrp:$start"
   done
@@ -90,6 +130,8 @@ members() {
 }
 split() { e=$1; p=${"$"}{e%%:*}; e=${"$"}{e#*:}; g=${"$"}{e%%:*}; t=${"$"}{e#*:}; }
 cat /proc/self/stat >/dev/null 2>&1 && cat /proc/self/environ >/dev/null 2>&1 || out unverifiable
+# A /proc that hides processes (hidepid) cannot show that one is absent.
+cat /proc/1/stat >/dev/null 2>&1 || out unverifiable
 command -v awk >/dev/null 2>&1 || out unverifiable
 hz=$(getconf CLK_TCK 2>/dev/null)
 case "$hz" in ''|0|*[!0-9]*) hz=100;; esac
@@ -97,7 +139,7 @@ stat_of $$ || out unverifiable
 self=$start
 scan
 # A fork during the first scan can hide a child. Absence needs two scans.
-[ -n "$list" ] || { scan; [ -n "$list" ] || out gone; }
+[ -n "$list" ] || { scan; [ -n "$list" ] || { [ -z "$hidden" ] || out unverifiable; out gone; }; }
 
 # "kill -TERM -- -<group>" is an error in dash, so the forms below omit "--".
 groups=
@@ -114,7 +156,7 @@ n=0
 while [ $n -lt 5 ]; do
   sleep 1; n=$((n + 1))
   scan; members
-  [ -n "$list$found" ] || { scan; [ -n "$list" ] || out stopped; }
+  [ -n "$list$found$hidden" ] || { scan; [ -n "$list$hidden" ] || out stopped; }
 done
 # A recorded member that is still in its group proves that the group id was not
 # reused, also when the group's leader has already gone.
@@ -130,6 +172,7 @@ for e in $list; do split "$e"; same "$p" "$t" && kill -KILL "$p" 2>/dev/null; do
 sleep 1
 scan; members
 [ -n "$list$found" ] && out still_running
+[ -n "$hidden" ] && out unverifiable
 out stopped
 `;
 
@@ -298,17 +341,20 @@ export function createRemoteRunProcesses(db: Db, command: RemoteRunProcessComman
         firstUnconfirmedAt: new Date(firstUnconfirmedAt).toISOString(), checkedAt: now.toISOString(),
       } });
       const metadata = sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'remoteExecutionTermination') || ${check}::jsonb`;
-      const where = and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId));
+      const where = and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId),
+        // A late answer never overwrites a lease that settled during the check.
+        eq(environmentLeases.status, lease.status));
       if (!hold) {
         await db.update(environmentLeases).set({ metadata }).where(where);
         return { outcome: "waiting", reason };
       }
       // Written before the run settles: the release of a settled run leaves a
       // pending_cleanup lease alone, so no retry can start in between.
-      await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+      const held = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
         status: "pending_cleanup", cleanupStatus: "failed", failureReason: REMOTE_PROCESS_UNCONFIRMED_FAILURE_REASON,
         releasedAt: sql`coalesce(${environmentLeases.releasedAt}, ${now.toISOString()}::timestamptz)`, metadata,
-      }).where(where), { companyId: lease.companyId, runId: run.id });
+      }).where(where).returning({ id: environmentLeases.id }), { companyId: lease.companyId, runId: run.id });
+      if (held.length === 0) return { outcome: "waiting", reason };
       return { outcome: "hold", reason };
     },
   };

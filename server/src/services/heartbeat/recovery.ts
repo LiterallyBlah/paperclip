@@ -451,8 +451,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     activeRunExecutions.has(runId) || runningProcesses.has(runId) || adapterExecutionControls.has(runId);
 
   /** A finished SSH run without an observed exit: ask its target, stop what
-   * remains, and settle the lease from that answer. A run that is live, or that
-   * this or another server still executes, is never touched. */
+   * remains, and settle the lease from that answer. A run that is not
+   * finished, or that this server still executes, is never touched. */
   async function confirmFinishedSshRunStopped(lease: NonNullable<Awaited<ReturnType<typeof environmentsSvc.getLeaseById>>>,
     attemptId: string, pass: RemoteProcessPass) {
     const runId = lease.heartbeatRunId;
