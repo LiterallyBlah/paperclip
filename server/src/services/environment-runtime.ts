@@ -43,7 +43,7 @@ import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironment
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { hasBoundRemoteStopReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
-import { SSH_EXECUTION_EXIT_KEY, sshExecutionExitEvidence } from "./ssh-pending-cleanup-reconciliation.js";
+import { SSH_EXECUTION_EXIT_KEY, SSH_STOP_UNCONFIRMED_FAILURE_REASON, sshExecutionExitEvidence, sshStopNeedsConfirmation } from "./ssh-pending-cleanup-reconciliation.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
 import { currentControllerProcess } from "./controller-process-identity.js";
@@ -1283,6 +1283,13 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
       // exit the adapter observed for this lease's execution, when there is
       // one, so later cleanup settlement does not depend on run process fields.
       const exit = await sshExecutionExitEvidence(db, input.lease);
+      // A run that Paperclip stopped can still have processes on the target.
+      // The cleanup sweep asks the target, then settles the lease.
+      if (await sshStopNeedsConfirmation(db, input.lease)) {
+        return await environmentsSvc.releaseLease(input.lease.id, "pending_cleanup", {
+          failureReason: SSH_STOP_UNCONFIRMED_FAILURE_REASON,
+        });
+      }
       // Restart recovery confirmed on the target that this run's process is
       // gone. Keep that receipt, which a plain release removes.
       const receipt = hasBoundRemoteStopReceipt(input.lease)

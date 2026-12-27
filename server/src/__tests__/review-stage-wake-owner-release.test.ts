@@ -12,6 +12,7 @@ import {
   companyMemberships,
   createDb,
   environmentLeases,
+  environments,
   heartbeatRuns,
   issues,
   issueTreeHolds,
@@ -19,6 +20,8 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import type { RemoteRunProcessCommand } from "../services/heartbeat/remote-run-process.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import {
@@ -231,6 +234,50 @@ describeEmbeddedPostgres("review stage wake after the previous owner's run final
     // Later sweeps do not admit it again.
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     await heartbeat.resumeDeferredStageWakes({ companyId: s.companyId, issueId: s.issueId });
+    await heartbeat.resumeQueuedRuns();
+    expect(await stageRuns(s, s.reviewerId)).toHaveLength(1);
+  });
+
+  it("starts the next participant after a reassigned remote run is confirmed gone on its target", async () => {
+    const s = await seed();
+    const [environment] = await db.insert(environments).values({ name: `SSH host ${s.issueId}`, driver: "ssh", status: "active",
+      config: { host: "build.invalid", port: 22, username: "agent", remoteWorkspacePath: "/srv/work" } }).returning();
+    await db.update(environmentLeases).set({ environmentId: environment!.id, provider: "ssh", leasePolicy: "ephemeral",
+      providerLeaseId: "ssh://agent@build.invalid:22/srv/work", metadata: { driver: "ssh", agentId: s.executorId } })
+      .where(eq(environmentLeases.id, s.leaseId));
+    // The saved pid is the local ssh client, which the hand-off ends.
+    await db.update(heartbeatRuns).set({ processStartedAt: new Date(Date.now() - 50_000) }).where(eq(heartbeatRuns.id, s.executorRunId));
+    const readLease = async () => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, s.leaseId)))[0]!;
+    const probe = vi.fn<RemoteRunProcessCommand>(async () => { throw new Error("connect timed out"); });
+    const heartbeat = heartbeatService(db, { environmentRuntime: environmentRuntimeService(db), remoteRunProcessCommand: probe });
+
+    const wake = await handOffAndAwaitStageWake(s);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, s.executorRunId)))[0])
+      .toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+    // The stopped run's own teardown. No restart is involved.
+    await environmentRuntimeService(db).releaseRunLeases(s.executorRunId, "expired");
+    expect(await readLease()).toMatchObject({ status: "pending_cleanup", failureReason: "ssh_remote_stop_unconfirmed" });
+
+    // The target does not answer, so the old process may still run.
+    await heartbeat.sweepPendingCleanupLeases();
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect((await readLease()).status).toBe("pending_cleanup");
+    await heartbeat.resumeDeferredStageWakes({ companyId: s.companyId, requestId: wake.id });
+    expect(await agentRuns(s, s.reviewerId)).toHaveLength(0);
+    expect((await stageWakes(s, s.reviewerId))[0]).toMatchObject({ status: "deferred_issue_execution" });
+
+    // It answers on the next attempt: the lease settles and the kept wake is due at once.
+    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupRetryAfterMs'` })
+      .where(eq(environmentLeases.id, s.leaseId));
+    await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(eq(agentWakeupRequests.id, wake.id));
+    probe.mockResolvedValue({ stdout: "paperclip-remote-run-process.v1 gone\n" });
+    await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(await readLease()).toMatchObject({ status: "expired", cleanupStatus: "success" });
+    expect(await getExecutionBlocker(db, s.companyId, s.issueId)).toBeNull();
+    expect((await stageWakes(s, s.reviewerId))[0]!.updatedAt.getTime()).toBeLessThan(Date.now() - 25_000);
+    // The periodic pass alone starts the reviewer, exactly once.
+    await heartbeat.resumeQueuedRuns();
     await heartbeat.resumeQueuedRuns();
     expect(await stageRuns(s, s.reviewerId)).toHaveLength(1);
   });

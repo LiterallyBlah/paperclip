@@ -229,9 +229,17 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
     const id = await insertLease({ companyId, agentId, environmentId, runId, status: "active", cleanupStatus: null, failureReason: null });
     await environmentRuntimeService(db).releaseRunLeases(runId, "failed");
     const row = await lease(id);
-    expect(row.status).toBe("failed");
+    expect(row).toMatchObject({ status: "pending_cleanup", failureReason: "ssh_remote_stop_unconfirmed" });
     expect(row.metadata?.[SSH_EXECUTION_EXIT_KEY]).toBeUndefined();
     expect(await agentExecutionsHaveStopped(db, [agentId])).toBe(false);
+  });
+
+  it("releases a cancelled SSH run normally when its remote command never started", async () => {
+    const { companyId, agentId, environmentId } = await seed();
+    const runId = await insertRun({ companyId, agentId, status: "cancelled", exitCode: null, processStartedAt: null });
+    const id = await insertLease({ companyId, agentId, environmentId, runId, status: "active", cleanupStatus: null, failureReason: null });
+    await environmentRuntimeService(db).releaseRunLeases(runId, "expired");
+    expect((await lease(id)).status).toBe("expired");
   });
 
   it("records exact exit evidence at normal SSH completion for later settlement", async () => {
@@ -430,7 +438,7 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
 
       // The target answers again: the hold ends.
       await pauseAgent(seeded.agentId);
-      await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupLeaseExpiresAtMs' - 'pendingCleanupInFlight'`,
+      await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupLeaseExpiresAtMs' - 'pendingCleanupInFlight' - 'pendingCleanupRetryAfterMs'`,
         updatedAt: long() }).where(eq(environmentLeases.id, seeded.leaseId));
       await sweeper(answer("gone")).sweepPendingCleanupLeases({ backoffMs: 0 });
       expect(await lease(seeded.leaseId)).toMatchObject({ status: "expired", cleanupStatus: "success" });

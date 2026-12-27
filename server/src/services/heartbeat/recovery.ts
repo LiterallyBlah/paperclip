@@ -447,13 +447,16 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   const scheduledRetryCancellation = createScheduledRetryCancellationRecovery(db, cancelRunInternal);
   const remoteRunProcesses = createRemoteRunProcesses(db, dependencies.remoteRunProcessCommand);
 
+  const executesHere = (runId: string) =>
+    activeRunExecutions.has(runId) || runningProcesses.has(runId) || adapterExecutionControls.has(runId);
+
   /** A finished SSH run without an observed exit: ask its target, stop what
    * remains, and settle the lease from that answer. A run that is live, or that
    * this or another server still executes, is never touched. */
   async function confirmFinishedSshRunStopped(lease: NonNullable<Awaited<ReturnType<typeof environmentsSvc.getLeaseById>>>,
     attemptId: string, pass: RemoteProcessPass) {
     const runId = lease.heartbeatRunId;
-    if (!runId || activeRunExecutions.has(runId) || runningProcesses.has(runId) || adapterExecutionControls.has(runId)) return null;
+    if (!runId || executesHere(runId)) return null;
     const [run] = await db.select().from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, lease.companyId)));
     if (!run || run.runtimeMode === "native" || !(HEARTBEAT_RUN_TERMINAL_STATUSES as readonly string[]).includes(run.status)) return null;
@@ -2058,6 +2061,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // (see ssh-pending-cleanup-reconciliation.ts) and never through the
       // generic teardown or its unfenced revert, which would drop receipts.
       const sshReconciliation = !hasStopOnlyCleanup(lease) && isSshPendingCleanupLease(lease, environment);
+      // The executor releases the lease just before it ends. Ask the target only
+      // after that; a claim now would spend the first attempt and its cooldown.
+      if (sshReconciliation && lease.heartbeatRunId && executesHere(lease.heartbeatRunId)) continue;
       const useRecordedTeardown = !sshReconciliation &&
         (isOrphanEphemeralLease || !environment || hasStopOnlyCleanup(lease) ||
           (metadata.driver === "plugin" && metadata.pluginLeaseCleanupMethod === "release"));
