@@ -12,6 +12,7 @@ import {
   environmentLeases,
   environments,
   heartbeatRuns,
+  issueRecoveryActions,
   issues,
 } from "@paperclipai/db";
 import {
@@ -396,7 +397,6 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
         ...(early[REMOTE_PROCESS_CHECK_KEY] as object),
         firstUnconfirmedAt: new Date(Date.now() - REMOTE_PROCESS_CONFIRM_WINDOW_MS - 1_000).toISOString() } } })
         .where(eq(environmentLeases.id, seeded.leaseId));
-      vi.mocked(logger.info).mockClear();
       const heartbeat = sweeper(down);
       await heartbeat.reapOrphanedRuns();
       expect((await readRun(seeded.runId)).status).toBe("failed");
@@ -405,14 +405,26 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
       expect(await findUnconfirmedRemoteRun(db, scope)).toBe(seeded.runId);
       expect(await findUnconfirmedRemoteRun(db, { ...scope, issueId: null, retryOfRunId: seeded.runId })).toBe(seeded.runId);
 
-      // A new run for the task is not started while the old process may live.
+      // No run of the task starts while the old process may live. The retry that
+      // recovery queued waits for its predecessor's lease.
+      await heartbeat.resumeQueuedRuns();
+      expect((await otherRuns(seeded.companyId, seeded.runId)).filter(run => run.startedAt || run.status === "running")).toEqual([]);
+
+      // The same holds for a new wake that has no predecessor and finds no lock.
+      await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, seeded.companyId));
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+        .where(and(eq(heartbeatRuns.companyId, seeded.companyId), ne(heartbeatRuns.id, seeded.runId)));
+      await db.update(issues).set({ status: "in_progress", assigneeAgentId: seeded.agentId, checkoutRunId: null, executionRunId: null,
+        executionLockedAt: null }).where(eq(issues.id, seeded.issueId));
       const next = randomUUID();
       await db.insert(heartbeatRuns).values({ id: next, companyId: seeded.companyId, agentId: seeded.agentId, issueId: seeded.issueId,
         invocationSource: "on_demand", status: "queued", nextEventSeq: 1, contextSnapshot: { issueId: seeded.issueId } });
+      vi.mocked(logger.info).mockClear();
       await heartbeat.resumeQueuedRuns();
-      expect((await otherRuns(seeded.companyId, seeded.runId)).filter(run => run.startedAt || run.status === "running")).toEqual([]);
-      expect(vi.mocked(logger.info).mock.calls.some(([fields]) =>
-        (fields as { reason?: string })?.reason === "remote_process_unconfirmed")).toBe(true);
+      const decisions = vi.mocked(logger.info).mock.calls.map(([fields]) => fields as { runId?: string; reason?: string; errorCode?: string })
+        .filter(fields => fields?.runId === next).map(fields => fields.reason ?? fields.errorCode);
+      expect(decisions).toContain("remote_process_unconfirmed");
+      expect(await readRun(next)).toMatchObject({ status: "queued", startedAt: null });
       await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
       expect(await findUnconfirmedRemoteRun(db, scope)).toBe(seeded.runId);
 
