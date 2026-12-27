@@ -1524,6 +1524,12 @@ export async function flushBudgetEvaluationWork(db: Db, options: { companyId?: s
   return (await flushBudgetEvaluationWorkPage(db, options)).consumed;
 }
 
+/** A pass sums spend before it locks, so a slow sum blocks nobody. Any write to a
+ * locked row during that sum, even a heartbeat time, restarts the pass. After this
+ * many attempts it locks first, so frequent writes cannot postpone a hard stop
+ * forever. One is enough: a slow sum would lose again, and a fast one locks briefly. */
+const SUM_BEFORE_LOCK_ATTEMPTS = 1;
+
 /** The cursor rotates bounded company pages; it is a scheduling hint only.
  * Pending inputs remain durable across retries, lower-ID arrivals and restart. */
 export async function flushBudgetEvaluationWorkPage(db: Db, options: { companyId?: string; cursor?: string | null } = {}): Promise<{ consumed: number; nextCursor: string | null }> {
@@ -1533,8 +1539,10 @@ export async function flushBudgetEvaluationWorkPage(db: Db, options: { companyId
     .orderBy(budgetEvaluationWork.companyId).limit(100);
   let consumed = 0;
   for (const { companyId } of pending) {
+    let attempts = 0;
     try {
       consumed += await withOperationAccountingTransaction(db, companyId, async (tx, publications) => {
+        const lockFirst = attempts++ >= SUM_BEFORE_LOCK_ATTEMPTS;
         const now = new Date();
         const inputs = await tx.select().from(budgetEvaluationWork).where(eq(budgetEvaluationWork.companyId, companyId))
           .orderBy(budgetEvaluationWork.createdAt, budgetEvaluationWork.id).limit(500);
@@ -1547,6 +1555,8 @@ export async function flushBudgetEvaluationWorkPage(db: Db, options: { companyId
           or(eq(budgetPolicies.isActive, true), budgetOwnedScope, openIncidentScope))).orderBy(budgetPolicies.id))
           .filter(policy => policy.scopeType === "company"
             || (policy.scopeType === "agent" ? agents : projects).has(policy.scopeId));
+        const fence = () => fenceBudgetPolicies(tx, companyId, undefined, new Set(policies.map(policy => policy.id)));
+        if (lockFirst) await fence();
         const existing: PolicyRow[] = [];
         const scopes = new Map<string, ScopeRecord>();
         for (const policy of policies) {
@@ -1560,13 +1570,13 @@ export async function flushBudgetEvaluationWorkPage(db: Db, options: { companyId
             // the company policy, without resurrecting the deleted scope.
           }
         }
-        // Sum before taking any lock. This transaction reads one snapshot, so the
-        // totals are the same after the fence, and a policy or scope that changed
-        // since that snapshot makes the fence fail with 40001 and restarts the pass.
+        // This transaction reads one snapshot, so the totals are the same before and
+        // after the fence. A policy or scope row written since that snapshot makes
+        // the fence fail with 40001 and restarts the pass.
         const active = existing.filter(policy => policy.isActive);
         const observations = await computeObservedSpends(tx, active, now);
         const observedByPolicy = new Map(active.map((policy, index) => [policy.id, observations[index]]));
-        await fenceBudgetPolicies(tx, companyId, undefined, new Set(existing.map(policy => policy.id)));
+        if (!lockFirst) await fence();
         const service = budgetServiceInTransaction(tx, publications, { evaluate: true, now });
         await service.evaluateAffectedScopes(companyId, null, null, { policies: active, observations });
         for (const [key, scope] of scopes) {
