@@ -55,6 +55,29 @@ describe.skipIf(!support.supported)("flag columns copied from stored JSON", () =
     expect((await sql`select remote_workspace_dirty as dirty from execution_workspaces where id = ${workspace.id}`)[0]).toEqual({ dirty: false });
   });
 
+  it("lets ANALYZE skip the stored usage JSON", async () => {
+    // Random text does not compress, so every usage_json is stored out of line.
+    await sql`insert into heartbeat_runs (company_id, agent_id, invocation_source, status, usage_json)
+      select ${companyId}, ${agentId}, 'assignment', 'succeeded',
+        jsonb_build_object('filler', (select string_agg(md5(random()::text || n || i), '') from generate_series(1, 200) i))
+      from generate_series(1, 100) n`;
+    const storedReads = async () => {
+      await sql`select pg_stat_force_next_flush()`;
+      return Number((await sql`select coalesce(toast_blks_read, 0) + coalesce(toast_blks_hit, 0) as blocks
+        from pg_statio_all_tables where relid = 'heartbeat_runs'::regclass`)[0]!.blocks);
+    };
+    const analyzeReads = async () => {
+      const before = await storedReads();
+      await sql`analyze heartbeat_runs`;
+      return await storedReads() - before;
+    };
+    expect(await analyzeReads()).toBe(0);
+    // The index this migration replaced, to show the count does see such reads.
+    await sql.unsafe(`create index old_late_receipt_idx on heartbeat_runs (company_id) where (usage_json->>'accountingLateReceiptPending') = 'true'`);
+    expect(await analyzeReads()).toBeGreaterThan(100);
+    await sql`drop index old_late_receipt_idx`;
+  });
+
   it("backfills rows written before the columns existed, and can run again", async () => {
     // Put the tables back as 0538 left them, then add rows with no trigger.
     await sql.unsafe(`alter table heartbeat_runs drop column accounting_late_receipt_pending cascade, drop column accounting_receipt_lost cascade;
