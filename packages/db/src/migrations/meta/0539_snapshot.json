@@ -1,6 +1,6 @@
 {
-  "id": "7c0cae0f-950f-4489-b373-fc95fb658a70",
-  "prevId": "4aba5405-e445-4014-88a3-a7015b13790b",
+  "id": "c1faad00-91b6-4ee2-a7fd-1e74a72911f7",
+  "prevId": "f9dee072-bea7-4076-994b-5ef4a3beb1fd",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4496,6 +4496,28 @@
           "method": "btree",
           "with": {}
         },
+        "agent_wakeup_requests_maintenance_redispatch_uq": {
+          "name": "agent_wakeup_requests_maintenance_redispatch_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "idempotency_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'maintenance_redispatch:%'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "agent_wakeup_requests_chat_completion_uq": {
           "name": "agent_wakeup_requests_chat_completion_uq",
           "columns": [
@@ -5153,7 +5175,7 @@
       "checkConstraints": {
         "ai_connection_defaults_provider_check": {
           "name": "ai_connection_defaults_provider_check",
-          "value": "\"ai_connection_defaults\".\"provider\" in ('anthropic','openai','openrouter','xai','google','github')"
+          "value": "\"ai_connection_defaults\".\"provider\" in ('anthropic','openai','openrouter','xai','google','github','muse')"
         },
         "ai_connection_defaults_method_check": {
           "name": "ai_connection_defaults_method_check",
@@ -5626,7 +5648,7 @@
       "checkConstraints": {
         "ai_provider_defaults_provider_check": {
           "name": "ai_provider_defaults_provider_check",
-          "value": "\"ai_provider_defaults\".\"provider\" in ('anthropic','openai','openrouter','xai','google','github')"
+          "value": "\"ai_provider_defaults\".\"provider\" in ('anthropic','openai','openrouter','xai','google','github','muse')"
         }
       },
       "isRLSEnabled": false
@@ -17809,6 +17831,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "recovery_coordinator_agent_id": {
+          "name": "recovery_coordinator_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "default_decision_owner_user_id": {
           "name": "default_decision_owner_user_id",
           "type": "text",
@@ -24370,8 +24398,8 @@
           "method": "btree",
           "with": {}
         },
-        "cost_events_company_project_occurred_idx": {
-          "name": "cost_events_company_project_occurred_idx",
+        "cost_events_company_project_occurred_cost_idx": {
+          "name": "cost_events_company_project_occurred_cost_idx",
           "columns": [
             {
               "expression": "company_id",
@@ -24390,10 +24418,16 @@
               "isExpression": false,
               "asc": true,
               "nulls": "last"
+            },
+            {
+              "expression": "cost_cents",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -24453,8 +24487,8 @@
           "method": "btree",
           "with": {}
         },
-        "cost_events_company_occurred_idx": {
-          "name": "cost_events_company_occurred_idx",
+        "cost_events_company_occurred_cost_idx": {
+          "name": "cost_events_company_occurred_cost_idx",
           "columns": [
             {
               "expression": "company_id",
@@ -24467,10 +24501,16 @@
               "isExpression": false,
               "asc": true,
               "nulls": "last"
+            },
+            {
+              "expression": "cost_cents",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -24501,8 +24541,8 @@
           "method": "btree",
           "with": {}
         },
-        "cost_events_company_agent_occurred_idx": {
-          "name": "cost_events_company_agent_occurred_idx",
+        "cost_events_company_agent_occurred_cost_idx": {
+          "name": "cost_events_company_agent_occurred_cost_idx",
           "columns": [
             {
               "expression": "company_id",
@@ -24521,10 +24561,16 @@
               "isExpression": false,
               "asc": true,
               "nulls": "last"
+            },
+            {
+              "expression": "cost_cents",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -33038,6 +33084,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "remote_workspace_dirty": {
+          "name": "remote_workspace_dirty",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -33168,6 +33221,22 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "execution_workspaces_remote_dirty_idx": {
+          "name": "execution_workspaces_remote_dirty_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"execution_workspaces\".\"remote_workspace_dirty\" = true",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -37733,6 +37802,20 @@
           "notNull": true,
           "default": false
         },
+        "accounting_late_receipt_pending": {
+          "name": "accounting_late_receipt_pending",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "accounting_receipt_lost": {
+          "name": "accounting_receipt_lost",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "cost_accounted_at": {
           "name": "cost_accounted_at",
           "type": "timestamp with time zone",
@@ -38333,6 +38416,72 @@
           ],
           "isUnique": false,
           "where": "\"heartbeat_runs\".\"status\" = 'queued'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_cost_pending_idx": {
+          "name": "heartbeat_runs_company_cost_pending_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"cost_accounting_pending\" = true",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_late_receipt_flag_idx": {
+          "name": "heartbeat_runs_company_late_receipt_flag_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"accounting_late_receipt_pending\" = true",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_receipt_lost_flag_idx": {
+          "name": "heartbeat_runs_company_receipt_lost_flag_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"accounting_receipt_lost\" = true",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -60443,6 +60592,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "assignee_adapter_overrides": {
+          "name": "assignee_adapter_overrides",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "priority": {
           "name": "priority",
           "type": "text",
@@ -63730,6 +63885,22 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "tool_access_audit_gateway_token_idx": {
+          "name": "tool_access_audit_gateway_token_idx",
+          "columns": [
+            {
+              "expression": "gateway_token_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"tool_access_audit_events\".\"gateway_token_id\" is not null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -64931,6 +65102,22 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "tool_call_events_gateway_token_idx": {
+          "name": "tool_call_events_gateway_token_idx",
+          "columns": [
+            {
+              "expression": "gateway_token_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"tool_call_events\".\"gateway_token_id\" is not null",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -66927,6 +67114,22 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "tool_gateway_sessions_gateway_token_idx": {
+          "name": "tool_gateway_sessions_gateway_token_idx",
+          "columns": [
+            {
+              "expression": "gateway_token_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"tool_gateway_sessions\".\"gateway_token_id\" is not null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -67410,6 +67613,22 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "tool_invocations_gateway_token_idx": {
+          "name": "tool_invocations_gateway_token_idx",
+          "columns": [
+            {
+              "expression": "gateway_token_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"tool_invocations\".\"gateway_token_id\" is not null",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },

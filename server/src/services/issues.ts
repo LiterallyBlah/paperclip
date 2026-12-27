@@ -71,6 +71,7 @@ import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackCo
 import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
+import { withSearchStatementTimeout } from "./search-statement-timeout.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
@@ -9410,28 +9411,34 @@ export function issueService(db: Db) {
       const pageIds = candidateSelection?.ids ?? null;
       const precomputedLastActivity = candidateSelection?.lastActivityByIssueId ?? null;
       if (pageIds?.length === 0) return [];
-      const issueSource = (filters?.oneChildPerParent
-        ? db.selectDistinctOn([issues.parentId], selectedFields)
-        : db.select(selectedFields)).from(issues);
-      const searchedSource = hasSearch && !pageIds
-        ? issueSource.innerJoin(sql`(
-            ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), undefined, {
-              includeDisplayStatus: false,
-              scopeFilter: and(...conditions),
-            })}
-            SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
-          ) task_search`, sql`task_search.id = ${issues.id}`)
-        : issueSource;
-      const pageQuery = pageIds
-        // Re-check company, visibility and read access for the selected ids;
-        // the rows are put back into the phase 1 order below.
-        ? searchedSource.where(and(
-          eq(issues.companyId, companyId),
-          sql`${issues.id} = ANY(${sql.param(pageIds)}::uuid[])`,
-          visibleIssueCondition(),
-          filters?.readCondition,
-        ))
-        : paginate(searchedSource.where(and(...conditions)).orderBy(...orderBy).$dynamic());
+      const buildPageQuery = (source: Db) => {
+        const issueSource = (filters?.oneChildPerParent
+          ? source.selectDistinctOn([issues.parentId], selectedFields)
+          : source.select(selectedFields)).from(issues);
+        const searchedSource = hasSearch && !pageIds
+          ? issueSource.innerJoin(sql`(
+              ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), undefined, {
+                includeDisplayStatus: false,
+                scopeFilter: and(...conditions),
+              })}
+              SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
+            ) task_search`, sql`task_search.id = ${issues.id}`)
+          : issueSource;
+        return pageIds
+          // Re-check company, visibility and read access for the selected ids;
+          // the rows are put back into the phase 1 order below.
+          ? searchedSource.where(and(
+            eq(issues.companyId, companyId),
+            sql`${issues.id} = ANY(${sql.param(pageIds)}::uuid[])`,
+            visibleIssueCondition(),
+            filters?.readCondition,
+          ))
+          : paginate(searchedSource.where(and(...conditions)).orderBy(...orderBy).$dynamic());
+      };
+      // Without a phase 1 page the search itself runs in this statement.
+      const readPage = async () => hasSearch && !pageIds
+        ? withSearchStatementTimeout(db, async (tx) => buildPageQuery(tx))
+        : buildPageQuery(db);
 
       const precomputedArchiveRows =
         contextUserId &&
@@ -9517,7 +9524,7 @@ export function issueService(db: Db) {
         ] as const);
 
       // When Phase 1 already resolved `pageIds` for a compact `"index"` view
-      // without row-dependent enrichment, overlap `pageQuery` (Wave 2) with
+      // without row-dependent enrichment, overlap `readPage` (Wave 2) with
       // ID-only Wave 3 reads (and parent-caption loading via `onPageRowRefs`)
       // in a single parallel wave instead of paying a sequential DB round trip.
       const overlapPageQueryWithWave3 =
@@ -9545,12 +9552,12 @@ export function issueService(db: Db) {
       const overlappedWave3Promise = overlapPageQueryWithWave3
         ? startIdOnlyWave3(pageIds)
         : null;
-      // Attach no-op catches so a rejected `pageQuery` cannot leave unhandled
+      // Attach no-op catches so a rejected `readPage` cannot leave unhandled
       // rejections on overlapped reads before `Promise.all` awaits them.
       overlappedLabelsPromise?.catch(() => {});
       overlappedWave3Promise?.catch(() => {});
 
-      const pageRows = await timePhase("query", async () => pageQuery);
+      const pageRows = await timePhase("query", readPage);
       if (pageIds) {
         const position = new Map(pageIds.map((id, index) => [id, index]));
         pageRows.sort((a, b) => position.get(a.id)! - position.get(b.id)!);

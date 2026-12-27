@@ -42,7 +42,7 @@ import { forbidden, conflict } from "../errors.js";
 
 export { callWorkspaceProvider } from "./plugin-workspace-preparation.js";
 export type { WorkspaceWorkers } from "./project-workspace-provider.js";
-type Workspace = typeof executionWorkspaces.$inferSelect;
+type Workspace = Omit<typeof executionWorkspaces.$inferSelect, "remoteWorkspaceDirty">;
 type TaskPlacement = NonNullable<PluginWorkspaceParams["taskLease"]>;
 const preparationPlacementSchema = pluginWorkspaceParamsSchema.pick({
   generation: true, runId: true, agentId: true, taskLease: true,

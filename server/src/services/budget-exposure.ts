@@ -100,8 +100,8 @@ async function readObservedSpends(
   const windows = policies.map(policy => budgetWindow(policy.windowKind, now));
   const billable = policies.map((policy, index) => ({ policy, index })).filter(({ policy }) => policy.metric === "billed_cents");
   const runCapPolicies = policies.map((policy, index) => ({ policy, index })).filter(({ policy }) => policy.metric === "attempted_runs");
-  const ledgerColumns: Record<string, SQL> = {}, heldColumns: Record<string, SQL> = {}, runColumns: Record<string, SQL> = {}, browserColumns: Record<string, SQL> = {};
-  const ledgerPredicates: SQL[] = [], heldPredicates: SQL[] = [], runPredicates: SQL[] = [], browserPredicates: SQL[] = [];
+  const ledgerColumns: SQL[] = [], heldColumns: Record<string, SQL> = {}, runColumns: Record<string, SQL> = {}, browserColumns: Record<string, SQL> = {};
+  const heldPredicates: SQL[] = [], runPredicates: SQL[] = [], browserPredicates: SQL[] = [];
   for (const { policy, index } of billable) {
     const { start, end } = windows[index];
     const hasTimeBounds = policy.windowKind !== "lifetime";
@@ -143,9 +143,8 @@ async function readObservedSpends(
         and coalesce(${heartbeatRuns.finishedAt}, ${now.toISOString()}::timestamptz) < ${end.toISOString()}::timestamptz` : sql`true`;
     // Literals, not parameters, and no coalesce: a generic plan can then prove
     // these match heartbeat_runs_company_cost_pending_idx and
-    // heartbeat_runs_company_late_receipt_pending_idx. A missing flag is NULL,
-    // which every filter below treats as false.
-    const lateReceiptDebt = sql`(${usage}->>'accountingLateReceiptPending') = 'true'`;
+    // heartbeat_runs_company_late_receipt_flag_idx.
+    const lateReceiptDebt = sql`${heartbeatRuns.accountingLateReceiptPending} = true`;
     const run = and(eq(heartbeatRuns.companyId, policy.companyId), or(sql`${heartbeatRuns.costAccountingPending} = true`, lateReceiptDebt),
       policy.scopeType === "agent" ? eq(heartbeatRuns.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? sql`${usage}->'ledgerScope'->>'projectId' = ${policy.scopeId}` : undefined)!;
@@ -155,8 +154,11 @@ async function readObservedSpends(
     const hasReservation = sql`exists (select 1 from ${budgetReservations}
       where ${budgetReservations.companyId} = ${heartbeatRuns.companyId}
         and ${budgetReservations.runId} = ${heartbeatRuns.id} and ${budgetReservations.state} = 'held')`;
-    ledgerPredicates.push(ledger); heldPredicates.push(held); runPredicates.push(run);
-    ledgerColumns[`total${index}`] = sql`coalesce(sum(${costEvents.costCents}) filter (where ${ledger}), 0)::text`;
+    heldPredicates.push(held); runPredicates.push(run);
+    // One subquery per policy, not one scan with a filter per policy: each sum
+    // is then read from the cost_events `_cost_idx` index of its own scope and
+    // window, however many policies share the statement.
+    ledgerColumns.push(sql`(select coalesce(sum(${costEvents.costCents}), 0)::text from ${costEvents} where ${ledger}) as ${sql.identifier(`total${index}`)}`);
     // "Usage with no reliable price" means usage from a complete receipt that
     // could not be priced. These unpriced charges are not that, so they never
     // trip the blocking policy (they stay visible in Costs):
@@ -172,21 +174,16 @@ async function readObservedSpends(
     // charge; later growth from a complete receipt is ordinary usage.
     const finalCharge = sql`${costEvents.idempotencyKey} = 'heartbeat:' || ${costEvents.heartbeatRunId}::text || ':final'`;
     // The charge's own columns come first: the run is looked up only for a
-    // charge they do not settle. `lostReceipt` must stay identical to the
-    // predicate of heartbeat_runs_company_lost_receipt_idx, so a run that kept
-    // its receipt is answered by the index, without unpacking its usage_json.
-    const lostReceipt = sql`((lost_receipt_run.usage_json->>'accountingReceiptUnavailable') = 'true'
-            or (lost_receipt_run.usage_json->>'accountingClosureTimedOut') = 'true'
-            or (lost_receipt_run.usage_json->>'accountingCaptureFailed') = 'true'
-            or (lost_receipt_run.usage_json->'pricingProvenance'->>'evidence') like '%lost on restore%')`;
+    // charge they do not settle, and the flag column answers for its usage_json.
     const exemptFromUnpricedBlock = sql`(${costEvents.costCents} > 0
       or (${costEvents.billingType} in ('metered_api', 'api', 'subscription') and ${costEvents.inputTokens} = 0 and ${costEvents.cachedInputTokens} = 0
         and ${costEvents.outputTokens} = 0)
       or (${finalCharge}
         and exists (select 1 from ${heartbeatRuns} lost_receipt_run where lost_receipt_run.id = ${costEvents.heartbeatRunId}
-          and lost_receipt_run.company_id = ${costEvents.companyId} and ${lostReceipt})))`;
-    ledgerColumns[`unpriced${index}`] = sql`count(*) filter (where ${ledger} and ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included'
-      and not ${exemptFromUnpricedBlock})::int`;
+          and lost_receipt_run.company_id = ${costEvents.companyId} and lost_receipt_run.accounting_receipt_lost = true)))`;
+    // Literals that match cost_events_unpriced_idx.
+    ledgerColumns.push(sql`(select count(*)::int from ${costEvents} where ${ledger} and ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included'
+      and not ${exemptFromUnpricedBlock}) as ${sql.identifier(`unpriced${index}`)}`);
     runColumns[`live${index}`] = sql`coalesce(sum(${liveCost}) filter (where ${run} and ${inWindow}), 0)::text`;
     runColumns[`unreserved${index}`] = sql`coalesce(sum(${liveCost}) filter (where ${run} and not ${hasReservation}), 0)::text`;
     // Reservations carry over UTC windows. A reservation and its running
@@ -204,7 +201,7 @@ async function readObservedSpends(
   const columns = (values: Record<string, SQL>) => Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.as(key)]));
   let ledger: Record<string, string> = {}, held: Record<string, string> = {}, runs: Record<string, string> = {}, browser: Record<string, string> = {};
   if (billable.length) {
-    const ledgerQuery = db.select(columns(ledgerColumns)).from(costEvents).where(or(...ledgerPredicates));
+    const ledgerQuery = sql`select ${sql.join(ledgerColumns, sql`, `)}`;
     const heldQuery = db.select(columns(heldColumns)).from(budgetReservations)
       .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, budgetReservations.runId), eq(heartbeatRuns.companyId, budgetReservations.companyId)))
       .where(or(...heldPredicates));

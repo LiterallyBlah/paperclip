@@ -45,17 +45,21 @@ export const costEvents = pgTable(
     receiptUniqueIdx: uniqueIndex("cost_events_company_receipt_idx").on(table.companyId, table.idempotencyKey),
     providerRequestIdx: index("cost_events_provider_request_idx").on(table.companyId, table.biller, table.providerRequestId),
     nonnegativeAmounts: check("cost_events_nonnegative_amounts", sql`${table.costCents} >= 0 and ${table.inputTokens} >= 0 and ${table.cachedInputTokens} >= 0 and ${table.outputTokens} >= 0`),
-    companyProjectOccurredIdx: index("cost_events_company_project_occurred_idx").on(table.companyId, table.projectId, table.occurredAt),
+    // The three `_cost_idx` indexes end in cost_cents so budget exposure can sum
+    // a window from the index alone while it holds policy and agent locks.
+    companyProjectOccurredIdx: index("cost_events_company_project_occurred_cost_idx")
+      .on(table.companyId, table.projectId, table.occurredAt, table.costCents).concurrently(),
     unpricedIdx: index("cost_events_unpriced_idx").on(table.companyId, table.occurredAt, table.id).where(sql`${table.costStatus} = 'unpriced' and ${table.billingType} <> 'subscription_included'`),
     dataQualityIdx: index("cost_events_data_quality_idx").on(table.companyId, table.occurredAt.desc(), table.id)
       .where(sql`${table.billingType} = 'unknown' or (${table.costStatus} = 'unpriced' and ${table.billingType} <> 'subscription_included')`),
-    companyOccurredIdx: index("cost_events_company_occurred_idx").on(table.companyId, table.occurredAt),
+    companyOccurredIdx: index("cost_events_company_occurred_cost_idx").on(table.companyId, table.occurredAt, table.costCents).concurrently(),
     companySubscriptionOccurredIdx: index("cost_events_company_subscription_occurred_idx").on(table.companyId, table.subscriptionId, table.occurredAt),
-    companyAgentOccurredIdx: index("cost_events_company_agent_occurred_idx").on(
+    companyAgentOccurredIdx: index("cost_events_company_agent_occurred_cost_idx").on(
       table.companyId,
       table.agentId,
       table.occurredAt,
-    ),
+      table.costCents,
+    ).concurrently(),
     companyProviderOccurredIdx: index("cost_events_company_provider_occurred_idx").on(
       table.companyId,
       table.provider,

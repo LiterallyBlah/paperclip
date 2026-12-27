@@ -5,7 +5,7 @@ import { workspaceProviderOperationSchema } from "@paperclipai/plugin-sdk";
 import { logger } from "../middleware/logger.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 
-type Workspace = typeof executionWorkspaces.$inferSelect;
+type Workspace = Omit<typeof executionWorkspaces.$inferSelect, "remoteWorkspaceDirty">;
 
 export async function retireAbandonedPluginWorkspaceReservation(db: Db, workspace: Workspace): Promise<Workspace | null> {
   if (!workspace.sourceIssueId) return null;

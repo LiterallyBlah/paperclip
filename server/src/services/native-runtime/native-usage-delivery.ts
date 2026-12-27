@@ -73,7 +73,7 @@ function loadNativeUsageReceipts(db: Db, input: Pick<NativeUsageDeliveryInput, "
     // A journaled late tail is durable evidence, not an accepted delivery. Keep
     // replaying it through the explicit reconciliation response after restart.
     sql`not exists (select 1 from ${heartbeatRuns} r where r.id = ${runUsageReceipts.runId}
-      and r.company_id = ${runUsageReceipts.companyId} and r.usage_json->>'accountingLateReceiptPending' = 'true'
+      and r.company_id = ${runUsageReceipts.companyId} and r.accounting_late_receipt_pending = true
       and (r.usage_json->>'accountingLateReceiptId' = ${runUsageReceipts.id}::text
         or coalesce(r.usage_json->'accountingLateReceiptDebts', '{}'::jsonb) ? ${runUsageReceipts.id}::text))`)).orderBy(asc(runUsageReceipts.sequence));
 }

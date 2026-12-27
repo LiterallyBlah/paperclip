@@ -8,6 +8,7 @@ import {
   type ParticipationCandidateArchiveRow,
 } from "./issue-participation-candidates.js";
 import { selectSearchCandidatePage } from "./issue-search-candidates.js";
+import { withSearchStatementTimeout } from "./search-statement-timeout.js";
 import {
   selectPriorityCandidatePage,
   selectUpdatedCandidatePage,
@@ -162,7 +163,7 @@ export async function selectIssueListCandidatePage(
   }
 
   if (hasSearch) {
-    return measure(() => selectSearchCandidatePage(db, {
+    return measure(() => withSearchStatementTimeout(db, (tx) => selectSearchCandidatePage(tx, {
       companyId,
       taskSearch,
       baseConditions,
@@ -171,7 +172,7 @@ export async function selectIssueListCandidatePage(
       sortDir: filters?.sortDir,
       limit,
       offset,
-    }));
+    })));
   }
 
   if (filters?.issueIds) {

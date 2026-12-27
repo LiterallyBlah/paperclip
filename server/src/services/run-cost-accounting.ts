@@ -471,7 +471,7 @@ function actionableRunAccounting(at: Date = new Date()) {
   return and(
     eq(heartbeatRuns.costAccountingPending, true), inArray(heartbeatRuns.status, terminalStatuses),
     or(and(sql`${heartbeatRuns.costAccountedAt} is not null`,
-      or(sql`${heartbeatRuns.usageJson}->>'accountingLateReceiptPending' is distinct from 'true'`,
+      or(eq(heartbeatRuns.accountingLateReceiptPending, false),
         sql`${heartbeatRuns.usageJson}->>'accountingLateReceiptId' is distinct from ${heartbeatRuns.usageJson}->>'accountingLateReceiptAttemptedId'`)), and(
       sql`${heartbeatRuns.costAccountedAt} is null`,
       or(sql`(${captureFailureBoundPassed(at)})`, and(

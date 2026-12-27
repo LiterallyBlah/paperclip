@@ -102,8 +102,8 @@ describe.skipIf(!support.supported)("budget exposure of runs and unpriced charge
       };
     } });
     expect(await computeObservedSpend(explained, f.policy, now)).toMatchObject({ pendingRunCount: 8, unpricedEventCount: 2000 });
-    expect(plan).toContain("heartbeat_runs_company_late_receipt_pending_idx");
-    expect(plan).toContain("heartbeat_runs_company_lost_receipt_idx");
+    expect(plan).toContain("heartbeat_runs_company_late_receipt_flag_idx");
+    expect(plan).toContain("heartbeat_runs_company_receipt_lost_flag_idx");
     expect(plan).not.toMatch(/Seq Scan on heartbeat_runs/);
     // Unpacking usage_json takes several buffers per run; an index answer two or three.
     expect(Number(/Buffers: shared hit=(\d+)/.exec(plan)?.[1])).toBeLessThan(2000 * 4);

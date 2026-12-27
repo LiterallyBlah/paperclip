@@ -16,9 +16,11 @@ import {
   taskSearchFuzzyCondition,
   taskSearchIdentStarts,
   taskSearchIssueBitmask,
+  taskSearchIssueTermProbes,
   taskSearchIssueTerms,
   taskSearchScore,
   taskSearchTermMatch,
+  taskSearchTermProbe,
   taskSearchTitleTerms,
   type TaskSearch,
 } from "./task-search.js";
@@ -70,7 +72,7 @@ async function probeRareTokenCandidateSuperset(
   if (n === 0) return [];
   if (n < 2 && !options?.allowSingleToken) return undefined;
   const probeCap = options?.probeCap ?? RARE_TOKEN_PROBE_CAP;
-  const issueTerms = taskSearchIssueTerms(taskSearch);
+  const issueTerms = taskSearchIssueTermProbes(taskSearch);
   const identStarts = taskSearchIdentStarts(taskSearch);
   const capPlusOne = probeCap + 1;
   const issueFilter = options?.issueScopeFilter
@@ -91,15 +93,15 @@ async function probeRareTokenCandidateSuperset(
        FROM issue_comments c
        WHERE c.company_id = ${companyId}
          AND c.deleted_at IS NULL
-         AND ${taskSearchTermMatch(sql`c.body`, taskSearch, index)}
+         AND ${taskSearchTermProbe(sql`c.body`, taskSearch, index)}
        LIMIT ${capPlusOne})
       UNION ALL
       (SELECT ${index}::int AS ord, 'd'::text AS src, d.issue_id::text AS id
        FROM issue_documents d
        JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
        WHERE d.company_id = ${companyId}
-         AND (${taskSearchTermMatch(sql`body.title`, taskSearch, index)}
-              OR ${taskSearchTermMatch(sql`body.latest_body`, taskSearch, index)})
+         AND (${taskSearchTermProbe(sql`body.title`, taskSearch, index)}
+              OR ${taskSearchTermProbe(sql`body.latest_body`, taskSearch, index)})
        LIMIT ${capPlusOne})
     `),
     sql`
