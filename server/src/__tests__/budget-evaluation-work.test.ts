@@ -142,7 +142,7 @@ postgres("independent accounting and deferred budget decisions", () => {
       sql`lock table cost_events in access exclusive mode`]);
     try {
       const work = flushBudgetEvaluationWork(db, f);
-      expect(await Promise.race([work, new Promise(resolve => setTimeout(resolve, 5000, "blocked"))])).toBe(1);
+      expect(await Promise.race([work, new Promise(resolve => setTimeout(resolve, 5000, "blocked"))])).toBe(1); // test-budget:allow-sleep: deadline that elapses only when the test fails
     } finally { await release(); }
     expect(await pending(f.companyId)).toHaveLength(0);
     expect(await held(f.agentId)).toBe(false);
