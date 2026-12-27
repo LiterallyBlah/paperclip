@@ -17,18 +17,29 @@ export async function captureClientQueries<T>(
   fn: () => Promise<T>,
 ): Promise<{ result: T; queries: CapturedQuery[] }> {
   const queries: CapturedQuery[] = [];
-  const client = planDb.$client as unknown as { unsafe: (...args: unknown[]) => unknown };
-  const origUnsafe = client.unsafe.bind(client);
-  client.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
-    if (typeof query === "string") {
-      queries.push({ query, params: Array.isArray(params) ? params : [] });
-    }
-    return origUnsafe(query, params, opts);
+  type Client = { unsafe: (...args: unknown[]) => unknown; begin?: (...args: unknown[]) => unknown };
+  const client = planDb.$client as unknown as Client;
+  const record = (target: Client) => {
+    const original = target.unsafe;
+    const run = original.bind(target);
+    target.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
+      if (typeof query === "string") queries.push({ query, params: Array.isArray(params) ? params : [] });
+      return run(query, params, opts);
+    };
+    return original;
+  };
+  const origUnsafe = record(client);
+  // A transaction runs its queries on its own client, so record that one too.
+  const origBegin = client.begin!;
+  client.begin = (...args: unknown[]) => {
+    const body = args.pop() as (tx: Client) => unknown;
+    return origBegin.call(client, ...args, (tx: Client) => { record(tx); return body(tx); });
   };
   try {
     return { result: await fn(), queries };
   } finally {
     client.unsafe = origUnsafe;
+    client.begin = origBegin;
   }
 }
 

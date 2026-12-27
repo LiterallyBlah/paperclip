@@ -6,6 +6,7 @@ import {
   agents,
   companies,
   createDb,
+  type Db,
   documents,
   issueComments,
   issueDocuments,
@@ -29,6 +30,8 @@ import {
   companySearchService,
 } from "../services/company-search.js";
 import { issueReadSqlCondition, projectReadSqlCondition } from "../services/authorization.js";
+import { withSearchStatementTimeout } from "../services/search-statement-timeout.js";
+import { parseTaskSearch, taskSearchTermMatch, taskSearchTermProbe } from "../services/task-search.js";
 import { issueService } from "../services/issues.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_COMPANY_SEARCH_TEST_DATABASE_URL");
@@ -1055,6 +1058,38 @@ describeEmbeddedPostgres("companySearchService", () => {
     } finally {
       if (previousMode === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
       else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousMode;
+    }
+  });
+
+  const statementTimeout = async (on: Db) => (await on.execute<{ ms: string }>(sql`select current_setting('statement_timeout') as ms`))[0]!.ms;
+
+  it("stops a search at its limit with a clear error", async () => {
+    await expect(withSearchStatementTimeout(db, (tx) => tx.execute(sql`select pg_sleep(20)`), 50))
+      .rejects.toMatchObject({ status: 503, details: { code: "search_timeout" } });
+    await expect(withSearchStatementTimeout(db, (tx) => tx.execute(sql`select 1 / 0`))).rejects.not.toMatchObject({ status: 503 });
+  });
+
+  it("keeps a shorter limit and gives a caller's transaction its own limit back", async () => {
+    await db.transaction(async (transaction) => {
+      const tx = transaction as unknown as Db;
+      await tx.execute(sql`set local statement_timeout = '30s'`);
+      expect(await withSearchStatementTimeout(tx, statementTimeout)).toBe("10s");
+      expect(await statementTimeout(tx)).toBe("30s");
+      await tx.execute(sql`set local statement_timeout = '5s'`);
+      expect(await withSearchStatementTimeout(tx, statementTimeout)).toBe("5s");
+    });
+  });
+
+  it("finds the same text with the indexable two-letter form", async () => {
+    const texts = ["UI", "ui", "the ui.", "build", "quick", "uix", "a-ui-b", "x_ui", "é ui", "ui9", "9ui", "(UI)", "line\nui", "pui ui", "uiuiui", "u i", "", "—ui—",
+      `${"filler words here ".repeat(400)}uighur ${"more text ".repeat(400)}`];
+    for (const term of ["ui", "u", "uix", "u9"]) {
+      const search = parseTaskSearch(term);
+      const rows = await db.execute<{ t: string; plain: boolean; probe: boolean }>(sql`
+        select t, ${taskSearchTermMatch(sql`t`, search, 0)} as plain, ${taskSearchTermProbe(sql`t`, search, 0)} as probe
+        from unnest(array[${sql.join(texts.map((text) => sql`${text}`), sql`, `)}]::text[]) t`);
+      expect(rows.filter((row) => row.plain !== row.probe)).toEqual([]);
+      if (term === "ui") expect(rows.filter((row) => row.plain).length).toBeGreaterThan(8);
     }
   });
 });
