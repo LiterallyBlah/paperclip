@@ -1,0 +1,29 @@
+name: Red proof
+on:
+  push:
+    branches: [proof/ssh-runtime-folder-red]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        sweep: ["on", "off"]
+    name: sweep ${{ matrix.sweep }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version-file: .nvmrc
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with:
+          version: 9.15.4
+      - uses: ./.github/actions/setup-ci-dependencies
+      - if: matrix.sweep == 'off'
+        run: |
+          sed -i 's|^      const startedAt = Date.now();|      if (Date.now() > 0) return { removed: 0 };\n&|' server/src/services/heartbeat/ssh-runtime-folders.ts
+          git diff --exit-code server && exit 1 || true
+      - run: pnpm exec vitest run --project @paperclipai/server server/src/__tests__/ssh-pending-cleanup-reconciliation.test.ts --reporter=verbose
