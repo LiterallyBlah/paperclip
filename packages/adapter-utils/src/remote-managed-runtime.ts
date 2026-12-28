@@ -9,6 +9,7 @@ import {
   restoreWorkspaceFromSshExecution,
   syncDirectoryToSsh,
 } from "./ssh.js";
+import { createSshPrivateRuntimeCommand, isSshPrivateRuntimeFolder, removeSshPrivateRuntimeCommand } from "./ssh-private-runtime.js";
 import {
   mergeExcludes,
   referencedSourceIgnoreExcludeEntries,
@@ -158,7 +159,7 @@ export async function prepareRemoteManagedRuntime(input: {
   let privateRuntimeDir: string | null = null;
   const cleanupPrivateRuntime = async () => {
     if (!privateRuntimeDir) return;
-    await runSshCommand(input.spec, `rm -rf -- ${shellQuote(privateRuntimeDir)}`, { timeoutMs: 15_000 });
+    await runSshCommand(input.spec, removeSshPrivateRuntimeCommand(privateRuntimeDir), { timeoutMs: 60_000 });
     privateRuntimeDir = null;
   };
 
@@ -203,9 +204,11 @@ export async function prepareRemoteManagedRuntime(input: {
   const assetDirs: Record<string, string> = {};
   try {
     if (input.privateRuntime) {
-      const result = await runSshCommand(input.spec, "umask 077; mktemp -d /tmp/paperclip-ssh-runtime.XXXXXXXXXX", { timeoutMs: 15_000 });
+      // A retained folder serves later runs too, so it does not name this one.
+      const result = await runSshCommand(input.spec,
+        createSshPrivateRuntimeCommand(input.retainRuntime ? null : input.runId), { timeoutMs: 15_000 });
       const directory = result.stdout.trim();
-      if (!/^\/tmp\/paperclip-ssh-runtime\.[A-Za-z0-9]+$/.test(directory)) throw new Error("SSH private runtime directory unavailable");
+      if (!isSshPrivateRuntimeFolder(directory)) throw new Error("SSH private runtime directory unavailable");
       runtimeRootDir = privateRuntimeDir = directory;
     }
     for (const asset of input.assets ?? []) {

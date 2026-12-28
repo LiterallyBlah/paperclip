@@ -102,8 +102,8 @@ describe("remote managed runtime", () => {
     await first.restoreWorkspace();
     expect(restore).toHaveBeenCalledTimes(1);
     expect(restore).toHaveBeenCalledWith(expect.objectContaining({ assetDir: "/tmp/paperclip-ssh-runtime.first/home" }));
-    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/paperclip-ssh-runtime.first'", expect.anything());
-    expect(runSshCommand.mock.calls.some(call => call[1] === "rm -rf -- '/tmp/paperclip-ssh-runtime.second'")).toBe(false);
+    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), expect.stringContaining("rm -rf -- '/tmp/paperclip-ssh-runtime.first'"), expect.anything());
+    expect(runSshCommand.mock.calls.some(call => call[1]?.includes("rm -rf -- '/tmp/paperclip-ssh-runtime.second'"))).toBe(false);
     expect(prepareWorkspaceForSshExecution).not.toHaveBeenCalled();
     await second.restoreWorkspace();
   });
@@ -135,7 +135,7 @@ describe("remote managed runtime", () => {
     });
     if (phase === "staging") await expect(prepare).rejects.toThrow("staging failed");
     else await expect((await prepare).restoreWorkspace()).rejects.toThrow("refresh failed");
-    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/paperclip-ssh-runtime.failed'", expect.anything());
+    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), expect.stringContaining("rm -rf -- '/tmp/paperclip-ssh-runtime.failed'"), expect.anything());
   });
 
   it("restores runtime assets without restoring an in-place SSH workspace", async () => {

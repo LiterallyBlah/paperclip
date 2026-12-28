@@ -1,11 +1,11 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { and, eq, ne, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -43,6 +43,7 @@ import {
   SSH_EXECUTION_EXIT_KEY,
 } from "../services/ssh-pending-cleanup-reconciliation.js";
 
+import { createSshPrivateRuntimeCommand } from "@paperclipai/adapter-utils/ssh-private-runtime";
 import { logger } from "../middleware/logger.js";
 import { findUnconfirmedRemoteRun, parseRemoteRunProcessResult, REMOTE_PROCESS_CHECK_KEY,
   REMOTE_PROCESS_CONFIRM_WINDOW_MS, type RemoteRunProcessCommand } from "../services/heartbeat/remote-run-process.js";
@@ -472,6 +473,109 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
       expect(await lease(seeded.leaseId)).toMatchObject({ status: "expired", cleanupStatus: "success" });
       expect(await hasPendingRunCleanup(db, seeded.companyId, seeded.runId)).toBe(false);
     }, 60_000);
+
+    describe("runtime folders of ended runs", () => {
+      const REAL = "/tmp/paperclip-ssh-runtime.";
+      let root = "";
+      beforeEach(() => { root = mkdtempSync(join(tmpdir(), "paperclip-runtime-folders-")); });
+      afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+
+      /** The real commands run here, with the target's /tmp moved into a test folder. */
+      const movedTarget = () => {
+        const run = localTarget();
+        return vi.fn<RemoteRunProcessCommand>(async (config, command, options) => {
+          const { stdout } = await run(config, command.replaceAll(REAL, `${root}/paperclip-ssh-runtime.`), options);
+          return { stdout: stdout.replaceAll(`${root}/paperclip-ssh-runtime.`, REAL) };
+        });
+      };
+      async function folderOf(runId: string | null) {
+        const { stdout } = await movedTarget()({} as never, createSshPrivateRuntimeCommand(runId), { timeoutMs: 15_000 });
+        const folder = stdout.trim().replace(REAL, `${root}/paperclip-ssh-runtime.`);
+        // Go's module cache has no write permission, so a plain rm -rf fails on it.
+        mkdirSync(join(folder, "config/mod"), { recursive: true });
+        writeFileSync(join(folder, "config/mod/go.mod"), "module x");
+        chmodSync(join(folder, "config/mod"), 0o555);
+        return folder;
+      }
+      /** The two steps of one pass of the server's lease cleanup worker. */
+      async function cleanupPass(command: RemoteRunProcessCommand) {
+        const heartbeat = sweeper(command);
+        await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        await heartbeat.sshRuntimeFolders.sweep();
+        return heartbeat;
+      }
+      const secondLiveRun = async (seeded: { companyId: string; agentId: string; environmentId: string }) => {
+        const runId = await insertRun({ ...seeded, status: "running", exitCode: null, finishedAt: null });
+        await insertLease({ ...seeded, runId, status: "active" });
+        return await folderOf(runId);
+      };
+
+      it.each(["cancelled", "stopped with the server"])("removes the folder of a run that is %s, and keeps a live run's", async how => {
+        const seeded = await detachedRun();
+        await pauseAgent(seeded.agentId);
+        const ended = await folderOf(seeded.runId), live = await secondLiveRun(seeded);
+        await cleanupPass(movedTarget());
+        expect([existsSync(ended), existsSync(live)]).toEqual([true, true]);
+
+        if (how === "cancelled") await sweeper(movedTarget()).cancelRun(seeded.runId);
+        else await sweeper(movedTarget()).drainRunningRunsForShutdown("SIGTERM", new Date(), [seeded.runId]);
+        expect((await readRun(seeded.runId)).status).toBe(how === "cancelled" ? "cancelled" : "interrupted");
+        expect(existsSync(ended)).toBe(true);
+        // A new service is the next server start.
+        await cleanupPass(movedTarget());
+        expect([existsSync(ended), existsSync(live)]).toEqual([false, true]);
+      }, 60_000);
+
+      it("keeps the folder until the target confirms that the stopped run is gone", async () => {
+        const seeded = await detachedRun();
+        await pauseAgent(seeded.agentId);
+        const folder = await folderOf(seeded.runId), moved = movedTarget();
+        await sweeper(moved).cancelRun(seeded.runId);
+        await cleanupPass(async (config, command, options) =>
+          command.includes("paperclip-run-process") ? { stdout: `${RESULT} still_running\n` } : await moved(config, command, options));
+        expect(existsSync(folder)).toBe(true);
+      }, 60_000);
+
+      it("leaves every folder alone that does not belong to an ended run", async () => {
+        const seeded = await seed();
+        const runId = await insertRun(seeded);
+        await insertLease({ ...seeded, runId, status: "released" });
+        const otherHostRun = await insertRun(seeded);
+        await insertLease({ ...seeded, runId: otherHostRun, status: "released", providerLeaseId: "ssh://agent@other.invalid:22/srv/work" });
+        const ended = await folderOf(runId);
+        const link = join(root, "paperclip-ssh-runtime.link"), aside = join(root, "someone-elses");
+        mkdirSync(aside);
+        writeFileSync(join(aside, ".paperclip-run-id"), `${runId}\n`);
+        symlinkSync(aside, link);
+        // No run name, a run of another Paperclip server, a run on another host, a different folder name.
+        const kept = [await folderOf(null), await folderOf(randomUUID()), await folderOf(otherHostRun), link, aside];
+        await sweeper(movedTarget()).sshRuntimeFolders.sweep();
+        expect(existsSync(ended)).toBe(false);
+        expect(kept.map(path => existsSync(path))).toEqual(kept.map(() => true));
+      }, 60_000);
+
+      it("retries an unreachable host for a limited time and makes no call while nothing changes", async () => {
+        const seeded = await seed();
+        const runId = await insertRun(seeded);
+        await insertLease({ ...seeded, runId, status: "released" });
+        const down = unreachable(), folders = sweeper(down).sshRuntimeFolders;
+        await folders.sweep();
+        expect(down).toHaveBeenCalledTimes(1);
+        const clock = vi.spyOn(Date, "now");
+        try {
+          for (let calls = 2; folders.nextAt() !== null; calls += 1) {
+            const at = folders.nextAt()!;
+            clock.mockReturnValue(at - 1);
+            await folders.sweep();
+            expect(down).toHaveBeenCalledTimes(calls - 1);
+            clock.mockReturnValue(at);
+            await folders.sweep();
+            expect(down).toHaveBeenCalledTimes(calls);
+          }
+        } finally { clock.mockRestore(); }
+        expect(down).toHaveBeenCalledTimes(6);
+      }, 60_000);
+    });
 
     it("does not signal a marked process that is older than its run", async () => {
       const seeded = await detachedRun();

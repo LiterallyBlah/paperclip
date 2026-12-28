@@ -58,6 +58,7 @@ import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { readEnvironmentStopFailure, type PluginEnvironmentStopFailure } from "@paperclipai/plugin-sdk";
 import { isSshPendingCleanupLease, reconcileSshPendingCleanup, SSH_UNSUPPORTED_CLEANUP_OPERATION } from "../ssh-pending-cleanup-reconciliation.js";
 import { createRemoteCheckQueue, createRemoteProcessPass, createRemoteRunProcesses, REMOTE_PROCESS_CONFIRM_WINDOW_MS, type RemoteProcessPass, type RemoteRunProcessCommand } from "./remote-run-process.js";
+import { createSshRuntimeFolderSweep } from "./ssh-runtime-folders.js";
 import { runUsedConversationAdapter } from "../conversation-continuation.js";
 import { legacyExecutionNeedsReconciliationWithEvidence, settleShutdownStoppedGatewayRun, terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
@@ -449,6 +450,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   const executesHere = (runId: string) =>
     activeRunExecutions.has(runId) || runningProcesses.has(runId) || adapterExecutionControls.has(runId);
+
+  const sshRuntimeFolders = createSshRuntimeFolderSweep(db, executesHere, dependencies.remoteRunProcessCommand);
 
   /** A finished SSH run without an observed exit: ask its target, stop what
    * remains, and settle the lease from that answer. A run that is not
@@ -3503,6 +3506,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     registerNativeEnvironmentSettlementWork: nativeEnvironmentSettlement.register,
     registerScheduledRetryCancellationWork: scheduledRetryCancellation.register,
     sweepPendingCleanupLeases,
+    sshRuntimeFolders,
     markNativeOwnershipUnverified,
     prepareHotRestartShutdown,
     reconcileHotRestartAdoption,

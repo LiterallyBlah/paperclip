@@ -1145,6 +1145,7 @@ export function heartbeatService(
   const {
     registerResidualRecoveryWork: registerResidualRecoveryOwner,
     sweepPendingCleanupLeases,
+    sshRuntimeFolders,
     markNativeOwnershipUnverified,
     prepareHotRestartShutdown,
     reconcileHotRestartAdoption,
@@ -4947,6 +4948,7 @@ export function heartbeatService(
     reapOrphanedRuns,
     sweepOrphanedActiveLeases,
     sweepPendingCleanupLeases,
+    sshRuntimeFolders,
     // Override-aware scheduling-suppression check (honors the worktree
     // run-execution experimental setting). Callers outside the service that
     // gate on suppression should prefer this over the env-only resolver.

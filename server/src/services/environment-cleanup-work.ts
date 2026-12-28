@@ -10,6 +10,8 @@ export function registerEnvironmentCleanupWork(
   input: {
     sweepPending: (backoffMs: number) => Promise<unknown>;
     historical?: { sweep: () => Promise<unknown>; hasPending: () => Promise<boolean> };
+    /** The next retry that only the sweep's own process knows about. */
+    nextRetryAt?: () => number | null;
     canRun: () => boolean;
     minimumSpacingMs?: number;
   },
@@ -47,7 +49,11 @@ export function registerEnvironmentCleanupWork(
   const pending = register(DELIVERY_QUEUES.environmentCleanup, async () => {
     await input.sweepPending(initial ? 0 : ENVIRONMENT_CLEANUP_RETRY_MS);
     initial = false;
-  }, () => nextEnvironmentCleanupAt(db));
+  }, async () => {
+    const retry = input.nextRetryAt?.() ?? null;
+    const due = await nextEnvironmentCleanupAt(db);
+    return due === null || retry === null ? due ?? retry : Math.min(due, retry);
+  });
   const unsubscribe = subscribeDeferredEnvironmentCleanup(db, pending.wake);
   const historical = input.historical;
   if (historical) register(DELIVERY_QUEUES.historicalCleanup, historical.sweep,

@@ -253,25 +253,32 @@ export function createRemoteCheckQueue<Row extends { run: { id: string } }, Answ
   };
 }
 
+/** The SSH connection that an environment names now, and the start of its lease ids. */
+export async function resolveSshTarget(db: Db, companyId: string, environmentId: string):
+  Promise<{ config: SshConnectionConfig; target: string } | null> {
+  try {
+    const [environment] = await db.select().from(environments).where(eq(environments.id, environmentId));
+    if (environment?.driver !== "ssh") return null;
+    const parsed = await resolveEnvironmentDriverConfigForRuntime(db, companyId, {
+      id: environment.id, driver: "ssh", config: environment.config,
+    });
+    if (parsed.driver !== "ssh") return null;
+    const { username, host, port } = parsed.config;
+    return { config: parsed.config, target: `ssh://${username}@${host}:${port}/` };
+  } catch {
+    return null;
+  }
+}
+
 export function createRemoteRunProcesses(db: Db, command: RemoteRunProcessCommand = runSshCommand) {
   /** Find the run's processes on the lease's own target, and stop any that remain. */
   async function stopOnTarget(run: Run, lease: Lease, pass: RemoteProcessPass): Promise<RemoteRunProcessResult> {
     if (!UUID_RE.test(run.id) || !lease.environmentId) return { state: "unconfirmed", reason: "target_unresolved" };
-    let config: SshConnectionConfig;
-    try {
-      const [environment] = await db.select().from(environments).where(eq(environments.id, lease.environmentId));
-      if (environment?.driver !== "ssh") return { state: "unconfirmed", reason: "target_unresolved" };
-      const parsed = await resolveEnvironmentDriverConfigForRuntime(db, lease.companyId, {
-        id: environment.id, driver: "ssh", config: environment.config,
-      });
-      if (parsed.driver !== "ssh") return { state: "unconfirmed", reason: "target_unresolved" };
-      config = parsed.config;
-    } catch {
-      return { state: "unconfirmed", reason: "target_unresolved" };
-    }
+    const resolved = await resolveSshTarget(db, lease.companyId, lease.environmentId);
+    if (!resolved) return { state: "unconfirmed", reason: "target_unresolved" };
+    const { config, target } = resolved;
     // An edited environment names another machine. Its answer proves nothing
     // about the machine that this run used.
-    const target = `ssh://${config.username}@${config.host}:${config.port}/`;
     if (!lease.providerLeaseId?.startsWith(target)) return { state: "unconfirmed", reason: "target_changed" };
     if (pass.unreachable.has(target)) return { state: "unconfirmed", reason: "unreachable" };
     const maxAgeSec = Math.max(0, Math.ceil((Date.now() - (run.startedAt ?? run.createdAt).getTime()) / 1000)) + START_TOLERANCE_SEC;

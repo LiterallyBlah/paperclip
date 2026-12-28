@@ -1634,10 +1634,13 @@ async function startServerWithDatabaseTeardown(
     if (result.destroyed > 0 || result.capped > 0) {
       logger.info(result, "environment lease cleanup retried sandbox teardowns");
     }
+    // After the leases: a stopped run's folder goes once its lease has settled.
+    await environmentLeaseCleanupHeartbeat.sshRuntimeFolders.sweep();
   };
   const startEnvironmentCleanup = async () => {
     const worker = registerEnvironmentCleanupWork(db, deliveryWork, {
       sweepPending: runEnvironmentLeaseCleanupSweep,
+      nextRetryAt: environmentLeaseCleanupHeartbeat.sshRuntimeFolders.nextAt,
       historical: isCloudManagedInstance() ? historicalCleanup : undefined,
       canRun: () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
       minimumSpacingMs: config.heartbeatSchedulerIntervalMs,
