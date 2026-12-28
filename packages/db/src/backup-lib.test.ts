@@ -765,6 +765,62 @@ describe("runDatabaseBackup", () => {
   );
 
   it(
+    "restores functions and extensions whose schemas hold no tables",
+    async () => {
+      const sourceConnectionString = await createTempDatabase();
+      const restoreConnectionString = await createSiblingDatabase(
+        sourceConnectionString,
+        "paperclip_tableless_schema_restore_target",
+      );
+      const backupDir = createTempDir("paperclip-db-tableless-schema-backup-");
+      const sourceSql = postgres(sourceConnectionString, { max: 1, onnotice: () => {} });
+      const restoreSql = postgres(restoreConnectionString, { max: 1, onnotice: () => {} });
+
+      try {
+        await sourceSql.unsafe(`
+          CREATE SCHEMA "function_only";
+          CREATE FUNCTION "function_only"."count_refs"(tokens text[]) RETURNS integer
+            LANGUAGE sql IMMUTABLE AS $$ SELECT cardinality(tokens) $$;
+          CREATE SCHEMA "Procedure Only";
+          CREATE PROCEDURE "Procedure Only"."noop"() LANGUAGE sql AS $$ SELECT 1 $$;
+          CREATE SCHEMA "enum_only";
+          CREATE TYPE "enum_only"."mood" AS ENUM ('ok', 'bad');
+          CREATE SCHEMA "extension_only";
+          CREATE EXTENSION "fuzzystrmatch" WITH SCHEMA "extension_only";
+          CREATE TABLE "public"."tableless_schema_rows" ("id" integer PRIMARY KEY);
+          INSERT INTO "public"."tableless_schema_rows" VALUES (1), (2);
+        `);
+
+        const result = await runDatabaseBackup({
+          connectionString: sourceConnectionString,
+          backupDir,
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+          filenamePrefix: "paperclip-tableless-schema-test",
+          backupEngine: "javascript",
+        });
+
+        await runDatabaseRestore({
+          connectionString: restoreConnectionString,
+          backupFile: result.backupFile,
+        });
+
+        const [restored] = await restoreSql.unsafe(`
+          SELECT "function_only"."count_refs"(ARRAY['a', 'b', 'c']) AS refs,
+                 "extension_only"."levenshtein"('kitten', 'sitting') AS distance,
+                 'ok'::"enum_only"."mood"::text AS mood,
+                 (SELECT count(*)::int FROM "public"."tableless_schema_rows") AS row_count
+        `);
+        expect(restored).toEqual({ refs: 3, distance: 3, mood: "ok", row_count: 2 });
+        await restoreSql.unsafe(`CALL "Procedure Only"."noop"()`);
+      } finally {
+        await sourceSql.end();
+        await restoreSql.end();
+      }
+    },
+    60_000,
+  );
+
+  it(
     "restores fallback COPY data when child tables are dumped before parent tables",
     async () => {
       const sourceConnectionString = await createTempDatabase();
