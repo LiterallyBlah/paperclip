@@ -858,9 +858,38 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       (seq) => !seq.owner_table || includedTableNames.has(tableKey(seq.owner_schema ?? "public", seq.owner_table)),
     );
 
+    const extensions = await sql<ExtensionDefinition[]>`
+      SELECT
+        e.extname AS extension_name,
+        n.nspname AS schema_name
+      FROM pg_extension e
+      JOIN pg_namespace n ON n.oid = e.extnamespace
+      WHERE e.extname <> 'plpgsql'
+      ORDER BY e.extname
+    `;
+
+    const routines = await sql<{ schema_name: string; definition: string }[]>`
+      SELECT n.nspname AS schema_name, pg_get_functiondef(p.oid) AS definition
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
+        AND p.prokind IN ('f', 'p')
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_depend d
+          WHERE d.classid = 'pg_proc'::regclass
+            AND d.objid = p.oid
+            AND d.deptype = 'e'
+        )
+      ORDER BY n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)
+    `;
+
     const schemas = new Set<string>(includedSchemas);
     for (const seq of sequences) schemas.add(seq.sequence_schema);
-    const extraSchemas = [...schemas].filter((schemaName) => schemaName !== "public");
+    // A schema can hold only functions or an extension and no tables.
+    for (const routine of routines) schemas.add(routine.schema_name);
+    for (const extension of extensions) schemas.add(extension.schema_name);
+    const extraSchemas = [...schemas].filter((schemaName) => schemaName !== "public" && schemaName !== "pg_catalog");
     if (extraSchemas.length > 0) {
       emit("-- Schemas");
       for (const schemaName of extraSchemas) {
@@ -875,15 +904,6 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     }
     if (enums.length > 0) emit("");
 
-    const extensions = await sql<ExtensionDefinition[]>`
-      SELECT
-        e.extname AS extension_name,
-        n.nspname AS schema_name
-      FROM pg_extension e
-      JOIN pg_namespace n ON n.oid = e.extnamespace
-      WHERE e.extname <> 'plpgsql'
-      ORDER BY e.extname
-    `;
     if (extensions.length > 0) {
       emit("-- Extensions");
       for (const extension of extensions) {
@@ -1073,24 +1093,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         && includedTableNames.has(tableKey(fk.target_schema, fk.target_table)),
     );
 
-    // JavaScript backups are used when a worktree seed filters or transforms
-    // table data. Preserve user-defined routines before indexes because an
-    // expression index may depend on a user-defined function.
-    const routines = await sql<{ definition: string }[]>`
-      SELECT pg_get_functiondef(p.oid) AS definition
-      FROM pg_proc p
-      JOIN pg_namespace n ON n.oid = p.pronamespace
-      WHERE ${sql.unsafe(nonSystemSchemaPredicate("n.nspname"))}
-        AND p.prokind IN ('f', 'p')
-        AND NOT EXISTS (
-          SELECT 1
-          FROM pg_depend d
-          WHERE d.classid = 'pg_proc'::regclass
-            AND d.objid = p.oid
-            AND d.deptype = 'e'
-        )
-      ORDER BY n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)
-    `;
+    // Preserve user-defined routines before indexes because an expression index
+    // may depend on a user-defined function.
     if (routines.length > 0) {
       emit("-- Functions and procedures");
       for (const routine of routines) {
