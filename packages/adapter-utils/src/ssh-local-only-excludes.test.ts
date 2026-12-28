@@ -1,12 +1,11 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   prepareWorkspaceForSshExecution,
-  pruneSshRunCopies,
   restoreWorkspaceFromSshExecution,
   type SshRemoteExecutionSpec,
 } from "./ssh.js";
@@ -15,8 +14,7 @@ import { prepareRemoteManagedRuntime } from "./remote-managed-runtime.js";
 const execFileAsync = promisify(execFile);
 
 // BLA-4495: SSH workspace sync must never carry `.scratch-*` or `node_modules`
-// (any depth), restore must leave the local copies untouched, and old run
-// copies under `.paperclip-runtime/runs` are pruned after 48 h.
+// (any depth), and restore must leave the local copies untouched.
 //
 // No sshd is needed: a fake `ssh` on PATH runs the remote command locally, so
 // the real tar pipes, find and restore code paths run against a temp "remote".
@@ -71,7 +69,7 @@ async function expectUploadedWithoutLocalOnly(remote: string) {
   expect(await exists(path.join(remote, "pkg", ".scratch-y"))).toBe(false);
 }
 
-describe("SSH workspace local-only excludes and run-copy retention (BLA-4495)", { timeout: 60_000 }, () => {
+describe("SSH workspace local-only excludes", { timeout: 60_000 }, () => {
   beforeAll(async () => {
     root = await mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-local-only-"));
     const bin = path.join(root, "bin");
@@ -145,7 +143,7 @@ describe("SSH workspace local-only excludes and run-copy retention (BLA-4495)", 
     expect(await exists(path.join(local, "pkg", "node_modules", "remote-only"))).toBe(false);
   });
 
-  it("baseline restore through the managed runtime keeps local entries and prunes only old run copies", async () => {
+  it("baseline restore through the managed runtime keeps local entries", async () => {
     const local = path.join(root, "managed-local");
     const remoteCwd = path.join(root, "managed-remote");
     const runs = path.join(remoteCwd, ".paperclip-runtime", "runs");
@@ -153,67 +151,16 @@ describe("SSH workspace local-only excludes and run-copy retention (BLA-4495)", 
     await git(local, ["init", "-q", "-b", "main"]);
     await git(local, ["add", "src", "README.md", "pkg/keep.ts"]);
     await git(local, ["commit", "-q", "-m", "init"]);
-    const old = new Date(Date.now() - 72 * 3600_000);
-    await mkdir(path.join(runs, "old-run", "workspace"), { recursive: true });
-    await utimes(path.join(runs, "old-run"), old, old);
-
     const prepared = await prepareRemoteManagedRuntime({
       spec: spec(remoteCwd), runId: "current-run", adapterKey: "test", workspaceLocalDir: local,
     });
     expect(prepared.workspaceRemoteDir).toBe(path.join(runs, "current-run", "workspace"));
     await expectUploadedWithoutLocalOnly(prepared.workspaceRemoteDir);
     await writeFile(path.join(prepared.workspaceRemoteDir, "src", "a.txt"), "edited remotely\n");
-    await utimes(path.join(runs, "current-run"), old, old);
 
     await prepared.restoreWorkspace();
 
     expect(await readFile(path.join(local, "src", "a.txt"), "utf8")).toBe("edited remotely\n");
     await expectLocalOnlyIntact(local);
-    expect(await exists(path.join(runs, "old-run"))).toBe(false);
-    expect(await exists(path.join(runs, "current-run"))).toBe(true);
   }, 60_000);
-
-  it("retention removes >48 h run dirs only, keeps fresh and current runs, touches nothing outside runs", async () => {
-    const remoteCwd = path.join(root, "prune-remote");
-    const runtime = path.join(remoteCwd, ".paperclip-runtime");
-    const runs = path.join(runtime, "runs");
-    const old = new Date(Date.now() - 49 * 3600_000);
-    for (const name of ["stale-1", "stale-2", "fresh", "current"]) {
-      await mkdir(path.join(runs, name, "workspace"), { recursive: true });
-      await writeFile(path.join(runs, name, "workspace", "f"), name);
-    }
-    for (const name of ["stale-1", "stale-2", "current"]) await utimes(path.join(runs, name), old, old);
-    await writeFile(path.join(runs, "old-file"), "not a dir");
-    await utimes(path.join(runs, "old-file"), old, old);
-    await mkdir(path.join(runtime, "other-old"), { recursive: true });
-    await utimes(path.join(runtime, "other-old"), old, old);
-    await mkdir(path.join(remoteCwd, "sibling-old"), { recursive: true });
-    await utimes(path.join(remoteCwd, "sibling-old"), old, old);
-
-    await pruneSshRunCopies({ spec: spec(remoteCwd), runsDir: runs, currentRunId: "current" });
-
-    expect(await exists(path.join(runs, "stale-1"))).toBe(false);
-    expect(await exists(path.join(runs, "stale-2"))).toBe(false);
-    expect(await readFile(path.join(runs, "fresh", "workspace", "f"), "utf8")).toBe("fresh");
-    expect(await readFile(path.join(runs, "current", "workspace", "f"), "utf8")).toBe("current");
-    expect(await exists(path.join(runs, "old-file"))).toBe(true);
-    expect(await exists(path.join(runtime, "other-old"))).toBe(true);
-    expect(await exists(path.join(remoteCwd, "sibling-old"))).toBe(true);
-  });
-
-  it("retention is a no-op when runs is missing and only warns when the remote fails", async () => {
-    const remoteCwd = path.join(root, "prune-missing");
-    await expect(pruneSshRunCopies({
-      spec: spec(remoteCwd), runsDir: path.join(remoteCwd, ".paperclip-runtime", "runs"), currentRunId: "x",
-    })).resolves.toBeUndefined();
-    const savedPathInner = process.env.PATH;
-    process.env.PATH = path.join(root, "no-such-bin");
-    try {
-      await expect(pruneSshRunCopies({
-        spec: spec(remoteCwd), runsDir: path.join(remoteCwd, "runs"), currentRunId: "x",
-      })).resolves.toBeUndefined();
-    } finally {
-      process.env.PATH = savedPathInner;
-    }
-  });
 });

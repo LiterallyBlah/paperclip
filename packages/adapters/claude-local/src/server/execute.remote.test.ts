@@ -314,6 +314,11 @@ describe("claude remote execution", () => {
     const workspace = path.join(root, "workspace"), home = path.join(root, "selected");
     await mkdir(workspace); await mkdir(home);
     runSshCommand.mockImplementationOnce(async () => ({ stdout: "/tmp/paperclip-ssh-runtime.failed\n", stderr: "" }))
+      // The marker of the run's workspace copy.
+      .mockImplementationOnce(async (_spec, command) => {
+        expect(command).toContain(".paperclip-run-copy");
+        return { stdout: "", stderr: "" };
+      })
       .mockRejectedValueOnce(new Error("fixture materialization failure"));
     await expect(execute({ runId: "failed", agent: { id: "agent-1", companyId: "company-1", name: "Selected", adapterType: "claude_local", adapterConfig: {} },
       runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },

@@ -486,9 +486,6 @@ export async function createSshAuthArgs(
  */
 export const SSH_WORKSPACE_LOCAL_ONLY_EXCLUDES = ["*/node_modules", "*/.scratch-*"] as const;
 
-/** Remote run copies older than this are pruned after each SSH run. */
-export const SSH_RUN_COPY_RETENTION_MINUTES = 48 * 60;
-
 function tarExcludeArgs(exclude: string[] | undefined): string[] {
   const combined = ["._*", ...(exclude ?? [])];
   return combined.flatMap((entry) => ["--exclude", entry]);
@@ -2272,30 +2269,6 @@ async function restoreWorkspaceRootFromSsh(input: {
     onProgress: input.onProgress,
     progressLabel: input.progressLabel,
   });
-}
-
-/**
- * Removes run copies (direct children of `runsDir`) older than the retention
- * window, never `currentRunId`, never anything outside `runsDir`. Best effort:
- * a failure logs a warning and never fails the run.
- */
-export async function pruneSshRunCopies(input: {
-  spec: SshConnectionConfig;
-  runsDir: string;
-  currentRunId: string;
-  retentionMinutes?: number;
-}): Promise<void> {
-  const minutes = Math.max(1, Math.floor(input.retentionMinutes ?? SSH_RUN_COPY_RETENTION_MINUTES));
-  const runsDir = shellQuote(input.runsDir);
-  const script = [
-    `[ -d ${runsDir} ] || exit 0`,
-    `find ${runsDir} -mindepth 1 -maxdepth 1 -type d -mmin +${minutes} ! -name ${shellQuote(input.currentRunId)} -exec rm -rf -- {} +`,
-  ].join("\n");
-  try {
-    await runSshScript(input.spec, script, { timeoutMs: 120_000, maxBuffer: 256 * 1024 });
-  } catch (error) {
-    console.warn(`[paperclip] Could not prune old SSH run copies in ${input.runsDir}; continuing. ${String(error)}`);
-  }
 }
 
 export async function ensureSshWorkspaceReady(

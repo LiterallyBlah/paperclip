@@ -833,9 +833,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       try {
         await providerStop.collectBeforeRestore();
       } finally {
+        // The restore removes the run's remote folder, which the bridge uses.
         await Promise.all([
-          paperclipBridge?.stop(),
-          restoreRemoteWorkspace?.(),
+          (async () => {
+            try { await paperclipBridge?.stop(); } finally { await restoreRemoteWorkspace?.(); }
+          })(),
           localSkillsDir ? fs.rm(path.dirname(localSkillsDir), { recursive: true, force: true }).catch(() => undefined) : Promise.resolve(),
         ]);
       }
