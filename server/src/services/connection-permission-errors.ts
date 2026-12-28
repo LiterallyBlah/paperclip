@@ -10,3 +10,12 @@ export function isInsufficientConnectionScope(response: Pick<Response, "status" 
   } catch { return false; }
 }
 export const INSUFFICIENT_CONNECTION_SCOPE_MESSAGE = "The provider has not granted the permissions needed for this action. Reconnect this connection and allow the required read and write access.";
+
+/**
+ * A tool call that needs a scope the grant lacks fails on its own. It marks the
+ * connection `degraded` with this message so the UI can offer a reconnect, but
+ * the tools the granted scopes cover stay usable and discoverable.
+ */
+export function isScopeLimitedConnectionHealth(connection: { healthStatus: string; healthMessage?: string | null }): boolean {
+  return connection.healthStatus === "degraded" && connection.healthMessage === INSUFFICIENT_CONNECTION_SCOPE_MESSAGE;
+}
