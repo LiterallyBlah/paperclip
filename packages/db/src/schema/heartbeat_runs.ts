@@ -56,6 +56,11 @@ export const heartbeatRuns = pgTable(
     exitCode: integer("exit_code"),
     signal: text("signal"),
     costAccountingPending: boolean("cost_accounting_pending").notNull().default(false),
+    // Copies of flags inside usage_json, kept by the trigger
+    // heartbeat_runs_set_accounting_flags on every write of usage_json. Never
+    // write them directly.
+    accountingLateReceiptPending: boolean("accounting_late_receipt_pending").notNull().default(false),
+    accountingReceiptLost: boolean("accounting_receipt_lost").notNull().default(false),
     costAccountedAt: timestamp("cost_accounted_at", { withTimezone: true }),
     accountingProjectionVersion: text("accounting_projection_version"),
     accountingLastAttemptAt: timestamp("accounting_last_attempt_at", { withTimezone: true }),
@@ -194,17 +199,14 @@ export const heartbeatRuns = pgTable(
     // index, or it reads usage_json of every run the agent ever finished.
     companyCostPendingIdx: index("heartbeat_runs_company_cost_pending_idx").on(table.companyId, table.agentId)
       .where(sql`${table.costAccountingPending} = true`).concurrently(),
-    companyLateReceiptPendingIdx: index("heartbeat_runs_company_late_receipt_pending_idx").on(table.companyId, table.agentId)
-      .where(sql`(${table.usageJson}->>'accountingLateReceiptPending') = 'true'`).concurrently(),
+    companyLateReceiptPendingIdx: index("heartbeat_runs_company_late_receipt_flag_idx").on(table.companyId, table.agentId)
+      .where(sql`${table.accountingLateReceiptPending} = true`).concurrently(),
     // Runs whose final charge settled without its receipt. Budget exposure asks
-    // this once per unpriced charge; the predicate must stay identical to
-    // `lostReceipt` in the server's budget-exposure.ts, or each question
-    // unpacks that run's usage_json again.
-    companyLostReceiptIdx: index("heartbeat_runs_company_lost_receipt_idx").on(table.companyId, table.id)
-      .where(sql`(${table.usageJson}->>'accountingReceiptUnavailable') = 'true'
-        or (${table.usageJson}->>'accountingClosureTimedOut') = 'true'
-        or (${table.usageJson}->>'accountingCaptureFailed') = 'true'
-        or (${table.usageJson}->'pricingProvenance'->>'evidence') like '%lost on restore%'`).concurrently(),
+    // this once per unpriced charge. Index only plain columns here: ANALYZE
+    // evaluates every partial index predicate for each sampled row, so one that
+    // reads usage_json unpacks every sampled run's stored JSON.
+    companyLostReceiptIdx: index("heartbeat_runs_company_receipt_lost_flag_idx").on(table.companyId, table.id)
+      .where(sql`${table.accountingReceiptLost} = true`).concurrently(),
     costAccountingPendingIdx: index("heartbeat_runs_cost_accounting_pending_idx").on(table.updatedAt, table.id).where(sql`${table.costAccountingPending} = true`),
     costDataQualityIdx: index("heartbeat_runs_cost_data_quality_idx")
       .on(table.companyId, sql`coalesce(${table.finishedAt}, ${table.createdAt}) desc`, table.id)

@@ -23,7 +23,7 @@ async function inspect(tx: Db, companyId: string): Promise<AccountingInspection>
     actual: { baseline: "missing" }, expected: { baseline: "reconciled" } });
   const late = await tx.select({ id: heartbeatRuns.id, error: heartbeatRuns.accountingLastError })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
-      sql`${heartbeatRuns.usageJson}->>'accountingLateReceiptPending' = 'true'`));
+      sql`${heartbeatRuns.accountingLateReceiptPending} = true`));
   for (const row of late) findings.push({ kind: "receipt_mismatch", entityId: row.id, repairable: false,
     actual: { error: row.error ?? "late_usage_requires_reconciliation" }, expected: { lateReceipt: "reconciled" } });
   const incomplete = await tx.execute<{ id: string; acknowledged: boolean; events: number }>(sql`

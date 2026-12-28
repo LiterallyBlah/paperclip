@@ -168,7 +168,7 @@ export interface HeartbeatRuntimeExecutionInput {
     runOptions: Selection["recovery"];
   };
   workspace: {
-    persistedExecutionWorkspace: typeof executionWorkspaces.$inferSelect | null;
+    persistedExecutionWorkspace: Omit<typeof executionWorkspaces.$inferSelect, "remoteWorkspaceDirty"> | null;
     executionWorkspace: RealizedExecutionWorkspace;
     executionTarget: Selection["workspace"]["executionTarget"];
     workspaceOperationRecorder: ReturnType<ReturnType<typeof workspaceOperationService>["createRecorder"]>;

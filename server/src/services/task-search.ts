@@ -46,6 +46,19 @@ export function taskSearchTermMatch(field: SQL, search: TaskSearch, index: numbe
     ? sql`(${literal} AND ${field} ~* ${`(^|[^[:alnum:]])${term}`})`
     : literal;
 }
+/**
+ * `taskSearchTermMatch` for reads that stop at a row limit. A two-letter term
+ * has no trigram in its ILIKE pattern or regex, so those alone read every row
+ * when the term is rare. `%>` adds the word-start trigrams: a word that starts
+ * with the term shares two of its three, 0.67 against the default threshold of
+ * 0.6, so it never drops a match. It is slower per matching row, so unlimited
+ * reads keep the plain form.
+ */
+export function taskSearchTermProbe(field: SQL, search: TaskSearch, index: number): SQL<boolean> {
+  const term = search.tokens[index]!;
+  const match = taskSearchTermMatch(field, search, index);
+  return /^[a-z]{2}$/.test(term) ? sql`(${match} AND ${field} %> ${term})` : match;
+}
 export function taskSearchFieldMatch(field: SQL, search: TaskSearch): SQL<boolean> {
   return search.tokens.length === 0 ? sql`false`
     : sql`(${sql.join(search.tokens.map((_, index) => taskSearchTermMatch(field, search, index)), sql` OR `)})`;
@@ -83,6 +96,12 @@ export function taskSearchIssueTerms(search: TaskSearch): SQL<boolean>[] {
     ${titleTerms[index]!} OR ${taskSearchTermMatch(sql`issues.identifier`, search, index)}
     OR ${taskSearchTermMatch(sql`issues.description`, search, index)}
   )`);
+}
+export function taskSearchIssueTermProbes(search: TaskSearch): SQL<boolean>[] {
+  return search.patterns.map((_, index) => sql`(${sql.join(
+    [sql`issues.title`, sql`issues.identifier`, sql`issues.description`].map((field) => taskSearchTermProbe(field, search, index)),
+    sql` OR `,
+  )})`);
 }
 export function taskSearchWordTerms(search: TaskSearch): SQL<boolean>[] {
   return search.tokens.map((token) => {

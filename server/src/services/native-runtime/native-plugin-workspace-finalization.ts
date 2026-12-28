@@ -33,7 +33,7 @@ function readBranchName(value: unknown): string | null {
 export async function inspectPluginWorkspaceForFinalization(
   db: Db,
   workers: WorkspaceWorkers | undefined,
-  workspace: typeof executionWorkspaces.$inferSelect,
+  workspace: Omit<typeof executionWorkspaces.$inferSelect, "remoteWorkspaceDirty">,
   agentId: string,
   runId: string,
   placement?: Pick<Parameters<typeof finalizePluginWorkspace>[3], "taskLease" | "plan">,

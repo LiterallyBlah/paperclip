@@ -166,4 +166,12 @@ describe("remote snapshot ledger settlement", () => {
     expect(await ledger(saveId)).toMatchObject({ status: "delete_requested" });
     expect(aborted.keys).toEqual([saveKey]);
   });
+
+  it("lists only workspaces whose metadata says files are unsaved", async () => {
+    const dirty = await workspace({ epoch: 1, writerRunId: null, dirty: true });
+    await workspace({ epoch: 1, writerRunId: null, dirty: false });
+    await db.insert(executionWorkspaces).values({ companyId, mode: "isolated_workspace", strategyType: "test", name: "no metadata" });
+    const kind = OWNABLE_KINDS.find(entry => entry.id === "remote_workspace_unsaved_files")!;
+    expect((await kind.listInProgress!(db, 10, 0)).records.map(record => record.recordId)).toEqual([dirty]);
+  });
 });

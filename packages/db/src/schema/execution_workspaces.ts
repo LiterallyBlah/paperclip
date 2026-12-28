@@ -1,5 +1,7 @@
+import { sql } from "drizzle-orm";
 import {
   type AnyPgColumn,
+  boolean,
   index,
   jsonb,
   pgTable,
@@ -38,6 +40,10 @@ export const executionWorkspaces = pgTable(
     cleanupEligibleAt: timestamp("cleanup_eligible_at", { withTimezone: true }),
     cleanupReason: text("cleanup_reason"),
     metadata: jsonb("metadata").$type<Record<string, unknown>>(),
+    // Copy of metadata.remoteWorkspace.dirty, kept by the trigger
+    // execution_workspaces_set_remote_dirty on every write of metadata. Never
+    // write it directly.
+    remoteWorkspaceDirty: boolean("remote_workspace_dirty").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -64,5 +70,8 @@ export const executionWorkspaces = pgTable(
       table.companyId,
       table.branchName,
     ),
+    // The `remote_workspace_unsaved_files` ownership kind lists these by id.
+    remoteWorkspaceDirtyIdx: index("execution_workspaces_remote_dirty_idx").on(table.id)
+      .where(sql`${table.remoteWorkspaceDirty} = true`).concurrently(),
   }),
 );

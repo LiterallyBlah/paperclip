@@ -15,7 +15,7 @@ import { conflict } from "../errors.js";
 import { requireWorkspaceProviderWorker, type WorkspaceWorkers } from "./project-workspace-provider.js";
 import { WorkspaceProviderFailureError, workspaceProviderCallFailure } from "./workspace-provider-failure.js";
 
-type Workspace = typeof executionWorkspaces.$inferSelect;
+type Workspace = Omit<typeof executionWorkspaces.$inferSelect, "remoteWorkspaceDirty">;
 type ProviderRequest = Omit<PluginWorkspaceParams, "deadline">;
 type SelectedEnvironment = Pick<Environment, "id" | "driver" | "config">;
 const legacyWorkspaceOperationMs = 300_000;
