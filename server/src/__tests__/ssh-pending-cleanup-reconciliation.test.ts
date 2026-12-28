@@ -682,7 +682,7 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
         }, 60_000);
 
         it("does not hold up the server start while a host is slow, and runs again after a lease cleanup", async () => {
-          const coordinator = createDeliveryWorkCoordinator({ owner: {}, canRun: () => true, onError: () => {} });
+          const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: () => {} });
           let answer = () => {};
           const sweep = vi.fn(() => new Promise<void>(resolve => { answer = resolve; }));
           const worker = registerEnvironmentCleanupWork(db, coordinator, {
