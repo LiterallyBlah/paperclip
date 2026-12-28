@@ -3,14 +3,16 @@ import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import postgres from "postgres";
 import {
   cleanupStalePartialBackups,
   createBufferedTextFileWriter,
   createGzipTextFileWriter,
+  formatDatabaseBackupResult,
   runDatabaseBackup,
   runDatabaseRestore,
+  splitConnectionPassword,
 } from "./backup-lib.js";
 import { closeRegisteredClients, createDb, ensurePostgresDatabase, getPostgresDataDirectory } from "./client.js";
 import {
@@ -295,11 +297,94 @@ describe("runDatabaseBackup atomic publish", () => {
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });
 
+describe("splitConnectionPassword", () => {
+  it.each([
+    ["postgres://u:pw@h:5432/db", "postgres://u@h:5432/db", "pw"],
+    ["postgresql://u:p%40s%2Fs%3A%25%20%C3%A9@h/db", "postgresql://u@h/db", "p@s/s:% \u00e9"],
+    ["postgres://u%40x:a:b@h/db?sslmode=require&application_name=a%20b", "postgres://u%40x@h/db?sslmode=require&application_name=a%20b", "a:b"],
+    ["postgres://u:pw@/db?host=/var/run/pg", "postgres://u@/db?host=/var/run/pg", "pw"],
+    ["postgres://u:pw@%2Fvar%2Frun%2Fpg/db", "postgres://u@%2Fvar%2Frun%2Fpg/db", "pw"],
+    ["postgres://u:pw@h1:5432,h2:5433/db", "postgres://u@h1:5432,h2:5433/db", "pw"],
+    ["postgres://u:old@h/db?password=n%26w&sslmode=disable", "postgres://u@h/db?sslmode=disable", "n&w"],
+    ["postgres://u@h/db?password=pw", "postgres://u@h/db", "pw"],
+    ["postgres://u:@h/db", "postgres://u@h/db", null],
+    ["postgres://u@h:5432/db", "postgres://u@h:5432/db", null],
+    ["postgres://h:5432/db?options=-c%20a%3Db@c", "postgres://h:5432/db?options=-c%20a%3Db@c", null],
+    ["postgres:///db?host=/var/run/pg", "postgres:///db?host=/var/run/pg", null],
+  ])("splits %s", (input, url, password) => {
+    expect(splitConnectionPassword(input)).toEqual({ url, password });
+  });
+});
+
 describe("runDatabaseBackup", () => {
   let support: ReturnType<typeof getEmbeddedPostgresTestSupport> | undefined;
   beforeEach(async ({ skip }) => {
     const result = await (support ??= getEmbeddedPostgresTestSupport());
     if (!result.supported) skip(result.reason ?? "Embedded PostgreSQL is not supported");
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("keeps the password out of the pg_dump and psql arguments and reports pg_dump", async () => {
+    const base = await createTempDatabase();
+    const password = "p@s/s:w%rd \u00e9&?#'";
+    const admin = postgres(base, { max: 1, onnotice: () => {} });
+    try {
+      await admin.unsafe(`CREATE ROLE encoded_password LOGIN SUPERUSER PASSWORD '${password.replaceAll("'", "''")}'`);
+    } finally {
+      await admin.end();
+    }
+    const url = new URL(base);
+    url.username = "encoded_password";
+    url.password = encodeURIComponent(password);
+    const connectionString = url.toString();
+    const encoded = encodeURIComponent(password);
+    const dir = createTempDir("password-args-");
+    const record = (name: string) =>
+      `printf '%s\\n' "$@" > '${dir}/${name}.args'\nprintf '%s' "$PGPASSWORD" > '${dir}/${name}.password'\n`;
+    const psql = path.join(dir, "psql-fixture");
+    fs.writeFileSync(psql, `#!/bin/sh\n${record("psql")}cat > /dev/null\n`, { mode: 0o700 });
+    const previous = process.env.PAPERCLIP_PSQL_PATH;
+    process.env.PAPERCLIP_PSQL_PATH = psql;
+    const warn = vi.fn();
+    try {
+      const result = await withPgDumpFixture(dir, `${record("pg_dump")}printf 'SELECT 1;\\n'\n`, () =>
+        runDatabaseBackup({
+          connectionString, backupDir: path.join(dir, "backups"), warn,
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+        }));
+      expect(result.engine).toBe("pg_dump");
+      expect(formatDatabaseBackupResult(result)).toContain("; pg_dump");
+      expect(warn).not.toHaveBeenCalled();
+      await runDatabaseRestore({ connectionString, backupFile: result.backupFile });
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_PSQL_PATH;
+      else process.env.PAPERCLIP_PSQL_PATH = previous;
+    }
+    for (const name of ["pg_dump", "psql"]) {
+      const args = fs.readFileSync(path.join(dir, `${name}.args`), "utf8");
+      expect(args).toContain(`--dbname=postgres://encoded_password@${url.host}${url.pathname}`);
+      expect(args).not.toContain(password);
+      expect(args).not.toContain(encoded);
+      expect(fs.readFileSync(path.join(dir, `${name}.password`), "utf8")).toBe(password);
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("warns with the reason, without the password, when auto falls back to JavaScript", async () => {
+    const connectionString = await createTempDatabase();
+    const { password } = new URL(connectionString);
+    expect(password).not.toBe("");
+    const dir = createTempDir("fallback-warning-");
+    const warn = vi.fn();
+    const result = await withPgDumpFixture(dir, "echo 'server version mismatch' >&2\nexit 1\n", () =>
+      runDatabaseBackup({
+        connectionString, backupDir: path.join(dir, "backups"), backupEngine: "auto", warn,
+        retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+      }));
+    expect(result.engine).toBe("javascript");
+    expect(warn).toHaveBeenCalledOnce();
+    const message = String(warn.mock.calls[0]?.[0]);
+    expect(message).toContain("falling back to the slower JavaScript engine");
+    expect(message).toContain("server version mismatch");
+    expect(message).not.toContain(`:${password}@`);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("preserves a post-pg_dump verification error without falling back or pruning", async () => {

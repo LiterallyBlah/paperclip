@@ -47,6 +47,7 @@ export function createDatabaseBackupOwner(options: {
         retention,
         filenamePrefix: "paperclip",
         verifyBeforePrune: verifyCheckpoint ? verifyIdleDatabaseBackup : undefined,
+        warn: (message) => options.logger.warn(message),
       });
       if (verifyCheckpoint) {
         if (trigger !== "idle") await clearIdleBackupWakeRequired(options.backupDir);
@@ -66,6 +67,7 @@ export function createDatabaseBackupOwner(options: {
           backupFile: result.backupFile,
           sizeBytes: result.sizeBytes,
           prunedCount: result.prunedCount,
+          engine: result.engine,
           backupDir: options.backupDir,
           retention,
           trigger,

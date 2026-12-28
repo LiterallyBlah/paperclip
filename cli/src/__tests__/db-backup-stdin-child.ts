@@ -12,7 +12,7 @@ const stub = `
     await new Promise(resolve => setTimeout(resolve, 20));
     if (${JSON.stringify(outcome)} === "failure") throw new Error("test failure");
     if (${JSON.stringify(outcome)} === "unexpected") throw new Error("unexpected test failure");
-    return { backupFile: "test.sql.gz", sizeBytes: 24, prunedCount: 0 };
+    return { backupFile: "test.sql.gz", sizeBytes: 24, prunedCount: 0, engine: "pg_dump" };
   }
   export function formatDatabaseBackupResult(result) { return result.backupFile; }
   // Fork RR1 isolation (f1d7d118b): db-backup.ts also imports the embedded password helper.
