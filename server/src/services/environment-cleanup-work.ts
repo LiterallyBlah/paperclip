@@ -10,8 +10,8 @@ export function registerEnvironmentCleanupWork(
   input: {
     sweepPending: (backoffMs: number) => Promise<unknown>;
     historical?: { sweep: () => Promise<unknown>; hasPending: () => Promise<boolean> };
-    /** The next retry that only the sweep's own process knows about. */
-    nextRetryAt?: () => number | null;
+    /** Runs after each pending pass. Only its own process knows its next time. */
+    sshRunFolders?: { sweep: () => Promise<unknown>; nextAt: () => number | null };
     canRun: () => boolean;
     minimumSpacingMs?: number;
   },
@@ -45,21 +45,21 @@ export function registerEnvironmentCleanupWork(
     });
     return { ready: worker.ready, wake: () => { requested++; worker.wake(); } };
   }
+  const sshRunFolders = input.sshRunFolders;
+  const folders = sshRunFolders && register(DELIVERY_QUEUES.sshRunFolders, sshRunFolders.sweep, async () => sshRunFolders.nextAt());
   let initial = true;
   const pending = register(DELIVERY_QUEUES.environmentCleanup, async () => {
     await input.sweepPending(initial ? 0 : ENVIRONMENT_CLEANUP_RETRY_MS);
     initial = false;
-  }, async () => {
-    const retry = input.nextRetryAt?.() ?? null;
-    const due = await nextEnvironmentCleanupAt(db);
-    return due === null || retry === null ? due ?? retry : Math.min(due, retry);
-  });
+    // A stopped run's folders go once its lease has settled.
+    folders?.wake();
+  }, () => nextEnvironmentCleanupAt(db));
   const unsubscribe = subscribeDeferredEnvironmentCleanup(db, pending.wake);
   const historical = input.historical;
   if (historical) register(DELIVERY_QUEUES.historicalCleanup, historical.sweep,
     async () => await historical.hasPending() ? Date.now() + ENVIRONMENT_CLEANUP_RETRY_MS : null,
     Math.max(spacing, ENVIRONMENT_CLEANUP_RETRY_MS));
-  // The coordinator tracks and joins historical work; provider checks must not
-  // delay server readiness or starting the heartbeat scheduler.
+  // The coordinator tracks and joins the other queues; provider checks and slow
+  // or unreachable SSH hosts must not delay server readiness or starting the heartbeat scheduler.
   return { ready: pending.ready, stop: unsubscribe };
 }

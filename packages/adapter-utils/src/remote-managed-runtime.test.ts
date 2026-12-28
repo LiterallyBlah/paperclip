@@ -7,7 +7,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const {
   prepareWorkspaceForSshExecution,
-  pruneSshRunCopies,
   restoreWorkspaceFromSshExecution,
   runSshCommand,
   syncDirectoryToSsh,
@@ -19,12 +18,10 @@ const {
     stderr: "",
   })),
   syncDirectoryToSsh: vi.fn(async (_input: { localDir: string }) => undefined),
-  pruneSshRunCopies: vi.fn(async () => undefined),
 }));
 
 vi.mock("./ssh.js", () => ({
   prepareWorkspaceForSshExecution,
-  pruneSshRunCopies,
   restoreWorkspaceFromSshExecution,
   runSshCommand,
   syncDirectoryToSsh,
@@ -63,9 +60,6 @@ describe("remote managed runtime", () => {
     const args = vi.mocked(restoreWorkspaceFromSshExecution).mock.calls[0] as unknown as [{ baselineSnapshot: { entries: Map<string, unknown> } }];
     expect(args[0].baselineSnapshot.entries.has("node_modules/personal.bin")).toBe(false);
     expect(args[0].baselineSnapshot.entries.has(".gitignore")).toBe(true);
-    expect(pruneSshRunCopies).toHaveBeenCalledWith(expect.objectContaining({
-      runsDir: "/app/.paperclip-runtime/runs", currentRunId: "plain",
-    }));
   });
 
 

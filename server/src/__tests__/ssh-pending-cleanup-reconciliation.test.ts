@@ -35,6 +35,8 @@ vi.mock("../middleware/logger.js", () => ({
 
 import { heartbeatService, type HeartbeatEnvironmentRuntime } from "../services/heartbeat.ts";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { registerEnvironmentCleanupWork } from "../services/environment-cleanup-work.js";
 import { hasPendingRunCleanup } from "../services/execution-blocker.js";
 import { agentExecutionsHaveStopped } from "../services/agent-execution-stop.js";
 import {
@@ -569,7 +571,8 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
         expect(down).toHaveBeenCalledTimes(1);
         const clock = vi.spyOn(Date, "now");
         try {
-          for (let calls = 2; folders.nextAt() !== null; calls += 1) {
+          // Five retries, then the daily check.
+          for (let calls = 2; calls <= 7; calls += 1) {
             const at = folders.nextAt()!;
             clock.mockReturnValue(at - 1);
             await folders.sweep();
@@ -577,10 +580,127 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
             clock.mockReturnValue(at);
             await folders.sweep();
             expect(down).toHaveBeenCalledTimes(calls);
+            if (calls === 6) expect(folders.nextAt()).toBeGreaterThan(at + 12 * 3600_000);
           }
         } finally { clock.mockRestore(); }
-        expect(down).toHaveBeenCalledTimes(6);
       }, 60_000);
+
+      describe("workspace copies", () => {
+        const DAY = 24 * 60 * 60_000;
+        const ago = (ms: number) => new Date(Date.now() - ms);
+        const git = (cwd: string, ...args: string[]) =>
+          promisify(execFile)("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd });
+        /** A finished upload, as a run leaves it. The file times are real. */
+        async function copyOf(runId: string, marked = true) {
+          const folder = join(root, "work/.paperclip-runtime/runs", runId), workspace = join(folder, "workspace");
+          mkdirSync(workspace, { recursive: true });
+          writeFileSync(join(workspace, "a.txt"), "uploaded");
+          await git(workspace, "init", "-q");
+          await git(workspace, "add", ".");
+          await git(workspace, "commit", "-q", "-m", "uploaded");
+          await git(workspace, "update-ref", "refs/paperclip/run-copy", "HEAD");
+          if (marked) writeFileSync(join(folder, ".paperclip-run-copy"), `${runId}\n`);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          return { runId, folder, workspace };
+        }
+        const here = () => `ssh://agent@build.invalid:22${root}/work`;
+        async function endedCopy(seeded: Awaited<ReturnType<typeof seed>>, finishedAt = ago(DAY + 3600_000), status = "succeeded") {
+          const runId = await insertRun({ ...seeded, finishedAt, status });
+          await insertLease({ ...seeded, runId, status: "released", providerLeaseId: here() });
+          return await copyOf(runId);
+        }
+        const keptWarnings = () => vi.mocked(logger.warn).mock.calls
+          .map(([fields]) => fields as { runId?: string; reason?: string; sizeKb?: number }).filter(fields => fields?.reason);
+
+        it("removes those of runs that ended over a day ago with nothing unlanded, and warns once about the rest", async () => {
+          const seeded = await seed();
+          const unchanged = await endedCopy(seeded);
+          const landed = await endedCopy(seeded, undefined, "cancelled");
+          writeFileSync(join(landed.workspace, "a.txt"), "synced back");
+          await new Promise(resolve => setTimeout(resolve, 30));
+          writeFileSync(join(landed.folder, ".paperclip-run-landed"), "history\n");
+
+          const changed = await endedCopy(seeded);
+          writeFileSync(join(changed.workspace, "a.txt"), "not synced back");
+          // The file has an old time, as an unpacked archive gives it.
+          await promisify(execFile)("touch", ["-d", "2020-01-01", join(changed.workspace, "a.txt")]);
+          const committed = await endedCopy(seeded);
+          await git(committed.workspace, "commit", "-q", "--allow-empty", "-m", "not pushed");
+          const recent = await endedCopy(seeded, ago(DAY - 3600_000));
+          const liveRun = await insertRun({ ...seeded, status: "running", exitCode: null, finishedAt: null });
+          await insertLease({ ...seeded, runId: liveRun, status: "active", providerLeaseId: here() });
+          const live = await copyOf(liveRun);
+          const heldRun = await insertRun({ ...seeded, finishedAt: ago(2 * DAY) });
+          await insertLease({ ...seeded, runId: heldRun, status: "pending_cleanup", providerLeaseId: here() });
+          const held = await copyOf(heldRun);
+          const unmarkedRun = await insertRun({ ...seeded, finishedAt: ago(9 * DAY) });
+          await insertLease({ ...seeded, runId: unmarkedRun, status: "released", providerLeaseId: here() });
+          const unmarked = await copyOf(unmarkedRun, false);
+          const unknown = await copyOf(randomUUID());
+          // The folder of an ended run is a link to a folder outside `runs`.
+          const linkedRun = await insertRun({ ...seeded, finishedAt: ago(2 * DAY) });
+          await insertLease({ ...seeded, runId: linkedRun, status: "released", providerLeaseId: here() });
+          const aside = join(root, "someone-elses");
+          mkdirSync(join(aside, "workspace"), { recursive: true });
+          writeFileSync(join(aside, ".paperclip-run-copy"), `${linkedRun}\n`);
+          symlinkSync(aside, join(root, "work/.paperclip-runtime/runs", linkedRun));
+
+          vi.mocked(logger.warn).mockClear();
+          await sweeper(movedTarget()).sshRuntimeFolders.sweep();
+          expect([unchanged, landed].map(copy => existsSync(copy.folder))).toEqual([false, false]);
+          const kept = [changed, committed, recent, live, held, unmarked, unknown];
+          expect(kept.map(copy => existsSync(join(copy.workspace, "a.txt")))).toEqual(kept.map(() => true));
+          expect(existsSync(join(aside, "workspace"))).toBe(true);
+          expect(keptWarnings().map(fields => fields.runId).sort()).toEqual([changed.runId, committed.runId].sort());
+          expect(keptWarnings().every(fields => fields.sizeKb! > 0)).toBe(true);
+
+          vi.mocked(logger.warn).mockClear();
+          await sweeper(movedTarget()).sshRuntimeFolders.sweep();
+          expect(existsSync(changed.workspace)).toBe(true);
+          expect(keptWarnings()).toEqual([]);
+        }, 120_000);
+
+        it("checks them each day, and not again when a lease changes", async () => {
+          const seeded = await seed();
+          const copy = await endedCopy(seeded, ago(DAY - 3600_000));
+          const folders = sweeper(movedTarget()).sshRuntimeFolders;
+          await folders.sweep();
+          expect(existsSync(copy.folder)).toBe(true);
+          const at = folders.nextAt()!;
+          expect(at - Date.now()).toBeGreaterThan(DAY - 60_000);
+          expect(at - Date.now()).toBeLessThanOrEqual(DAY);
+          const clock = vi.spyOn(Date, "now");
+          try {
+            clock.mockReturnValue(at - 1);
+            await db.update(environmentLeases).set({ updatedAt: new Date(at - 1) });
+            await folders.sweep();
+            expect(existsSync(copy.folder)).toBe(true);
+            clock.mockReturnValue(at);
+            await folders.sweep();
+          } finally { clock.mockRestore(); }
+          expect(existsSync(copy.folder)).toBe(false);
+        }, 60_000);
+
+        it("does not hold up the server start while a host is slow, and runs again after a lease cleanup", async () => {
+          const coordinator = createDeliveryWorkCoordinator({ owner: {}, canRun: () => true, onError: () => {} });
+          let answer = () => {};
+          const sweep = vi.fn(() => new Promise<void>(resolve => { answer = resolve; }));
+          const worker = registerEnvironmentCleanupWork(db, coordinator, {
+            sweepPending: async () => {}, sshRunFolders: { sweep, nextAt: () => null }, canRun: () => true, minimumSpacingMs: 10,
+          });
+          try {
+            await worker.ready;
+            await vi.waitFor(() => expect(sweep).toHaveBeenCalledTimes(1));
+            answer();
+            await vi.waitFor(() => expect(sweep).toHaveBeenCalledTimes(2));
+          } finally {
+            const stopped = coordinator.stop();
+            worker.stop();
+            answer();
+            await stopped;
+          }
+        }, 30_000);
+      });
     });
 
     it("does not signal a marked process that is older than its run", async () => {

@@ -3,12 +3,19 @@ import { GIT_ARCHIVE_EXCLUDES, PROJECT_REPOSITORIES_DIR } from "./git-workspace-
 import {
   type SshRemoteExecutionSpec,
   prepareWorkspaceForSshExecution,
-  pruneSshRunCopies,
   runSshCommand,
   SSH_WORKSPACE_LOCAL_ONLY_EXCLUDES,
   restoreWorkspaceFromSshExecution,
   syncDirectoryToSsh,
 } from "./ssh.js";
+import {
+  finishSshRunCopySyncBackCommand,
+  markSshRunCopyCommand,
+  parseSshRunCopyRelease,
+  releaseSshRunCopyCommand,
+  sshRunsDir,
+  startSshRunCopySyncBackCommand,
+} from "./ssh-run-copy.js";
 import { createSshPrivateRuntimeCommand, isSshPrivateRuntimeFolder, removeSshPrivateRuntimeCommand } from "./ssh-private-runtime.js";
 import {
   mergeExcludes,
@@ -126,6 +133,12 @@ export function remoteExecutionSessionMatches(saved: unknown, current: SshRemote
   );
 }
 
+/**
+ * The latest preparation of each run copy. The turns of an ACP session share one
+ * folder, so an old turn must not remove what a newer one has staged there.
+ */
+const runCopyOwners = new Map<string, { releasing?: Promise<void> }>();
+
 export async function prepareRemoteManagedRuntime(input: {
   spec: SshRemoteExecutionSpec;
   runId: string;
@@ -161,6 +174,40 @@ export async function prepareRemoteManagedRuntime(input: {
     if (!privateRuntimeDir) return;
     await runSshCommand(input.spec, removeSshPrivateRuntimeCommand(privateRuntimeDir), { timeoutMs: 60_000 });
     privateRuntimeDir = null;
+  };
+
+  const runCopy = { runsDir: sshRunsDir(baseWorkspaceRemoteDir), runId: input.runId };
+  const runCopyKey = JSON.stringify([input.spec.username, input.spec.host, input.spec.port, workspaceRemoteDir]);
+  const runCopyOwner: { releasing?: Promise<void> } = {};
+  if (syncWorkspace) {
+    const previous = runCopyOwners.get(runCopyKey);
+    runCopyOwners.set(runCopyKey, runCopyOwner);
+    await previous?.releasing;
+  }
+  /** A step that only tidies the host: it warns, and never fails the run. */
+  const tidyRunCopy = async (problem: string, step: () => Promise<void>) => {
+    if (!syncWorkspace) return;
+    try {
+      await step();
+    } catch (error) {
+      console.warn(`[paperclip] ${problem} (run ${input.runId}); continuing. ${String(error)}`);
+    }
+  };
+  const runCopyCommand = async (command: () => string, timeoutMs = 60_000) =>
+    (await runSshCommand(input.spec, command(), { timeoutMs })).stdout;
+  const releaseRunCopy = async () => {
+    if (runCopyOwners.get(runCopyKey) !== runCopyOwner) return;
+    runCopyOwner.releasing = tidyRunCopy("Could not remove the SSH run copy; the daily sweep tries again", async () => {
+      const result = parseSshRunCopyRelease(await runCopyCommand(() => releaseSshRunCopyCommand(runCopy, true), 120_000));
+      if (result.state === "unmarked") {
+        console.warn(`[paperclip] Kept the SSH copy of run ${input.runId}: it has no upload marker.`);
+      } else if (result.state === "kept" && !result.reported) {
+        console.warn(`[paperclip] Kept the SSH copy of run ${input.runId} (${result.sizeKb ?? "unknown"} KiB): ${result.reason}`
+          + `${result.process ? ` (${result.process})` : ""}.`);
+      }
+    });
+    await runCopyOwner.releasing;
+    if (runCopyOwners.get(runCopyKey) === runCopyOwner) runCopyOwners.delete(runCopyKey);
   };
 
   const preparedWorkspace = syncWorkspace
@@ -201,6 +248,10 @@ export async function prepareRemoteManagedRuntime(input: {
     });
   }
 
+  const markRunCopy = () => tidyRunCopy("Could not mark the SSH run copy", async () => {
+    await runCopyCommand(() => markSshRunCopyCommand(runCopy, preparedWorkspace?.gitBacked ? [".", ...projectRepositories] : []));
+  });
+
   const assetDirs: Record<string, string> = {};
   try {
     if (input.privateRuntime) {
@@ -237,6 +288,9 @@ export async function prepareRemoteManagedRuntime(input: {
         repositories: repositoryBaselines,
       });
     } finally { await cleanupPrivateRuntime(); }
+    // The run never started, so all of the copy is the upload.
+    await markRunCopy();
+    await releaseRunCopy();
     throw error;
   }
 
@@ -286,8 +340,17 @@ export async function prepareRemoteManagedRuntime(input: {
     }
   }
 
+  await markRunCopy();
+
+  let syncedBack = false;
   const restore = async (onProgress?: RuntimeProgressSink) => {
+    // The copy can be gone after its sync-back.
+    if (syncWorkspace && syncedBack && !input.retainRuntime) return;
     let failure: unknown;
+    syncedBack = false;
+    await tidyRunCopy("Could not record the start of the SSH sync-back", async () => {
+      await runCopyCommand(() => startSshRunCopySyncBackCommand(runCopy, preparedWorkspace?.gitBacked === true));
+    });
     try {
       if (preparedWorkspace && baselineSnapshot) await restoreWorkspaceFromSshExecution({
         spec: input.spec,
@@ -309,18 +372,12 @@ export async function prepareRemoteManagedRuntime(input: {
     if (!input.retainRuntime) {
       try { await cleanupPrivateRuntime(); } catch (error) { failure ??= error; }
     }
-    // Post-run retention: drop run copies older than 48 h (never this run).
-    // Best effort; pruneSshRunCopies only warns on failure.
-    if (syncWorkspace) {
-      try {
-        await pruneSshRunCopies({
-          spec: input.spec,
-          runsDir: path.posix.join(baseWorkspaceRemoteDir, ".paperclip-runtime", "runs"),
-          currentRunId: input.runId,
-        });
-      } catch (error) { failure ??= error; }
-    }
     if (failure) throw failure;
+    syncedBack = true;
+    if (!input.retainRuntime) await releaseRunCopy();
+    else await tidyRunCopy("Could not record the SSH sync-back", async () => {
+      await runCopyCommand(() => finishSshRunCopySyncBackCommand(runCopy));
+    });
   };
   let privateRestore: Promise<void> | undefined;
 
@@ -331,7 +388,10 @@ export async function prepareRemoteManagedRuntime(input: {
     runtimeRootDir,
     assetDirs,
     additionalSourceDirs,
-    disposeRuntime: cleanupPrivateRuntime,
+    disposeRuntime: async () => {
+      try { await cleanupPrivateRuntime(); }
+      finally { if (input.retainRuntime && syncedBack) await releaseRunCopy(); }
+    },
     restoreWorkspace: (onProgress?: RuntimeProgressSink) => {
       if (!input.privateRuntime || input.retainRuntime) return restore(onProgress);
       return privateRestore ??= restore(onProgress);
