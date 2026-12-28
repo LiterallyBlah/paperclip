@@ -84,7 +84,9 @@ describe("the workspace copy of a run on an SSH host", { timeout: 120_000 }, () 
     await put(workspace, "node_modules/mod/go.mod");
     await chmod(path.join(workspace, "node_modules/mod"), 0o555);
     await put(folder, "go-build/00/object");
+    await put(folder, "go/pkg/mod/cache/download/m/list");
     await put(folder, "go/pkg/mod/m/go.mod");
+    await put(folder, "go/pkg/sumdb/sum.golang.org/latest");
     await prepared.restoreWorkspace();
 
     expect([await read(local, "a.txt"), await read(local, "new/b.txt")]).toEqual(["remote\n", "new\n"]);
@@ -132,16 +134,73 @@ describe("the workspace copy of a run on an SSH host", { timeout: 120_000 }, () 
 
   it("keeps the files that a run left beside its workspace", async () => {
     const prepared = await prepare();
-    for (const file of ["scratch/result.csv", "tmp/x", "notes.md", ".npm/_cacache/index", "go/src/own/main.go"]) await put(folder, file);
+    for (const file of ["scratch/result.csv", "tmp/x", "notes.md", ".npm/_cacache/index", "go/src/own/main.go",
+      "go/go.mod", "go/pkg/mine/main.go", "go/bin/tool", "go/pkg/mod/cache/download/m/list", "gopath/pkg/mod/own.go"]) await put(folder, file);
     await mkdir(path.join(folder, "empty"));
     await prepared.restoreWorkspace();
-    const present = await Promise.all(["scratch/result.csv", "tmp/x", "notes.md", "go/src/own/main.go", "workspace", ".npm", "empty"]
+    const present = await Promise.all(["scratch/result.csv", "tmp/x", "notes.md", "go/src/own/main.go", "go/pkg/mine/main.go",
+      "go/bin/tool", "gopath/pkg/mod/own.go", "workspace", ".npm", "empty", "go/pkg/mod"]
       .map(file => exists(path.join(folder, file))));
-    expect(present).toEqual([true, true, true, true, false, false, false]);
+    expect(present).toEqual([true, true, true, true, true, true, true, false, false, false, false]);
     expect(warnings()).toEqual([expect.stringMatching(new RegExp(`${RUN} \\(\\d+ KiB\\): files that the run left beside`))]);
   });
 
-  it.each(["stash", "other branch", "nested repository"])("stays when git work did not land: %s", async kind => {
+  describe("with a project repository", () => {
+    const one = ".paperclip-repositories/one";
+    beforeEach(async () => {
+      await gitBacked();
+      await put(path.join(local, one), "one.txt", "local\n");
+      await git(path.join(local, one), "init", "-q", "-b", "main");
+      await git(path.join(local, one), "add", ".");
+      await git(path.join(local, one), "commit", "-q", "-m", "one");
+    }, 60_000);
+
+    it.each(["no change", "a commit"])("is removed after a sync-back with %s", async kind => {
+      const prepared = await prepare();
+      if (kind === "a commit") {
+        await put(path.join(workspace, one), "one.txt", "remote\n");
+        await git(path.join(workspace, one), "commit", "-q", "-a", "-m", "remote one");
+      }
+      await prepared.restoreWorkspace();
+      expect(warnings()).toEqual([]);
+      expect(await exists(folder)).toBe(false);
+      expect(await read(local, one, "one.txt")).toBe(kind === "a commit" ? "remote\n" : "local\n");
+      if (kind === "a commit") expect(await git(path.join(local, one), "log", "-1", "--format=%s")).toBe("remote one");
+    });
+
+    it.each(["new folder", "copy of a repository", "loose file"])("stays when the run added a %s beside it", async kind => {
+      const prepared = await prepare();
+      const added = path.join(workspace, ".paperclip-repositories", "two");
+      if (kind === "new folder") await put(added, "two.txt");
+      else if (kind === "loose file") await writeFile(added, "x\n");
+      else await exec("cp", ["-a", path.join(workspace, one), added]);
+      await prepared.restoreWorkspace();
+      expect(await exists(added)).toBe(true);
+      expect(warnings()).toEqual([expect.stringContaining("files changed after")]);
+    });
+
+    it("stays when a file in it changed after the sync-back", async () => {
+      const prepared = await prepare({ retainRuntime: true });
+      await prepared.restoreWorkspace();
+      // Only the runtime folder at the top of the repository is skipped.
+      await put(path.join(workspace, one), "deep/.paperclip-runtime/late.txt");
+      await prepared.disposeRuntime();
+      expect(await exists(path.join(workspace, one, "deep"))).toBe(true);
+    });
+  });
+
+  it("is removed when a linked worktree has no commit of its own", async () => {
+    await gitBacked();
+    const prepared = await prepare();
+    await git(workspace, "worktree", "add", "-q", "--detach", "wt");
+    await put(workspace, "a.txt", "remote\n");
+    await git(workspace, "commit", "-q", "-a", "-m", "remote work");
+    await prepared.restoreWorkspace();
+    expect(warnings()).toEqual([]);
+    expect([await exists(folder), await git(local, "log", "-1", "--format=%s")]).toEqual([false, "remote work"]);
+  });
+
+  it.each(["stash", "other branch", "detached worktree", "nested repository"])("stays when git work did not land: %s", async kind => {
     await gitBacked();
     const prepared = await prepare();
     if (kind === "stash") {
@@ -153,6 +212,11 @@ describe("the workspace copy of a run on an SSH host", { timeout: 120_000 }, () 
       await git(workspace, "add", ".");
       await git(workspace, "commit", "-q", "-m", "side");
       await git(workspace, "checkout", "-q", "main");
+    } else if (kind === "detached worktree") {
+      await git(workspace, "worktree", "add", "-q", "--detach", "wt");
+      await put(workspace, "wt/w.txt");
+      await git(path.join(workspace, "wt"), "add", ".");
+      await git(path.join(workspace, "wt"), "commit", "-q", "-m", "detached");
     } else {
       await put(workspace, "clone/c.txt");
       await git(path.join(workspace, "clone"), "init", "-q");

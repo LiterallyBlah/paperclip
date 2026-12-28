@@ -3,18 +3,23 @@
  *
  * The copy is removed when its sync-back is verified, or later by the server's
  * sweep. Both use the same remote check, so neither removes work that has not
- * landed in the local workspace. Three small files beside `workspace` hold what
+ * landed in the local workspace. Four small files beside `workspace` hold what
  * that check needs, because the server that made the copy can be gone:
  *
  * - the marker is written when the upload is complete and holds the run id. A
  *   file or git object changed after it is the run's own work;
+ * - the repositories record names the project repositories that were uploaded.
+ *   With one or more of them, a sync-back copies nothing else from their folder;
  * - the landed record is written when a sync-back finished. Its time is the
  *   start of that sync-back, so a later change still counts as unlanded. It
  *   says if git history landed by HEAD only, or with all files;
  * - the kept record is the reason that was already reported, so that a copy
  *   which stays gives one warning and not one a day.
  */
+import { PROJECT_REPOSITORIES_DIR } from "./git-workspace-sync.js";
+
 const MARKER = ".paperclip-run-copy";
+const REPOSITORIES = ".paperclip-run-repositories";
 const SYNCING = ".paperclip-run-syncing";
 const LANDED = ".paperclip-run-landed";
 const KEPT = ".paperclip-run-kept";
@@ -60,13 +65,16 @@ function openFolder({ runsDir, runId }: SshRunCopy, otherwise: string): string {
   ].join("\n");
 }
 
-/** After the upload. `repositories` are the paths in `workspace` whose HEAD is synced back. */
+/** After the upload. `repositories` are the paths in `workspace` whose HEAD is synced back; "." is the workspace. */
 export function markSshRunCopyCommand(copy: SshRunCopy, repositories: string[]): string {
+  const projects = repositories.filter(repository => repository !== ".");
   return [
     "set -e",
     openFolder(copy, "exit 1"),
-    `rm -f -- "$d/${SYNCING}" "$d/${LANDED}" "$d/${KEPT}" "$d/${MARKER}"`,
+    `rm -f -- "$d/${REPOSITORIES}" "$d/${SYNCING}" "$d/${LANDED}" "$d/${KEPT}" "$d/${MARKER}"`,
     ...repositories.map(repository => `git -C "$w"/${shellQuote(repository)} update-ref ${UPLOADED_REF} HEAD`),
+    ...(projects.length > 0
+      ? [`printf '%s\\n' ${projects.map(repository => shellQuote(`./${repository}`)).join(" ")} > "$d/${REPOSITORIES}"`] : []),
     `printf '%s\\n' "$id" > "$d/${MARKER}"`,
   ].join("\n");
 }
@@ -131,11 +139,21 @@ if [ -d "$w" ]; then
   # The change time also shows a rename, a deletion and a file with an old saved
   # time. In .git only new objects count: reading a repository writes its index.
   # An error is output too, so a folder that cannot be read counts as changed.
-  changed=$( (cd "$w" && find . -path ./.paperclip-runtime -prune -o -cnewer "$since" \
+  set -- -path ./.paperclip-runtime
+  if [ -e "$d/${REPOSITORIES}" ]; then
+    # The sync-back skips all but the uploaded repositories here.
+    extra=$( (cd "$w" && find ./${PROJECT_REPOSITORIES_DIR} -path './${PROJECT_REPOSITORIES_DIR}/*' -prune -print) 2>&1 |
+      grep -vxF -f "$d/${REPOSITORIES}" | head -n 1)
+    [ -z "$extra" ] || keep files
+    # The sync-back writes its git bundle in each repository's own runtime folder.
+    set -- "$@" -o -path './${PROJECT_REPOSITORIES_DIR}/*/.paperclip-runtime' ! -path './${PROJECT_REPOSITORIES_DIR}/*/*/.paperclip-runtime'
+  fi
+  changed=$( (cd "$w" && find . \( "$@" \) -prune -o -cnewer "$since" \
     \( ! -path '*/.git' ! -path '*/.git/*' -o -type f -path '*/.git/*' -path '*/objects/*' \) -print) 2>&1 | head -n 1)
   [ -z "$changed" ] || keep files
   # A plain sync-back lands .git as files. Otherwise only the HEAD of a repository
   # that was uploaded lands, so other branches, stashes and clones are checked.
+  # --all includes the HEAD of each linked worktree. Tags are often only fetched.
   if [ "$landed" != files ]; then
     unlanded=$( (cd "$w" && find . \( -path ./.paperclip-runtime -o -name node_modules -o -name '.scratch-*' \) -prune -o -name .git -print -prune) 2>&1 |
       while IFS= read -r entry; do
@@ -147,11 +165,9 @@ if [ -d "$w" ]; then
         if g rev-parse -q --verify ${UPLOADED_REF} >/dev/null; then
           # Without a landed record nothing has changed since the upload.
           [ -n "$landed" ] || continue
-          new=$(g rev-list -n 1 --branches --not HEAD --remotes ${UPLOADED_REF}) || new=unknown
-        elif g rev-parse -q --verify HEAD >/dev/null; then
-          new=$(g rev-list -n 1 HEAD --branches --not --remotes) || new=unknown
+          new=$(g rev-list -n 1 --exclude='refs/tags/*' --all --not main-worktree/HEAD --remotes ${UPLOADED_REF}) || new=unknown
         else
-          new=$(g rev-list -n 1 --branches --not --remotes) || new=unknown
+          new=$(g rev-list -n 1 --exclude='refs/tags/*' --all --not --remotes) || new=unknown
         fi
         [ -z "$new" ] || { echo commits; break; }
       done)
@@ -167,14 +183,16 @@ beside=
 for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
   [ -e "$f" ] || [ -L "$f" ] || continue
   case "${"$"}{f##*/}" in
-    ${MARKER}|${SYNCING}|${LANDED}|${KEPT}) continue;;
+    ${MARKER}|${REPOSITORIES}|${SYNCING}|${LANDED}|${KEPT}) continue;;
     .cache|.npm|.npm-cache|npm-cache|.pip-cache|pip-cache|go-build|go-cache|gocache|.gocache|go-mod|gomodcache|.gomodcache) drop "$f"; continue;;
-    go|gopath|.gopath) if [ ! -L "$f" ] && [ ! -e "$f/src" ]; then drop "$f/pkg"; drop "$f/bin"; fi;;
+    # Only Go's module cache, which always has this download folder. The rest can be the run's own source.
+    go|gopath|.gopath) if [ ! -L "$f" ] && [ ! -L "$f/pkg" ] && [ ! -L "$f/pkg/mod" ] && [ -d "$f/pkg/mod/cache/download" ]; then
+      drop "$f/pkg/mod"; drop "$f/pkg/sumdb"; fi;;
   esac
   if [ -z "$(find "$f" ! -type d -print 2>&1 | head -n 1)" ]; then drop "$f"; else beside=1; fi
 done
 [ -z "$beside" ] || keep beside
-rm -f -- "$d/${SYNCING}" "$d/${LANDED}" "$d/${KEPT}" "$d/${MARKER}"
+rm -f -- "$d/${REPOSITORIES}" "$d/${SYNCING}" "$d/${LANDED}" "$d/${KEPT}" "$d/${MARKER}"
 # The marker stays for as long as the folder does, so that a later check finds it.
 rmdir -- "$d" || { printf '%s\n' "$id" > "$d/${MARKER}"; exit 1; }
 out removed`;
