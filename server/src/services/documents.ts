@@ -123,6 +123,24 @@ export function documentService(db: Db) {
   const filterSystemDocuments = <T extends { key: string }>(rows: T[], includeSystem: boolean) =>
     includeSystem ? rows : rows.filter((row) => !isSystemIssueDocumentKey(row.key));
 
+  /**
+   * Two saves can read the same latest revision before either commits. The unique revision number
+   * then stops the second one, which is an ordinary stale save, not a server fault. Call this after
+   * the transaction has rolled back, so that it reads the revision that won.
+   */
+  async function concurrentDocumentSaveConflict(issueId: string, key: string, error: unknown) {
+    if (!isUniqueViolation(error, "document_revisions_document_revision_uq")) return null;
+    const current = await db
+      .select({ latestRevisionId: documents.latestRevisionId })
+      .from(issueDocuments)
+      .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
+      .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
+      .then((rows) => rows[0] ?? null);
+    return conflict("Document was updated by someone else", {
+      currentRevisionId: current?.latestRevisionId ?? null,
+    });
+  }
+
   return {
     getIssueDocumentPayload: async (
       issue: { id: string; description: string | null },
@@ -600,7 +618,7 @@ export function documentService(db: Db) {
             }
             throw conflict("Document key already exists on this issue", { key });
           }
-          throw error;
+          throw (await concurrentDocumentSaveConflict(input.issueId, key, error)) ?? error;
         }
       }
 
@@ -812,6 +830,8 @@ export function documentService(db: Db) {
             updatedAt: now,
           },
         };
+      }).catch(async (error) => {
+        throw (await concurrentDocumentSaveConflict(input.issueId, key, error)) ?? error;
       });
     },
 

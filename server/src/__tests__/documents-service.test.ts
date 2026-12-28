@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   companies,
@@ -186,6 +187,82 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
     expect(await svc.getIssueDocumentByKey(issueId, "plan")).toMatchObject({
       body: saved.document.body,
       latestRevisionId: saved.document.latestRevisionId,
+    });
+  });
+
+  /** Holds the document row until every save has read it and is waiting to write. */
+  async function raceSaves(documentId: string, saves: Array<() => Promise<unknown>>) {
+    let pending!: Promise<PromiseSettledResult<unknown>[]>;
+    await db.transaction(async (tx) => {
+      await tx.select({ id: documents.id }).from(documents).where(eq(documents.id, documentId)).for("update");
+      pending = Promise.allSettled(saves.map((save) => save()));
+      await vi.waitFor(async () => {
+        const [row] = await db.execute<{ waiting: number }>(sql`
+          select count(*)::int as waiting from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'
+        `);
+        expect(row?.waiting).toBe(saves.length);
+      }, { timeout: 10_000, interval: 20 });
+    });
+    return pending;
+  }
+
+  it("rejects the loser of two concurrent updates from one base revision with a conflict", async () => {
+    const { issueId } = await createIssueWithDocuments();
+    const base = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
+
+    const results = await raceSaves(base.id, ["# First", "# Second"].map((body) => () => svc.upsertIssueDocument({
+      issueId,
+      key: "plan",
+      format: "markdown",
+      body,
+      baseRevisionId: base.latestRevisionId,
+    })));
+
+    const current = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
+    expect(current.latestRevisionNumber).toBe(base.latestRevisionNumber + 1);
+    expect(results.filter((result) => result.status === "fulfilled")).toEqual([
+      { status: "fulfilled", value: { created: false, document: current } },
+    ]);
+    expect(results.filter((result) => result.status === "rejected")).toEqual([
+      {
+        status: "rejected",
+        reason: expect.objectContaining({
+          status: 409,
+          message: "Document was updated by someone else",
+          details: { currentRevisionId: current.latestRevisionId },
+        }),
+      },
+    ]);
+  });
+
+  it("rejects the loser of two concurrent restores with a conflict", async () => {
+    const { issueId } = await createIssueWithDocuments();
+    const original = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
+    const { document: base } = await svc.upsertIssueDocument({
+      issueId,
+      key: "plan",
+      format: "markdown",
+      body: "# Second plan",
+      baseRevisionId: original.latestRevisionId,
+    });
+
+    const restore = () => svc.restoreIssueDocumentRevision({
+      issueId,
+      key: "plan",
+      revisionId: original.latestRevisionId!,
+    });
+    const results = await raceSaves(base.id, [restore, restore]);
+
+    const current = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
+    expect(current.latestRevisionNumber).toBe(base.latestRevisionNumber + 1);
+    expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(results.find((result) => result.status === "rejected")).toMatchObject({
+      reason: {
+        status: 409,
+        message: "Document was updated by someone else",
+        details: { currentRevisionId: current.latestRevisionId },
+      },
     });
   });
 
