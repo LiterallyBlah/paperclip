@@ -26,7 +26,7 @@ async function validArchive(options: Parameters<typeof runDatabaseBackup>[0]) {
   const bytes = gzipSync("CREATE TABLE fixture (id integer);\n");
   await writeFile(backupFile, bytes);
   await options.verifyBeforePrune?.(backupFile);
-  return { backupFile, sizeBytes: bytes.length, prunedCount: 0 };
+  return { backupFile, sizeBytes: bytes.length, prunedCount: 0, engine: "pg_dump" as const };
 }
 beforeEach(async () => {
   directory = await mkdtemp(path.join(os.tmpdir(), "backup-owner-"));
@@ -49,6 +49,20 @@ describe("database backup owner", () => {
     await owner()("scheduled");
     expect(existsSync(idleBackupWakeMarker(directory))).toBe(false);
     expect(runDatabaseBackup).toHaveBeenCalledWith(expect.objectContaining({ retention: policy, verifyBeforePrune: expect.any(Function) }));
+  });
+
+  it("logs the fallback warning and names the engine in the completion line", async () => {
+    logger.info.mockClear(); logger.warn.mockClear();
+    vi.mocked(runDatabaseBackup).mockImplementationOnce(async options => {
+      options.warn?.("fell back");
+      return { ...await validArchive(options), engine: "javascript" };
+    });
+    expect(await owner()("scheduled")).toMatchObject({ engine: "javascript" });
+    expect(logger.warn).toHaveBeenCalledWith("fell back");
+    expect(logger.info).toHaveBeenLastCalledWith(
+      expect.objectContaining({ engine: "javascript" }),
+      expect.stringMatching(/database backup complete: .*javascript/),
+    );
   });
 
   it("keeps one receipt and single-flight exclusion until the actual operation settles", async () => {

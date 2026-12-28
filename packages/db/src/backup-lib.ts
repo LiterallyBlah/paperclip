@@ -38,6 +38,8 @@ export type RunDatabaseBackupOptions = {
    * backup, so a concurrent run keeps its file. `Infinity` disables it.
    */
   stalePartialMaxAgeMs?: number;
+  /** Receives the notice that `auto` fell back to JavaScript. Defaults to `console.warn`. */
+  warn?: (message: string) => void;
 };
 
 const DEFAULT_STALE_PARTIAL_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -46,6 +48,8 @@ export type RunDatabaseBackupResult = {
   backupFile: string;
   sizeBytes: number;
   prunedCount: number;
+  /** The engine that wrote the archive, after any `auto` fallback. */
+  engine: "pg_dump" | "javascript";
 };
 
 export type RunDatabaseRestoreOptions = {
@@ -401,16 +405,57 @@ async function waitForChildExit(child: ReturnType<typeof spawn>, label: string):
   }
 }
 
+/**
+ * Splits the password out of a PostgreSQL URL for the libpq command-line tools.
+ * Any local user can read process arguments, so the password goes to the child
+ * in PGPASSWORD instead. The rest of the URL is kept byte for byte: `new URL`
+ * rejects forms that libpq accepts, such as several hosts or an empty host.
+ */
+export function splitConnectionPassword(connectionString: string): { url: string; password: string | null } {
+  let password: string | null = null;
+  const queryStart = connectionString.indexOf("?");
+  const base = queryStart < 0 ? connectionString : connectionString.slice(0, queryStart);
+  let url = base.replace(
+    /^(postgres(?:ql)?:\/\/)([^:/#]*):([^/#]*)@/i,
+    (_match, scheme: string, user: string, encoded: string) => {
+      password = decodeURIComponent(encoded);
+      return `${scheme}${user}@`;
+    },
+  );
+  if (queryStart >= 0) {
+    // libpq also accepts the password as a query option, which wins over the
+    // one before the host.
+    const kept = connectionString.slice(queryStart + 1).split("&").filter((option) => {
+      const [key = "", value = ""] = option.split(/=(.*)/s);
+      if (decodeURIComponent(key) !== "password") return true;
+      password = decodeURIComponent(value);
+      return false;
+    });
+    if (kept.length > 0) url += `?${kept.join("&")}`;
+  }
+  // libpq treats an empty password as not set.
+  return { url, password: password || null };
+}
+
+function libpqChildEnv(password: string | null, connectTimeout: number): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    PGCONNECT_TIMEOUT: String(connectTimeout),
+    ...(password === null ? {} : { PGPASSWORD: password }),
+  };
+}
+
 async function runPgDumpBackup(opts: {
   connectionString: string;
   backupFile: string;
   connectTimeout: number;
 }): Promise<void> {
   const pgDumpBin = process.env.PAPERCLIP_PG_DUMP_PATH || "pg_dump";
+  const { url, password } = splitConnectionPassword(opts.connectionString);
   const child = spawn(
     pgDumpBin,
     [
-      `--dbname=${opts.connectionString}`,
+      `--dbname=${url}`,
       "--format=plain",
       "--clean",
       "--if-exists",
@@ -419,10 +464,7 @@ async function runPgDumpBackup(opts: {
     ],
     {
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        PGCONNECT_TIMEOUT: String(opts.connectTimeout),
-      },
+      env: libpqChildEnv(password, opts.connectTimeout),
     },
   );
 
@@ -444,20 +486,18 @@ async function runPgDumpBackup(opts: {
 
 async function restoreWithPsql(opts: RunDatabaseRestoreOptions, connectTimeout: number): Promise<void> {
   const psqlBin = process.env.PAPERCLIP_PSQL_PATH || "psql";
+  const { url, password } = splitConnectionPassword(opts.connectionString);
   const child = spawn(
     psqlBin,
     [
-      `--dbname=${opts.connectionString}`,
+      `--dbname=${url}`,
       "--set=ON_ERROR_STOP=1",
       "--quiet",
       "--no-psqlrc",
     ],
     {
       stdio: ["pipe", "ignore", "pipe"],
-      env: {
-        ...process.env,
-        PGCONNECT_TIMEOUT: String(connectTimeout),
-      },
+      env: libpqChildEnv(password, connectTimeout),
     },
   );
 
@@ -749,6 +789,9 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           throw error;
         }
         effectiveBackupEngine = "javascript";
+        (opts.warn ?? console.warn)(
+          `pg_dump backup failed, falling back to the slower JavaScript engine: ${sanitizeRestoreErrorMessage(error)}`,
+        );
         sql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
         sqlClosed = false;
       }
@@ -760,7 +803,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         const sizeBytes = statSync(backupFile).size;
         await opts.verifyBeforePrune?.(backupFile);
         const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
-        return { backupFile, sizeBytes, prunedCount };
+        return { backupFile, sizeBytes, prunedCount, engine: "pg_dump" };
       }
     }
 
@@ -1258,6 +1301,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       backupFile,
       sizeBytes,
       prunedCount,
+      engine: "javascript",
     };
   } catch (error) {
     await activeWriter?.abort();
@@ -1310,5 +1354,5 @@ export async function runDatabaseRestore(opts: RunDatabaseRestoreOptions): Promi
 export function formatDatabaseBackupResult(result: RunDatabaseBackupResult): string {
   const size = formatBackupSize(result.sizeBytes);
   const pruned = result.prunedCount > 0 ? `; pruned ${result.prunedCount} old backup(s)` : "";
-  return `${result.backupFile} (${size}${pruned})`;
+  return `${result.backupFile} (${size}; ${result.engine}${pruned})`;
 }
