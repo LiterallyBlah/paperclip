@@ -478,7 +478,10 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
       const REAL = "/tmp/paperclip-ssh-runtime.";
       let root = "";
       beforeEach(() => { root = mkdtempSync(join(tmpdir(), "paperclip-runtime-folders-")); });
-      afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+      afterEach(async () => {
+        await promisify(execFile)("chmod", ["-R", "u+rwX", root]);
+        rmSync(root, { recursive: true, force: true });
+      });
 
       /** The real commands run here, with the target's /tmp moved into a test folder. */
       const movedTarget = () => {
@@ -497,9 +500,10 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
         chmodSync(join(folder, "config/mod"), 0o555);
         return folder;
       }
-      /** The two steps of one pass of the server's lease cleanup worker. */
+      /** One pass of the server's orphaned lease worker, then of its lease cleanup worker. */
       async function cleanupPass(command: RemoteRunProcessCommand) {
         const heartbeat = sweeper(command);
+        await heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0 });
         await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
         await heartbeat.sshRuntimeFolders.sweep();
         return heartbeat;
@@ -531,8 +535,10 @@ describeEmbeddedPostgres("SSH pending-cleanup reconciliation", () => {
         await pauseAgent(seeded.agentId);
         const folder = await folderOf(seeded.runId), moved = movedTarget();
         await sweeper(moved).cancelRun(seeded.runId);
-        await cleanupPass(async (config, command, options) =>
+        const target = vi.fn<RemoteRunProcessCommand>(async (config, command, options) =>
           command.includes("paperclip-run-process") ? { stdout: `${RESULT} still_running\n` } : await moved(config, command, options));
+        await cleanupPass(target);
+        expect(target.mock.calls.some(([, command]) => command.includes("paperclip-run-process"))).toBe(true);
         expect(existsSync(folder)).toBe(true);
       }, 60_000);
 
