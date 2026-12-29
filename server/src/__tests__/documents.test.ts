@@ -36,6 +36,9 @@ describe("document creation conflicts", () => {
       select: () => ({
         from: () => ({
           where: () => Promise.resolve([{ id: "issue-1", companyId: "company-1" }]),
+          innerJoin: () => ({
+            where: () => Promise.resolve([{ latestRevisionId: "revision-2" }]),
+          }),
         }),
       }),
       transaction: vi.fn().mockRejectedValue(error),
@@ -59,9 +62,19 @@ describe("document creation conflicts", () => {
     });
   });
 
+  it("returns a conflict naming the winning revision for a Drizzle-wrapped concurrent save", async () => {
+    const error = new Error("Failed query: insert into document_revisions", {
+      cause: { code: "23505", constraint_name: "document_revisions_document_revision_uq" },
+    });
+    await expect(serviceWithTransactionError(error).upsertIssueDocument(input)).rejects.toMatchObject({
+      status: 409,
+      message: "Document was updated by someone else",
+      details: { currentRevisionId: "revision-2" },
+    });
+  });
+
   it.each([
     { code: "23503", constraint_name: "issue_documents_issue_id_issues_id_fk" },
-    { code: "23505", constraint_name: "document_revisions_document_revision_uq" },
     { code: "23505", constraint_name: "issue_documents_document_uq" },
   ])("preserves unrelated database failures ($constraint_name)", async (cause) => {
     const error = new Error("Failed query", { cause });
