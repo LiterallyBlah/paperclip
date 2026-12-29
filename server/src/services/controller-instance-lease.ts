@@ -78,6 +78,9 @@ type LeaseState = {
   lastStampAt: number;
   /** Start of the first renewal attempt in the current failing streak. */
   failingSince: number | null;
+  /** Work this boot holds is proven its own until here (its own clock). A failing boot stops by then:
+   * no peer may fence it before this point plus the grace. */
+  provenUntil: number;
   /** Renewal is due: this boot stamped work, or its last renewal found work it still holds. */
   active: boolean;
   epoch: number | null;
@@ -190,6 +193,7 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
   const current: LeaseState = {
     onLost: options.onLost ?? exitOnLostLease, now: options.now ?? (() => performance.now()),
     renew: options.renew ?? renewInDatabase(db), lastStampAt: Number.NEGATIVE_INFINITY, failingSince: null,
+    provenUntil: Number.NEGATIVE_INFINITY,
     active: false, epoch: null, stopped: false, unsubscribe: () => {}, wake: () => {},
     lastStampWallAt: Number.NEGATIVE_INFINITY, lastTickAt: Number.NEGATIVE_INFINITY, stampSeq: 0,
     unobservedStampSince: null,
@@ -210,6 +214,7 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
     current.stampSeq += 1;
     current.unobservedStampSince ??= Date.now();
     current.active = true;
+    if (!wasActive) current.provenUntil = Math.max(current.provenUntil, unextendedStampLimit(current.lastStampAt));
     // The first stamp after an idle lapse renews at once, without delaying the stamping write.
     if (!wasActive && !current.stopped) worker.wake();
   });
@@ -232,14 +237,33 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
   };
 }
 
+/**
+ * Until a renewal extends the lease, a stamp taken after an idle lapse is the only sign of life a peer sees.
+ * The peer adds its own TTL to it, and during a cutover or rollback that peer may be a build with the fixed
+ * default TTL. So a longer configured TTL counts only once the extension is stored in the row.
+ */
+function unextendedStampLimit(stampedAt: number): number {
+  return stampedAt + Math.min(effectiveControllerLeaseTtlMs(), CONTROLLER_LEASE_TTL_MS);
+}
+
+/** Time left before this boot must stop: the end of its proven lease, or of the self-fence window if that is sooner. */
+function msUntilSelfFence(current: LeaseState): number {
+  const failureDeadline = current.failingSince === null ? Number.POSITIVE_INFINITY
+    : current.failingSince + effectiveControllerLeaseSelfFenceMs();
+  return Math.min(current.provenUntil, failureDeadline) - current.now();
+}
+
 function nextLeaseDeadline(current: LeaseState): number | null {
-  if (current.stopped) return null;
-  if (current.failingSince !== null) {
-    // The last wait ends at the self-fence deadline. Past it (nothing held), keep the normal retry pace.
-    const remainingMs = effectiveControllerLeaseSelfFenceMs() - (current.now() - current.failingSince);
-    return Date.now() + (remainingMs > 0 ? Math.min(RETRY_MS, remainingMs) : RETRY_MS);
-  }
-  return current.active ? Date.now() + effectiveControllerLeaseRenewMs() : null;
+  if (current.stopped || (!current.active && current.failingSince === null)) return null;
+  // No wait passes the deadline: the run due there stops this boot.
+  return Date.now() + Math.max(0, Math.min(current.failingSince === null ? effectiveControllerLeaseRenewMs() : RETRY_MS,
+    Math.ceil(msUntilSelfFence(current))));
+}
+
+function stopOnLostLease(current: LeaseState): void {
+  setControllerLeaseQuiesce(true);
+  current.stopped = true;
+  current.onLost("lease_lost");
 }
 
 /** Renew while holding work; quiesce on failure; stop only if the failure outlasts the self-fence window with work held. */
@@ -247,18 +271,19 @@ export async function tickControllerInstanceLease(): Promise<void> {
   const current = state;
   if (!current || current.stopped || (!current.active && current.failingSince === null)) return;
   const attemptStartedAt = current.now();
+  // No time left: another attempt could outlast the point where a peer may take the work.
+  const remainingMs = msUntilSelfFence(current);
+  if (remainingMs <= 0) { stopOnLostLease(current); return; }
   const stampSeqAtStart = current.stampSeq;
   current.lastTickAt = Date.now();
   // Held until a renewal sees the stamped record committed (or rolled back past the cap).
   // A stamp counts as held work for a full lease, so a slow ownership write commits before the lease can lapse.
   const stampedRecently = Date.now() - current.lastStampWallAt < effectiveControllerLeaseTtlMs()
     || (current.unobservedStampSince !== null && Date.now() - current.unobservedStampSince < UNOBSERVED_STAMP_CAP_MS);
-  // The last attempt before the self-fence deadline ends at that deadline, not one full timeout later.
-  const remainingMs = current.failingSince === null ? Number.POSITIVE_INFINITY
-    : effectiveControllerLeaseSelfFenceMs() - (attemptStartedAt - current.failingSince);
   let result: RenewResult | "failed";
+  // The last attempt ends at the deadline, not one full timeout later.
   try { result = await withTimeout(current.renew(stampedRecently),
-    Math.min(effectiveControllerLeaseRenewTimeoutMs(), Math.max(250, remainingMs))); } catch (error) {
+    Math.min(effectiveControllerLeaseRenewTimeoutMs(), remainingMs)); } catch (error) {
     logger.warn({ err: error }, "controller instance lease renewal failed");
     result = "failed";
   }
@@ -267,6 +292,10 @@ export async function tickControllerInstanceLease(): Promise<void> {
     // Idle: the lease lapses with no further statements until the next stamp wakes it.
     // A stamp taken during this attempt was not seen by its snapshot: check again now.
     const stampedDuringAttempt = current.stampSeq !== stampSeqAtStart;
+    // The database starts the new lease no earlier than this attempt started, however late the answer came.
+    // An idle answer extended nothing, so a stamp taken meanwhile counts only from this attempt's start.
+    if (result !== "idle") current.provenUntil = attemptStartedAt + effectiveControllerLeaseTtlMs();
+    else if (stampedDuringAttempt) current.provenUntil = Math.max(current.provenUntil, unextendedStampLimit(attemptStartedAt));
     // A held record does not show that every stamped write has committed: another stamp's
     // write may still be pending. Only the work-settled signal (or the cap) clears it.
     current.active = result !== "idle" || stampedDuringAttempt;
@@ -278,10 +307,7 @@ export async function tickControllerInstanceLease(): Promise<void> {
   setControllerLeaseQuiesce(true);
   if (result === "fenced") { current.stopped = true; current.onLost("fenced"); return; }
   current.failingSince ??= attemptStartedAt;
-  if (current.now() - current.failingSince >= effectiveControllerLeaseSelfFenceMs() && (current.active || stampedRecently)) {
-    current.stopped = true;
-    current.onLost("lease_lost");
-  }
+  if (msUntilSelfFence(current) <= 0) stopOnLostLease(current);
 }
 
 /** Graceful shutdown: this boot no longer owns anything, so its stamps are gone at once. */

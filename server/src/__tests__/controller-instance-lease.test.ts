@@ -558,7 +558,10 @@ suite("controller instance lease: a replaced container's records are provable", 
       const renew = vi.fn(async () => { if (down) throw new Error("controller instance lease renewal timed out"); return "holding" as const; });
       const { lost } = await startHere({ now: () => now, renew }, false);
       currentControllerProcessStamp();
-      for (now = 0; now <= 420_000; now += 5_000) await tickControllerInstanceLease();
+      down = false;
+      await tickControllerInstanceLease();
+      down = true;
+      for (now = 5_000; now <= 425_000; now += 5_000) await tickControllerInstanceLease();
       expect(lost).not.toHaveBeenCalled();
       expect(readTaskDrain(new Date())).not.toBeNull();
       down = false;
@@ -570,6 +573,93 @@ suite("controller instance lease: a replaced container's records are provable", 
       expect(lost).not.toHaveBeenCalled();
       await tickControllerInstanceLease();
       expect(lost).toHaveBeenCalledWith("lease_lost");
+    });
+
+    /** Drives the lease as the coordinator does: each run is due at nextRunAt, counted from the end of the last run. */
+    async function runUntilLost(renewals: Array<{ takesMs: number; result: "holding" | "idle" }>, limitMs: number) {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: new Date() });
+      const startedAt = Date.now(), attempts: number[] = [];
+      const elapsed = () => Date.now() - startedAt;
+      let task!: { run: () => Promise<unknown>; nextRunAt: () => number | null };
+      const driven = { register: (_queue: string, registered: typeof task) => {
+        task = registered;
+        return { ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} };
+      } } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
+      let lostAt: number | null = null;
+      registerControllerInstanceLeaseWork(db, driven, { now: elapsed, onLost: () => { lostAt = elapsed(); },
+        renew: () => {
+          attempts.push(elapsed());
+          const next = renewals.shift();
+          return next ? new Promise(resolve => setTimeout(() => resolve(next.result), next.takesMs)) : new Promise(() => {});
+        } });
+      currentControllerProcessStamp();
+      while (lostAt === null && elapsed() <= limitMs) {
+        let done = false;
+        const run = task.run().then(() => { done = true; });
+        await vi.advanceTimersByTimeAsync(0);
+        while (!done) await vi.advanceTimersToNextTimerAsync();
+        await run;
+        const next = task.nextRunAt();
+        if (next === null) break;
+        await vi.advanceTimersByTimeAsync(Math.max(0, next - Date.now()));
+      }
+      return { lostAt, attempts };
+    }
+
+    it("stops by the end of its last lease when a slow renewal is followed by renewals that hang", async () => {
+      vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "1000");
+      vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_RENEW_MS", "500");
+      vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_FENCE_GRACE_MS", "250");
+      try {
+        // The lease runs from the start of the successful renewal (0), not from its answer at 150 ms.
+        const { lostAt, attempts } = await runUntilLost([{ takesMs: 150, result: "holding" }], 5_000);
+        expect(lostAt).toBe(1_000);
+        expect(attempts.every(at => at < 1_000)).toBe(true);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("keeps the default windows inside the lease after a slow renewal", async () => {
+      try {
+        const { lostAt } = await runUntilLost([{ takesMs: 9_000, result: "holding" }], 300_000);
+        expect(lostAt).toBe(90_000);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("after an idle lapse, stops inside a default-window peer's lease until a renewal succeeds", async () => {
+      slowDiskHost();
+      try {
+        // Rollback: an older build adds its fixed 90 s lease and 30 s grace to the stamp, and may fence after 120 s.
+        const { lostAt } = await runUntilLost([], 900_000);
+        expect(lostAt).toBe(90_000);
+        vi.useRealTimers();
+        resetControllerInstanceLeaseForTests();
+        // One stored extension gives every peer the 10 minute expiry, so the configured window applies again.
+        const extended = await runUntilLost([{ takesMs: 0, result: "holding" }], 900_000);
+        expect(extended.lostAt).toBeGreaterThanOrEqual(480_000);
+        expect(extended.lostAt).toBeLessThanOrEqual(600_000);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("an idle answer extends nothing: a stamp taken meanwhile keeps only the default window", async () => {
+      slowDiskHost();
+      let now = 0;
+      const { lost } = await startHere({ now: () => now, renew: vi.fn()
+        .mockImplementationOnce(async () => { currentControllerProcessStamp(); return "idle"; })
+        .mockRejectedValue(new Error("connection refused")) }, false);
+      currentControllerProcessStamp();
+      await tickControllerInstanceLease();
+      for (now = 5_000; now < 90_000; now += 5_000) await tickControllerInstanceLease();
+      expect(lost).not.toHaveBeenCalled();
+      await tickControllerInstanceLease();
+      expect(lost).toHaveBeenCalledWith("lease_lost");
+    });
+
+    it("a peer with the default windows cannot fence an owner whose first stamp after a lapse is still inside its limit", async () => {
+      const owner = await otherBoot({ expiredMsAgo: 900_000 });
+      await startHere();
+      const stampedSecondsAgo = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+      expect(await proveControllerInstance(db, owner, stampedSecondsAgo(90))).toBe("grace");
+      expect(await proveControllerInstance(db, owner, stampedSecondsAgo(125))).toBe("fenced");
     });
 
     it("stops at once when fenced, however long the windows are", async () => {
