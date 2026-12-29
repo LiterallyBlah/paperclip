@@ -2,7 +2,7 @@ import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
-import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
+import { effectiveControllerLeaseRenewMs } from "../controller-instance-lease.js";
 import { currentControllerProcessStamp, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
 import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
@@ -1729,7 +1729,7 @@ export async function claimNativeRestartRecoveries(input: {
             : ownControllerProcess && row.coordinator.leaseExpiresAt && row.coordinator.leaseExpiresAt > now
               && !input.handedOffForShutdown?.(row.run.id) ? { retryAt: row.coordinator.leaseExpiresAt }
             : ["controller_lease_held", "controller_lease_grace"].includes(takeover.reason)
-              ? { retryAt: new Date(now.getTime() + CONTROLLER_LEASE_RENEW_MS) }
+              ? { retryAt: new Date(now.getTime() + effectiveControllerLeaseRenewMs()) }
             // The bounded wait for an unverifiable controller is checked again when it ends.
             : unverifiableLapsedController ? { retryAt: new Date(Math.max(now.getTime() + 1_000,
               unverifiedWaitEndsAt ?? now.getTime() + NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS)) } : {}),
