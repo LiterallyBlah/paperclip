@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, controllerInstanceLeaseDb, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { agents, closeLivenessDb, companies, controllerInstanceLeaseDb, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
   RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled, effectiveControllerLeaseFenceGraceMs, effectiveControllerLeaseRenewMs,
@@ -35,6 +35,7 @@ suite("controller instance lease: a replaced container's records are provable", 
     vi.unstubAllEnvs();
     resetControllerInstanceLeaseForTests();
     await db.delete(environmentLeases);
+    await db.delete(workspaceOperations);
     await db.delete(controllerInstances);
   });
 
@@ -189,7 +190,7 @@ suite("controller instance lease: a replaced container's records are provable", 
       await startHere({ now: () => now }, false);
       currentControllerProcessStamp();
       await tickControllerInstanceLease();
-      now = 120_000;
+      now = 60_000; // past the stamp window on the wall clock, but the lease itself is still running
       vi.setSystemTime(Date.now() + 120_000);
       const invocation = randomUUID();
       const owner = { bootId: currentControllerBootId(), pid: process.pid, hostHash: currentProcessSpaceHash(), processStartedAt: null };
@@ -335,7 +336,7 @@ suite("controller instance lease: a replaced container's records are provable", 
     const [created] = await db.select().from(controllerInstances);
     expect(created).toMatchObject({ bootId: currentControllerBootId(), processSpace: currentProcessSpaceHash() });
     // Past the stamp window, a record stamped with this boot still holds the lease.
-    now = 120_000;
+    now = 60_000; // the lease itself is still running
     vi.setSystemTime(Date.now() + 120_000);
     const leaseId = randomUUID();
     await db.insert(environmentLeases).values({ id: leaseId, companyId, heartbeatRunId: null, status: "active", leasePolicy: "ephemeral",
@@ -692,8 +693,14 @@ suite("controller instance lease: a replaced container's records are provable", 
     it("lets one renewal wait out a 12 s stall instead of failing at 8 s", async () => {
       slowDiskHost();
       const lockDb = createDb(temporary!.connectionString, { maxConnections: 1 });
+      // Its own client: the lease connection takes its statement timeout when it first opens, as at a server start.
+      const hostDb = createDb(temporary!.connectionString, { maxConnections: 1 });
       try {
-        const { lost } = await startHere();
+        const lost = vi.fn();
+        registerControllerInstanceDb(hostDb);
+        registerControllerInstanceLeaseWork(hostDb, coordinator, { onLost: lost });
+        currentControllerProcessStamp();
+        await tickControllerInstanceLease();
         let locked!: () => void;
         const lockTaken = new Promise<void>(resolve => { locked = resolve; });
         const stall = lockDb.transaction(async tx => {
@@ -709,7 +716,10 @@ suite("controller instance lease: a replaced container's records are provable", 
         expect(readTaskDrain(new Date())).toBeNull();
         expect(lost).not.toHaveBeenCalled();
         await stall;
-      } finally { await lockDb.$client.end({ timeout: 5 }); }
+      } finally {
+        await closeLivenessDb(hostDb, 5);
+        await Promise.all([lockDb.$client.end({ timeout: 5 }), hostDb.$client.end({ timeout: 5 })]);
+      }
     }, 40_000);
   });
 
