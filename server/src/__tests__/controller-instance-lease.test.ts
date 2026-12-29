@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, controllerInstanceLeaseDb, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { agents, closeLivenessDb, companies, controllerInstanceLeaseDb, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
-  RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled, proveControllerInstance, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
+  RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled, effectiveControllerLeaseFenceGraceMs, effectiveControllerLeaseRenewMs,
+  effectiveControllerLeaseRenewTimeoutMs, effectiveControllerLeaseSelfFenceMs, effectiveControllerLeaseStatementTimeoutMs, effectiveControllerLeaseTtlMs, proveControllerInstance, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
   resetControllerInstanceLeaseForTests, stopControllerInstanceLease, tickControllerInstanceLease,
 } from "../services/controller-instance-lease.js";
 import { currentControllerBootId, currentControllerProcessStamp, currentProcessSpaceHash } from "../services/controller-process-identity.js";
@@ -34,6 +35,7 @@ suite("controller instance lease: a replaced container's records are provable", 
     vi.unstubAllEnvs();
     resetControllerInstanceLeaseForTests();
     await db.delete(environmentLeases);
+    await db.delete(workspaceOperations);
     await db.delete(controllerInstances);
   });
 
@@ -188,7 +190,7 @@ suite("controller instance lease: a replaced container's records are provable", 
       await startHere({ now: () => now }, false);
       currentControllerProcessStamp();
       await tickControllerInstanceLease();
-      now = 120_000;
+      now = 60_000; // past the stamp window on the wall clock, but the lease itself is still running
       vi.setSystemTime(Date.now() + 120_000);
       const invocation = randomUUID();
       const owner = { bootId: currentControllerBootId(), pid: process.pid, hostHash: currentProcessSpaceHash(), processStartedAt: null };
@@ -334,7 +336,7 @@ suite("controller instance lease: a replaced container's records are provable", 
     const [created] = await db.select().from(controllerInstances);
     expect(created).toMatchObject({ bootId: currentControllerBootId(), processSpace: currentProcessSpaceHash() });
     // Past the stamp window, a record stamped with this boot still holds the lease.
-    now = 120_000;
+    now = 60_000; // the lease itself is still running
     vi.setSystemTime(Date.now() + 120_000);
     const leaseId = randomUUID();
     await db.insert(environmentLeases).values({ id: leaseId, companyId, heartbeatRunId: null, status: "active", leasePolicy: "ephemeral",
@@ -515,6 +517,210 @@ suite("controller instance lease: a replaced container's records are provable", 
     }
     expect(passes).toEqual([1, 0]);
     expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId)))[0]).toMatchObject({ status: "pending_cleanup" });
+  });
+
+  describe("configured lease windows", () => {
+    /** One server on a host whose disk stalls for minutes. */
+    const slowDiskHost = () => {
+      vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "600000");
+      vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_SELF_FENCE_MS", "480000");
+      vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_RENEW_TIMEOUT_MS", "30000");
+    };
+    const windows = () => ({ ttl: effectiveControllerLeaseTtlMs(), renew: effectiveControllerLeaseRenewMs(),
+      grace: effectiveControllerLeaseFenceGraceMs(), selfFence: effectiveControllerLeaseSelfFenceMs(),
+      timeout: effectiveControllerLeaseRenewTimeoutMs(), statement: effectiveControllerLeaseStatementTimeoutMs() });
+
+    it("keeps today's windows by default and ignores values that are not whole milliseconds in range", () => {
+      const defaults = { ttl: 90_000, renew: 30_000, grace: 30_000, selfFence: 60_000, timeout: 10_000, statement: 8_000 };
+      expect(windows()).toEqual(defaults);
+      for (const bad of ["", "0", "-1", "10m", "1e9", "99999999999"]) {
+        for (const name of ["TTL", "RENEW", "FENCE_GRACE", "SELF_FENCE", "RENEW_TIMEOUT"]) vi.stubEnv(`PAPERCLIP_CONTROLLER_LEASE_${name}_MS`, bad);
+        expect(windows()).toEqual(defaults);
+      }
+      vi.unstubAllEnvs();
+      slowDiskHost();
+      expect(windows()).toEqual({ ttl: 600_000, renew: 30_000, grace: 30_000, selfFence: 480_000, timeout: 30_000, statement: 24_000 });
+    });
+
+    it("always stops a failing owner before its lease can end, whatever is configured", () => {
+      for (const ttl of [1_000, 5_000, 90_000, 600_000]) for (const other of [250, 20_000, 3_600_000]) {
+        vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", String(ttl));
+        for (const name of ["RENEW", "SELF_FENCE", "RENEW_TIMEOUT"]) vi.stubEnv(`PAPERCLIP_CONTROLLER_LEASE_${name}_MS`, String(other));
+        const w = windows();
+        expect(w.renew + w.selfFence).toBeLessThanOrEqual(w.ttl);
+        expect(w.timeout * 2).toBeLessThanOrEqual(w.selfFence);
+        expect(w.statement).toBeLessThan(w.timeout);
+      }
+    });
+
+    it("rides out a 7 minute outage while holding work, and still stops at the configured window", async () => {
+      slowDiskHost();
+      let now = 0, down = true;
+      const renew = vi.fn(async () => { if (down) throw new Error("controller instance lease renewal timed out"); return "holding" as const; });
+      const { lost } = await startHere({ now: () => now, renew }, false);
+      currentControllerProcessStamp();
+      down = false;
+      await tickControllerInstanceLease();
+      down = true;
+      for (now = 5_000; now <= 425_000; now += 5_000) await tickControllerInstanceLease();
+      expect(lost).not.toHaveBeenCalled();
+      expect(readTaskDrain(new Date())).not.toBeNull();
+      down = false;
+      await tickControllerInstanceLease();
+      expect(readTaskDrain(new Date())).toBeNull();
+      down = true;
+      const failingFrom = now;
+      for (; now < failingFrom + 480_000; now += 5_000) await tickControllerInstanceLease();
+      expect(lost).not.toHaveBeenCalled();
+      await tickControllerInstanceLease();
+      expect(lost).toHaveBeenCalledWith("lease_lost");
+    });
+
+    /** Drives the lease as the coordinator does: each run is due at nextRunAt, counted from the end of the last run. */
+    async function runUntilLost(renewals: Array<{ takesMs: number; result: "holding" | "idle" }>, limitMs: number) {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: new Date() });
+      const startedAt = Date.now(), attempts: number[] = [];
+      const elapsed = () => Date.now() - startedAt;
+      let task!: { run: () => Promise<unknown>; nextRunAt: () => number | null };
+      const driven = { register: (_queue: string, registered: typeof task) => {
+        task = registered;
+        return { ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} };
+      } } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
+      let lostAt: number | null = null;
+      registerControllerInstanceLeaseWork(db, driven, { now: elapsed, onLost: () => { lostAt = elapsed(); },
+        renew: () => {
+          attempts.push(elapsed());
+          const next = renewals.shift();
+          return next ? new Promise(resolve => setTimeout(() => resolve(next.result), next.takesMs)) : new Promise(() => {});
+        } });
+      currentControllerProcessStamp();
+      while (lostAt === null && elapsed() <= limitMs) {
+        let done = false;
+        const run = task.run().then(() => { done = true; });
+        await vi.advanceTimersByTimeAsync(0);
+        while (!done) await vi.advanceTimersToNextTimerAsync();
+        await run;
+        const next = task.nextRunAt();
+        if (next === null) break;
+        await vi.advanceTimersByTimeAsync(Math.max(0, next - Date.now()));
+      }
+      return { lostAt, attempts };
+    }
+
+    it("stops by the end of its last lease when a slow renewal is followed by renewals that hang", async () => {
+      vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "1000");
+      vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_RENEW_MS", "500");
+      vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_FENCE_GRACE_MS", "250");
+      try {
+        // The lease runs from the start of the successful renewal (0), not from its answer at 150 ms.
+        const { lostAt, attempts } = await runUntilLost([{ takesMs: 150, result: "holding" }], 5_000);
+        expect(lostAt).toBe(1_000);
+        expect(attempts.every(at => at < 1_000)).toBe(true);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("keeps the default windows inside the lease after a slow renewal", async () => {
+      try {
+        const { lostAt } = await runUntilLost([{ takesMs: 9_000, result: "holding" }], 300_000);
+        expect(lostAt).toBe(90_000);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("after an idle lapse, stops inside a default-window peer's lease until a renewal succeeds", async () => {
+      slowDiskHost();
+      try {
+        // Rollback: an older build adds its fixed 90 s lease and 30 s grace to the stamp, and may fence after 120 s.
+        const { lostAt } = await runUntilLost([], 900_000);
+        expect(lostAt).toBe(90_000);
+        vi.useRealTimers();
+        resetControllerInstanceLeaseForTests();
+        // One stored extension gives every peer the 10 minute expiry, so the configured window applies again.
+        const extended = await runUntilLost([{ takesMs: 0, result: "holding" }], 900_000);
+        expect(extended.lostAt).toBeGreaterThanOrEqual(480_000);
+        expect(extended.lostAt).toBeLessThanOrEqual(600_000);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("an idle answer extends nothing: a stamp taken meanwhile keeps only the default window", async () => {
+      slowDiskHost();
+      let now = 0;
+      const { lost } = await startHere({ now: () => now, renew: vi.fn()
+        .mockImplementationOnce(async () => { currentControllerProcessStamp(); return "idle"; })
+        .mockRejectedValue(new Error("connection refused")) }, false);
+      currentControllerProcessStamp();
+      await tickControllerInstanceLease();
+      for (now = 5_000; now < 90_000; now += 5_000) await tickControllerInstanceLease();
+      expect(lost).not.toHaveBeenCalled();
+      await tickControllerInstanceLease();
+      expect(lost).toHaveBeenCalledWith("lease_lost");
+    });
+
+    it("a peer with the default windows cannot fence an owner whose first stamp after a lapse is still inside its limit", async () => {
+      const owner = await otherBoot({ expiredMsAgo: 900_000 });
+      await startHere();
+      const stampedSecondsAgo = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+      expect(await proveControllerInstance(db, owner, stampedSecondsAgo(90))).toBe("grace");
+      expect(await proveControllerInstance(db, owner, stampedSecondsAgo(125))).toBe("fenced");
+    });
+
+    it("stops at once when fenced, however long the windows are", async () => {
+      slowDiskHost();
+      const { lost } = await startHere({ renew: async () => "fenced" }, false);
+      currentControllerProcessStamp();
+      await tickControllerInstanceLease();
+      expect(lost).toHaveBeenCalledWith("fenced");
+    });
+
+    it("ends the last attempt at the self-fence deadline", async () => {
+      let now = 0;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const { lost } = await startHere({ now: () => now, renew: () => new Promise(() => {}) }, false);
+        currentControllerProcessStamp();
+        const first = tickControllerInstanceLease();
+        now = 10_000;
+        await vi.advanceTimersByTimeAsync(10_000);
+        await first;
+        now = 57_000;
+        const last = tickControllerInstanceLease();
+        now = 60_000;
+        await vi.advanceTimersByTimeAsync(3_000);
+        await last;
+        expect(lost).toHaveBeenCalledWith("lease_lost");
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("lets one renewal wait out a 12 s stall instead of failing at 8 s", async () => {
+      slowDiskHost();
+      const lockDb = createDb(temporary!.connectionString, { maxConnections: 1 });
+      // Its own client: the lease connection takes its statement timeout when it first opens, as at a server start.
+      const hostDb = createDb(temporary!.connectionString, { maxConnections: 1 });
+      try {
+        const lost = vi.fn();
+        registerControllerInstanceDb(hostDb);
+        registerControllerInstanceLeaseWork(hostDb, coordinator, { onLost: lost });
+        currentControllerProcessStamp();
+        await tickControllerInstanceLease();
+        let locked!: () => void;
+        const lockTaken = new Promise<void>(resolve => { locked = resolve; });
+        const stall = lockDb.transaction(async tx => {
+          await tx.execute(sql`select 1 from controller_instances where boot_id = ${currentControllerBootId()} for update`);
+          locked();
+          await tx.execute(sql`select pg_sleep(12)`);
+        });
+        await lockTaken;
+        currentControllerProcessStamp();
+        const started = Date.now();
+        await tickControllerInstanceLease();
+        expect(Date.now() - started).toBeGreaterThanOrEqual(11_000);
+        expect(readTaskDrain(new Date())).toBeNull();
+        expect(lost).not.toHaveBeenCalled();
+        await stall;
+      } finally {
+        await closeLivenessDb(hostDb, 5);
+        await Promise.all([lockDb.$client.end({ timeout: 5 }), hostDb.$client.end({ timeout: 5 })]);
+      }
+    }, 40_000);
   });
 
   it("stops at once when a newer boot fenced it", async () => {
