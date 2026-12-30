@@ -720,8 +720,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const attempt = () => db.transaction(async (tx) => {
         terminal = null;
         // Same queue-edit lock order, then the close committer's conversation
-        // row. NOWAIT releases partial locks on contention. Claim defers to the
-        // queue; dispatch retries this transaction before considering failure.
+        // row. NOWAIT releases partial locks on contention. Ordinary claims
+        // defer to the queue so another task can use the slot.
         const [issue] = await tx
           .select({ id: issues.id })
           .from(issues)
@@ -892,7 +892,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           );
         return null;
       });
-      const result = stage === "dispatch"
+      // The asker can still be finishing its run when the addressee claims
+      // the question. The asker's next dispatch pass serves its own queue,
+      // so retry the rolled-back admission here while the addressee has a slot.
+      const result = stage === "dispatch" || isAddressedCardRunContext(parseObject(run.contextSnapshot))
         ? await retryChatControlAdmission(attempt)
         : await attempt();
       if (terminal) {
