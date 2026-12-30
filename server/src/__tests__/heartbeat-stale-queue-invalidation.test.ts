@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setImmediate as immediate } from "node:timers/promises";
+import * as chatAdmission from "../services/native-runtime/chat-attachment-reuse.js";
 import * as runState from "../services/heartbeat/run-state.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -2217,6 +2218,45 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       return heartbeat.getRun(runId);
     }
 
+    it("claims the addressed question once after the asker releases the issue row", async () => {
+      const f = await seedAddresseeFixture();
+      const interactionId = await seedInteraction({ companyId: f.companyId, issueId: f.issueId,
+        addresseeAgentId: f.addresseeAgentId, createdByAgentId: f.assigneeAgentId });
+      const locked = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let holder: Promise<void> | undefined;
+      const worker = heartbeatService(db, {
+        runtimeEnv: { ...process.env, PAPERCLIP_IN_WORKTREE: "false" },
+        beforeChatControlRecoveryCheck: async ({ stage }) => {
+          if (stage !== "claim" || holder) return;
+          holder = db.transaction(async (tx) => {
+            await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+            locked.resolve();
+            await release.promise;
+          });
+          await Promise.race([locked.promise, holder]);
+        },
+      });
+      // Release on the real NOWAIT conflict, independent of machine speed.
+      const contended = chatAdmission.isExternalChatWaitAuthorizationContention;
+      const check = vi.spyOn(chatAdmission, "isExternalChatWaitAuthorizationContention").mockImplementation(error => {
+        const conflict = contended(error);
+        if (conflict) release.resolve();
+        return conflict;
+      });
+      try {
+        const run = await worker.wakeup(f.addresseeAgentId, routeWake(f.issueId, interactionId, f.assigneeAgentId));
+        expect(check).toHaveReturnedWith(true);
+        await worker.drainActiveRunExecutions();
+        expect(await worker.getRun(run!.id)).toMatchObject({ status: "succeeded", errorCode: null });
+        expect(countExecuteCallsForRun(run!.id)).toBe(1);
+      } finally {
+        check.mockRestore();
+        release.resolve();
+        await holder;
+      }
+    });
+
     it("runs the named addressee's queued wake through the real wakeup intake and claim", async () => {
       const f = await seedAddresseeFixture();
       const interactionId = await seedInteraction({ companyId: f.companyId, issueId: f.issueId,
@@ -2707,14 +2747,14 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
         payload: { issueId: f.issueId }, requestedByActorType: "system",
         contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_assigned" },
       });
-      await settledRun(asked!.id);
+      expect(asked?.id).toBeTruthy();
+      // The route starts the addressee wake without awaiting it. Drain both the
+      // wake and its execution before reading the committed result.
+      await heartbeat.drainActiveRunExecutions();
       expect(statuses.create).toBe(201);
-
-      await waitForCondition(async () => (await db.select().from(heartbeatRuns)
-        .where(eq(heartbeatRuns.agentId, f.addresseeAgentId))).length > 0);
-      const [{ id: addresseeRunId }] = await db.select().from(heartbeatRuns)
-        .where(eq(heartbeatRuns.agentId, f.addresseeAgentId));
-      expect(await settledRun(addresseeRunId)).toMatchObject({ status: "succeeded", errorCode: null });
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.addresseeAgentId));
+      expect(runs).toMatchObject([{ status: "succeeded", errorCode: null }]);
+      const addresseeRunId = runs[0]!.id;
       expect(statuses).toEqual({ create: 201, read: 200, checkout: 409, answer: 200 });
 
       const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId!));
