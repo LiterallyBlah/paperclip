@@ -11189,8 +11189,8 @@ export function issueService(db: Db) {
 
           // A deduplicated earlier child keeps its existing id, so blockers that
           // name its requested id must point at the issue that actually exists.
-          // A reused child that is no longer active cannot gate the next one
-          // (same rule as the serialized-watchdog chain), so that blocker drops.
+          // A reused child drops as a blocker once it is cancelled, or done with
+          // its workspace finalized.
           const actualIdByRequestedId = new Map<string, string>();
           existingChildIssueIds.forEach((actualId, index) => {
             const requestedId = data.children[index]?.id;
@@ -11207,19 +11207,29 @@ export function issueService(db: Db) {
             const reusedIds = [...new Set(requestedBlockers
               .map((id) => actualIdByRequestedId.get(id))
               .filter((id): id is string => Boolean(id)))];
-            const activeReusedIds = new Set(
-              (await tx
-                .select({ id: issues.id })
-                .from(issues)
-                .where(and(
-                  inArray(issues.id, reusedIds),
-                  notInArray(issues.status, ["done", "cancelled"]),
-                ))).map((row) => row.id),
+            const reusedChildren = await tx
+              .select({ id: issues.id, status: issues.status, executionWorkspaceId: issues.executionWorkspaceId })
+              .from(issues)
+              .where(and(
+                inArray(issues.id, reusedIds),
+                ne(issues.status, "cancelled"),
+              ));
+            // A done child stays a blocker until its workspace is finalized.
+            const pendingFinalizeIds = await listPendingFinalizeBlockerIssueIds(
+              tx,
+              sourceIssue.companyId,
+              reusedChildren.flatMap((child) =>
+                child.status === "done" && child.executionWorkspaceId
+                  ? [{ blockerIssueId: child.id, executionWorkspaceId: child.executionWorkspaceId }]
+                  : []),
             );
+            const blockingReusedIds = new Set(reusedChildren
+              .filter((child) => child.status !== "done" || pendingFinalizeIds.has(child.id))
+              .map((child) => child.id));
             const blockedByIssueIds = [...new Set(requestedBlockers.flatMap((id) => {
               const actualId = actualIdByRequestedId.get(id);
               if (!actualId) return [id];
-              return activeReusedIds.has(actualId) ? [actualId] : [];
+              return blockingReusedIds.has(actualId) ? [actualId] : [];
             }))];
             blockerPatch = {
               blockedByIssueIds,
