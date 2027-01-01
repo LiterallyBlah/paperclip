@@ -11189,8 +11189,8 @@ export function issueService(db: Db) {
 
           // A deduplicated earlier child keeps its existing id, so blockers that
           // name its requested id must point at the issue that actually exists.
-          // A reused child drops as a blocker once it is cancelled, or done with
-          // its workspace finalized.
+          // A reused child drops as a blocker only once it is done with its
+          // workspace finalized. A cancelled one stays unresolved.
           const actualIdByRequestedId = new Map<string, string>();
           existingChildIssueIds.forEach((actualId, index) => {
             const requestedId = data.children[index]?.id;
@@ -11210,10 +11210,7 @@ export function issueService(db: Db) {
             const reusedChildren = await tx
               .select({ id: issues.id, status: issues.status, executionWorkspaceId: issues.executionWorkspaceId })
               .from(issues)
-              .where(and(
-                inArray(issues.id, reusedIds),
-                ne(issues.status, "cancelled"),
-              ));
+              .where(inArray(issues.id, reusedIds));
             // A done child stays a blocker until its workspace is finalized.
             const pendingFinalizeIds = await listPendingFinalizeBlockerIssueIds(
               tx,
