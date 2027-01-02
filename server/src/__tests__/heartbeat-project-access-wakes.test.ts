@@ -22,7 +22,6 @@ const WAKES: Record<string, Wake> = {
   "review participant recovery": { source: "automation", reason: "execution_review_participant_recovery" },
   "changes requested": { source: "assignment", reason: "execution_changes_requested" },
   "comment": { source: "automation", reason: "issue_commented", byUser: true },
-  "mention": { source: "automation", reason: "issue_comment_mentioned", byUser: true },
   "approval decided": { source: "automation", reason: "approval_approved", byUser: true },
   "card answered": { source: "automation", reason: "issue_interaction_resolved", byUser: true },
   "monitor due": { source: "automation", reason: "issue_monitor_due" },
@@ -45,7 +44,7 @@ describePostgres("wakes for an agent outside the task's private project", () => 
   let db: ReturnType<typeof createDb>;
   let heartbeat: ReturnType<typeof heartbeatService>;
   let home: string;
-  const adapterType = "codex_local";
+  const adapterType = "project_access_test";
   const oldHome = process.env.PAPERCLIP_HOME;
   const oldPrivacy = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
   let onExecute: (() => Promise<void>) | null = null;
@@ -151,6 +150,13 @@ describePostgres("wakes for an agent outside the task's private project", () => 
       expect((await comments(f)).filter(comment => comment.body.includes("was not started"))).toHaveLength(0);
     }, 120_000);
   });
+
+  it.each([false, true])("starts nothing for a mention, which only annotates a comment (member: %s)", async member => {
+    const f = await seed({ member });
+    await wake(f, { source: "automation", reason: "issue_comment_mentioned", byUser: true });
+    expect(await runs(f)).toHaveLength(0);
+    expect(await agentStatus(f)).not.toBe("error");
+  }, 120_000);
 
   it.each([false, true])("handles a new assignment (member: %s)", async member => {
     const f = await seed({ member, issue: { status: "todo" } });
