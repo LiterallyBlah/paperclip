@@ -395,6 +395,20 @@ async function promoteDeferredWake(
   input: ReleaseIssueExecutionInput,
   bindingOnlyCommentIds: ReadonlySet<string> = new Set(),
 ): Promise<ReleaseTransactionResult | null> {
+  // Access can be withdrawn while a wake waits. Drop it before it reopens the
+  // task or creates a run, and say why on the task after commit.
+  if (await ports.transaction.lacksTaskProjectAccess({
+    companyId: run.companyId, issueId: issue.id, agentId: workingCandidate.agentId,
+  })) {
+    const cancelled = await ports.transaction.cancelDeferredWake({
+      companyId: run.companyId, wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
+      reason: "The agent is not a member of the task's private project", now: input.now,
+    });
+    if (cancelled) postCommitEffects.push({
+      kind: "wake_project_access_denied", companyId: run.companyId, issueId: issue.id, agentId: workingCandidate.agentId,
+    });
+    return null;
+  }
   let currentIssue = issue;
   let shouldReopen = false;
   const freshDeferredCommentIds = workingCandidate.deferredCommentIds.filter(id => !bindingOnlyCommentIds.has(id));
@@ -730,7 +744,12 @@ async function runReleaseRecoveryTail(
       suppressedByPauseHold,
       isStrandedRecoveryOrigin,
       recoveryAgentPresent: recoveryAgent !== null,
-      recoveryAgentInvokable: recoveryAgent?.invokable ?? false,
+      // Recovery runs skip the wake entry, so an agent the project refuses
+      // must not get one here; the task asks for another agent instead.
+      recoveryAgentInvokable: (recoveryAgent?.invokable ?? false) && !(
+        (reviewParticipantApplies || immediateApplies) && await transaction.lacksTaskProjectAccess({
+          companyId: issue.companyId, issueId: issue.id, agentId: run.agentId,
+        })),
     },
   });
 

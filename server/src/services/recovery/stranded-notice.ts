@@ -407,6 +407,16 @@ export function buildExecutionReviewParticipantUnavailableNoticeSeed(): Stranded
   };
 }
 
+export function buildExecutionReviewParticipantProjectAccessNoticeSeed(): StrandedRecoveryNoticeSeed {
+  return {
+    body:
+      "The reviewer for this task cannot open the task's private project, so the review could not continue. " +
+      "Choose another reviewer, or add the reviewer to the project's access list and press Retry.",
+    title: "Review recovery stalled",
+    tone: "danger",
+  };
+}
+
 // Escalation dedupe matches the `Recovery action` key_value row via
 // noticeMetadataReferencesRecoveryAction, so this builder must always emit
 // that row with the raw action id.

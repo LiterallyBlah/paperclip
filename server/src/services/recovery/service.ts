@@ -1,3 +1,4 @@
+import { wakeProjectAccessDenial } from "../wake-project-access.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -220,6 +221,7 @@ import {
   sandboxProviderPluginRemedy,
   buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
+  buildExecutionReviewParticipantProjectAccessNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
   withoutRetryInstruction,
@@ -6208,6 +6210,27 @@ export function recoveryService(
       if (issue.status === "in_review") {
         if (!participantAgentId || !pendingExecutionState) {
           result.skipped += 1;
+          continue;
+        }
+        // No wake can start a reviewer the project refuses. Ask for another
+        // reviewer instead of repeating a wake that is always skipped.
+        if (await wakeProjectAccessDenial(db, {
+          companyId: issue.companyId, issueId: issue.id, agentId: participantAgentId,
+          responsibleUserId: async () => issue.responsibleUserId,
+        })) {
+          const updated = await escalateStrandedAssignedIssue({
+            issue,
+            previousStatus: "in_review",
+            latestRun: participantLatestRunForRecovery,
+            notice: buildExecutionReviewParticipantProjectAccessNoticeSeed(),
+            recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+          });
+          if (updated) {
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
           continue;
         }
         // A gate that has since cleared (for example another agent's handed-off

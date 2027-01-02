@@ -1,3 +1,4 @@
+import { reportWakeProjectAccessDenial } from "./wake-project-access.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
@@ -1693,6 +1694,8 @@ export function heartbeatService(
             await applyWakeQueuePostCommitEffects(settled.postCommitEffects);
           }
         }
+      } else if (effect.kind === "wake_project_access_denied") {
+        await reportWakeProjectAccessDenial(db, { ...effect, lacking: "agent" });
       } else if (effect.kind === "run_queued") {
         publishLiveEvent({
           companyId: effect.run.companyId,

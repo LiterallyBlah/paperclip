@@ -89,6 +89,12 @@ export type PostCommitEffect = RunQueuedEffect | IssueReopenedEffect | {
   companyId: string;
   runId: string;
   reviewParticipant: boolean;
+} | {
+  /** A saved wake was dropped: its agent can no longer open the task's private project. */
+  kind: "wake_project_access_denied";
+  companyId: string;
+  issueId: string;
+  agentId: string;
 };
 
 export type ReleaseOutcome =

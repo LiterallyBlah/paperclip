@@ -105,6 +105,7 @@ function createFakeTransaction(overrides: Partial<WakeQueueTransaction> = {}): W
     hasLiveAgentIssueRun: vi.fn(async () => false),
     getQueuedCommentLiveness: vi.fn(async () => ({ liveNonSelfCommentIds: [], containedSelfAuthoredComment: false })),
     cancelDeferredWake: vi.fn(async () => true),
+    lacksTaskProjectAccess: vi.fn(async () => false),
     normalizeDeferredWakeCommentIds: vi.fn(async (input) => wakeCandidate({ id: input.wakeId, queuedCommentIds: input.liveCommentIds })),
     failDeferredWake: vi.fn(async () => true),
     getPauseHoldFacts: vi.fn(async () => ({
