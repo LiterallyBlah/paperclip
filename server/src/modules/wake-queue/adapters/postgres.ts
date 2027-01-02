@@ -56,6 +56,7 @@ import {
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
+import { wakeProjectAccessDenial } from "../../../services/wake-project-access.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
@@ -430,6 +431,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         )
         .returning({ id: agentWakeupRequests.id });
       return rows.length > 0;
+    },
+
+    async lacksTaskProjectAccess(input) {
+      return (await wakeProjectAccessDenial(tx as unknown as Db, input)) !== null;
     },
 
     async normalizeDeferredWakeCommentIds({ companyId, wakeId, payload, liveCommentIds, now }) {

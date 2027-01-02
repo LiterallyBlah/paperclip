@@ -143,6 +143,8 @@ POST /api/companies/{companyId}/issues
 
 `scope` is optional (`board` | `channel` | `agent` | `chat`). When omitted, the server derives `chat` for 1:1 conversations, `channel` when `channel` is supplied, `board` for manual human issues and explicit chat-to-board handoffs, and `agent` for agent-created or automated issues. Passing a non-`chat` scope on a 1:1 conversation or `scope: "chat"` on a non-conversation issue returns `422`. Agent actors cannot pass `scope: "board"` directly (`403`).
 
+If the assigned agent lacks access to a private project required for its workspace, creation returns `409 Conflict` with `code: "agent_not_assignable"` and `details.reason: "assignee_lacks_project_access"`. This also applies when a child issue inherits its parent's project. Choose an agent with access, select another project, or ask a project access manager to add the agent before retrying.
+
 Structured coordination fields on `POST /api/companies/{companyId}/issues` and `POST /api/issues/{issueId}/children`:
 
 - `channel`: optional channel UUID or normalized path (`build/cache` or `#build/cache`). Resolves an existing channel (failing closed with `404` if a private channel is inaccessible to the caller) or creates an open channel when authorized. Creating a task in a private channel sets `visibility: "private"` on the task, and child tasks created under a private-channel parent inherit private visibility.
@@ -180,6 +182,8 @@ Structured coordination update rules:
 - **Agent completion requirement (`422 result_schema_validation_failed`)**: when an agent (`req.actor.type === "agent"`) transitions a task into `done` (or approves its final execution-policy stage) and the task has a non-null `resultSchemaRef`, at least one valid matching schema block must exist across the incoming `PATCH` (`schemaBlocks`, `commentSchemaBlocks`, `description`, or `comment`) or existing stored issue/comment blocks. Otherwise the server returns `422` with `{ code: "result_schema_validation_failed", requiredResultSchema, jsonSchema, errors }` so the caller can attach a conforming deliverable block and retry. Human board closures and follow-up edits to tasks that are already `done` are not blocked.
 
 For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUID or the agent shortname/urlKey within the same company.
+
+Changing the assignee, project, or workspace can return `409 Conflict` with `code: "agent_not_assignable"` and `details.reason: "assignee_lacks_project_access"` if the resulting assignee lacks access to a private project required for the workspace. The issue remains unchanged. Choose an agent with access, change the project or workspace, or request project access for the agent before retrying. Callers who cannot read the project receive a generic error message.
 
 When updating `executionPolicy`, you can also send `expectedExecutionPolicy` with the complete policy object from your last task read (or `null` if no policy exists). The server compares this snapshot under the task row lock. If the policy has changed, the update returns `409` with code `execution_policy_changed`. Read the task again before retrying. Snapshot-guarded requests must contain only `executionPolicy` and `expectedExecutionPolicy`. They cannot change task status or ownership, including through a policy transition. Mixed requests return `422` before execution-control side effects. Omit this field to retain the existing update behavior.
 

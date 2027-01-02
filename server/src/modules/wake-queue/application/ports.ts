@@ -151,6 +151,8 @@ export interface WakeQueueTransaction {
     reason: string;
     now: Date;
   }): Promise<boolean>;
+  /** Whether the task's private project refuses this agent, by the rule run setup applies. */
+  lacksTaskProjectAccess(input: { companyId: string; issueId: string; agentId: string }): Promise<boolean>;
   normalizeDeferredWakeCommentIds(input: {
     companyId: string;
     wakeId: string;

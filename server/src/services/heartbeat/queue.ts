@@ -229,6 +229,8 @@ import { classifyRunAttemptTrigger, type budgetService } from "../budgets.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
+import { reportWakeProjectAccessDenial, wakeProjectAccessDenial, wakeProjectAccessMessage, WAKE_PROJECT_ACCESS_DENIED_REASON } from "../wake-project-access.js";
+import { PROJECT_ACCESS_DENIED } from "../project-access-denial.js";
 import { hasRetainedExternalChatRetry, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
@@ -1486,6 +1488,29 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         responsibleUserId: null,
       },
     });
+    // Access can be lost while a run waits, and retries and promoted wakes
+    // create queued runs without the wake entry. A run that already started,
+    // or that resumes accepted native input, keeps what setup admitted.
+    if (issueId && isUuidLike(issueId) && !run.startedAt && run.runtimeMode !== "native") {
+      const denial = await wakeProjectAccessDenial(db, {
+        companyId: run.companyId, issueId, agentId: run.agentId, responsibleUserId: async () => responsibleUserId,
+      });
+      if (denial) {
+        const error = wakeProjectAccessMessage(agent.name, denial.lacking);
+        const cancelled = await cancelRunIfStillQueued(run.id, {
+          finishedAt: claimedAt, error, errorCode: PROJECT_ACCESS_DENIED,
+        });
+        if (cancelled) {
+          await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: claimedAt, error });
+          await appendRunEvent(cancelled, { eventType: "lifecycle", stream: "system", level: "warn", message: error });
+          await reportWakeProjectAccessDenial(db, {
+            companyId: run.companyId, issueId, agentId: run.agentId, lacking: denial.lacking,
+          });
+          await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+        }
+        return null;
+      }
+    }
     // All ordinary and comment claims use the same company-scoped issue
     // lock. A batch may claim several runs before executeRun tracks any owner.
     async function lockIssueExecutionClaim(tx: Db) {
@@ -3599,7 +3624,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const isolatedWorkspacesEnabled =
       experimentalSettings?.enableIsolatedWorkspaces === true;
     let operatorResponsibleUserId: string | null = opts.manualUserWake ? opts.requestedByActorId! : null;
-    const resolveQueuedResponsibleUserId = async (issueContext: IssueAttributionSnapshot | null) => {
+    const resolveQueuedResponsibleUserId = async (issueContext: IssueAttributionSnapshot | null,
+      contextSnapshot = enrichedContextSnapshot) => {
       if (operatorResponsibleUserId) return operatorResponsibleUserId;
       const queuedRoutineEnvContext = await getRoutineEnvForExecutionIssue(
         agent.companyId,
@@ -3608,7 +3634,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const queuedResponsibleUserId =
         await resolveResponsibleUserIdForRunSeed({
           companyId: agent.companyId,
-          contextSnapshot: enrichedContextSnapshot,
+          contextSnapshot,
           issueContext,
           routineEnvContext: queuedRoutineEnvContext,
           requestedByActorType: opts.requestedByActorType ?? null,
@@ -3758,6 +3784,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           releasePolicy: activePauseHold.releasePolicy,
           interaction: true,
         };
+      }
+    }
+
+    if (issueId && isUuidLike(issueId)) {
+      const accessIssueId = issueId;
+      const denial = await wakeProjectAccessDenial(db, {
+        companyId: agent.companyId, issueId: accessIssueId, agentId,
+        // A copy: attribution for the run itself is settled at admission. An
+        // unresolved person stays admission's own refusal.
+        responsibleUserId: async () => resolveQueuedResponsibleUserId(
+          await getIssueExecutionContext(agent.companyId, accessIssueId), { ...enrichedContextSnapshot },
+        ).catch((error) => {
+          if (error instanceof HttpError && error.status === 422) return null;
+          throw error;
+        }),
+      });
+      if (denial) {
+        await writeSkippedRequest(WAKE_PROJECT_ACCESS_DENIED_REASON, {
+          error: wakeProjectAccessMessage(agent.name, denial.lacking),
+        }, { projectId: denial.projectId, lacking: denial.lacking });
+        await reportWakeProjectAccessDenial(db, {
+          companyId: agent.companyId, issueId: accessIssueId, agentId, lacking: denial.lacking,
+        });
+        return null;
       }
     }
 

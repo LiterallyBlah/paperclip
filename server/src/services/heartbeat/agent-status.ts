@@ -8,6 +8,7 @@ import { getTelemetryClient } from "../../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../../telemetry-company-scope.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { publishLiveEvent } from "../live-events.js";
+import { PROJECT_ACCESS_DENIED } from "../project-access-denial.js";
 import { finishedIdleRun, finishedIdleWake, finishedFailedIdleLease } from "../idle-work-proof.js";
 
 type Outcome = "succeeded" | "interrupted" | "failed" | "cancelled" | "timed_out";
@@ -157,11 +158,11 @@ export function createHeartbeatAgentStatus(db: Db) {
           lte(agents.updatedAt, cutoff), settledAgentWorkCondition(liveRunIds(), now),
         ));
         if (!current) return null;
-        const [lastRun] = await tx.select({ status: heartbeatRuns.status, error: heartbeatRuns.error })
+        const [lastRun] = await tx.select({ status: heartbeatRuns.status, error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode })
           .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
             eq(heartbeatRuns.agentId, candidate.id)))
           .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-        const nextStatus = settledStatus(lastRun?.status);
+        const nextStatus = settledStatus(lastRun?.status, lastRun?.errorCode === PROJECT_ACCESS_DENIED);
         await notifyAttentionRetentionWork(tx, { companyId: candidate.companyId, sourceKind: "agent_error_alert" });
         // Settling the agent's runs records a heartbeat, as finalizeAgentStatus
         // does; see the agent rule in recovery/changed-tasks.ts.
